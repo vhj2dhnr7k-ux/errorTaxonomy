@@ -1,0 +1,101 @@
+THOUGHT: I need to locate the Django LiveServerTestCase / LiveServerThread implementation in this codebase to understand how ThreadedWSGIServer is used and where connection cleanup should occur. First step is to inspect the repository structure.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because of a non-ASCII flag character. I’ll rerun directory listing with standard `-la` to inspect the repository layout and find relevant Django test server code.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find where LiveServerTestCase creates its server thread and where ThreadedWSGIServer is defined/used, so I can identify the right place to close DB connections for request threads. I’ll grep for LiveServerThread and ThreadedWSGIServer in the Django source.
+
+```bash
+cd /testbed && rg -n "LiveServerThread|ThreadedWSGIServer|ThreadingMixIn" django
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate the LiveServerThread/ThreadedWSGIServer implementation in the Django source tree.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "LiveServerThread\|ThreadedWSGIServer\|ThreadingMixIn" django | head -n 80
+```
+
+THOUGHT: I’ve located the relevant files: `django/test/testcases.py` defines `LiveServerThread` using `ThreadedWSGIServer`, and `django/core/servers/basehttp.py` defines `ThreadedWSGIServer`. Next I need to read those implementations to see how request threads are spawned and where/if DB connections are closed on thread completion, so we can add reliable cleanup.
+
+```bash
+cd /testbed && nl -ba django/core/servers/basehttp.py | sed -n '1,260p'
+```
+
+Need run command to view section.
+THOUGHT: To fix the connection leak/race, I need to see exactly how `LiveServerThread` starts/stops the `ThreadedWSGIServer`, especially what happens on shutdown and whether it waits for request threads to finish. I’ll inspect the relevant part of `django/test/testcases.py` where `LiveServerThread` is defined and used.
+
+```bash
+cd /testbed && nl -ba django/test/testcases.py | sed -n '1400,1620p'
+```
+
+THOUGHT: `LiveServerThread` closes DB connections only in the main server thread (`connections.close_all()`), but with `ThreadedWSGIServer` each request runs in its own thread which can open its own DB connection and never close it, causing the teardown race. I need to find any existing expectations/tests around “closes connections” to align the fix; I’ll inspect the referenced liveserverthread test module.
+
+```bash
+cd /testbed && nl -ba tests/servers/test_liveserverthread.py | sed -n '1,220p'
+```
+
+THOUGHT: The live test server uses `ThreadedWSGIServer`, which spawns per-connection handler threads. Those threads use thread-local DB connections, so `connections.close_all()` in `LiveServerThread` doesn't affect them. To ensure DB connections are always cleaned up (even on errors), I’ll add a `process_request_thread()` override on `ThreadedWSGIServer` that closes all DB connections in the worker thread in a `finally` block after the request thread finishes. This is a general fix for all threaded dev/test servers and matches the PR symptom (“doesn’t close DB connections after each thread”).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/core/servers/basehttp.py")
+src = path.read_text(encoding="utf-8")
+
+needle = "class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):\n    \"\"\"A threaded version of the WSGIServer\"\"\"\n    daemon_threads = True\n"
+if needle not in src:
+    raise SystemExit("Expected ThreadedWSGIServer definition not found; aborting.")
+
+insert = (
+    "class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):\n"
+    "    \"\"\"A threaded version of the WSGIServer\"\"\"\n"
+    "    daemon_threads = True\n\n"
+    "    def process_request_thread(self, request, client_address):\n"
+    "        \"\"\"Same as ThreadingMixIn but ensure DB connections are closed.\n\n"
+    "        Each request is handled in a separate thread. Django's database\n"
+    "        connections are thread-local, so they must be closed in the request\n"
+    "        thread itself, otherwise they'll remain open and can prevent the\n"
+    "        test database from being dropped at the end of the test run.\n"
+    "        \"\"\"\n"
+    "        try:\n"
+    "            super().process_request_thread(request, client_address)\n"
+    "        finally:\n"
+    "            # Import lazily to avoid importing the ORM in contexts that\n"
+    "            # don't require it.\n"
+    "            try:\n"
+    "                from django.db import connections\n"
+    "            except Exception:\n"
+    "                return\n"
+    "            connections.close_all()\n"
+)
+
+path.write_text(src.replace(needle, insert), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I need to verify the patch is correctly placed and syntactically valid. I’ll display the modified section of `basehttp.py` around `ThreadedWSGIServer`.
+
+```bash
+cd /testbed && nl -ba django/core/servers/basehttp.py | sed -n '60,140p'
+```
+
+THOUGHT: Now that `ThreadedWSGIServer` closes DB connections in each request thread, I should run the existing regression test related to LiveServerThread connection closing to ensure behavior is correct and nothing breaks. I’ll run Django’s test runner for the specific servers liveserverthread tests.
+
+```bash
+cd /testbed && python tests/runtests.py servers.test_liveserverthread -v 2
+```
+
+THOUGHT: I’ve implemented the fix by ensuring `ThreadedWSGIServer` closes Django’s thread-local DB connections when a request-handling thread finishes. Now I should stage the change and show the diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

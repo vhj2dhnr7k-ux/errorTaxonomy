@@ -1,0 +1,96 @@
+THOUGHT: I need to inspect the repository structure to locate the Matplotlib source files involved in `Axes.annotate` and annotation/arrow handling. First step is to list the contents of the working directory.
+
+```bash
+ls -la
+```
+
+THOUGHT: The bug likely comes from `Annotation` storing the `xy`/`xytext` object by reference (e.g., a NumPy array) rather than copying/converting it to an immutable tuple. I’ll search the source for the `Annotation` implementation and where `xy` is assigned to pinpoint the right place to fix.
+
+```bash
+cd /testbed && rg -n "class Annotation|def annotate\\(|\\bxytext\\b|self\\.xy\\b" lib/matplotlib | head -n 80
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate where `Annotation` and `Axes.annotate` are implemented and where `xy`/`xytext` are stored. That will show the exact assignment that needs to copy/convert array inputs.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class Annotation|def annotate\(|\bxytext\b|self\.xy\b" lib/matplotlib | head -n 80
+```
+
+THOUGHT: The grep results show `lib/matplotlib/text.py` sets `self.xy = xy`, which would keep a reference to a NumPy array and explain the mutation bug. Next I’ll inspect the `Annotation` constructor around those lines to see how `xy` and `xytext` are stored and where best to coerce/copy them.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/text.py | sed -n '1400,1900p'
+```
+
+THOUGHT: The core issue is `_AnnotationBase.__init__` storing `xy` by reference (`self.xy = xy`), so mutating a NumPy array later updates the annotation/arrow endpoint. The fix should defensively copy/coerce `xy` into an immutable tuple when stored. I’ll patch `lib/matplotlib/text.py` to set `self.xy = tuple(xy)` in `_AnnotationBase.__init__`, then re-check the surrounding lines.
+```bash
+cd /testbed && perl -pi -e 'if($.>=1450 && $.<=1475){s/\bself\.xy\s*=\s*xy\b/self.xy = tuple(xy)/}' lib/matplotlib/text.py && nl -ba lib/matplotlib/text.py | sed -n '1450,1475p'
+```
+
+THOUGHT: Now that `_AnnotationBase` coerces `xy` to an immutable tuple, I should reproduce the original scenario in a headless way and verify that mutating the original NumPy array no longer changes the stored annotation endpoint. I’ll run a small Python snippet using the local source via `PYTHONPATH=lib` and assert `ann.xy` is unchanged after mutation.
+
+```bash
+cd /testbed && PYTHONPATH=lib python - <<'PY'
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+fig, ax = plt.subplots()
+
+xy_0 = np.array((-4.0, 1.0))
+xy_f = np.array((-1.0, 1.0))
+ann = ax.annotate(s='', xy=xy_0, xytext=xy_f, arrowprops=dict(arrowstyle='<->'))
+
+before = ann.xy
+xy_0[1] = 3.0
+after = ann.xy
+
+print("before:", before, type(before))
+print("after :", after, type(after))
+assert before == after == (-4.0, 1.0)
+PY
+```
+
+THOUGHT: The local Matplotlib version’s `Axes.annotate` requires the `text` positional argument (even if empty). I’ll rerun the reproduction snippet passing `''` as the first argument and assert that `ann.xy` remains unchanged after mutating the original NumPy array.
+
+```bash
+cd /testbed && PYTHONPATH=lib python - <<'PY'
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+fig, ax = plt.subplots()
+
+xy_0 = np.array((-4.0, 1.0))
+xy_f = np.array((-1.0, 1.0))
+ann = ax.annotate('', xy=xy_0, xytext=xy_f, arrowprops=dict(arrowstyle='<->'))
+
+before = ann.xy
+xy_0[1] = 3.0
+after = ann.xy
+
+print("before:", before, type(before))
+print("after :", after, type(after))
+assert before == after == (-4.0, 1.0)
+PY
+```
+
+THOUGHT: I should ensure there aren’t other remaining `self.xy = xy` assignments in the relevant annotation codepaths that could still keep mutable references (especially in `text.py`). I’ll grep for direct assignments to `self.xy` across `lib/matplotlib/text.py` and show the matches to confirm the fix is in the intended shared base.
+
+```bash
+cd /testbed && grep -n "self\.xy\s*=\s*" -n lib/matplotlib/text.py | head -n 50
+```
+
+THOUGHT: The fix is a single-line change, so I’ll now review the staged diff to ensure only the intended source file changed and the modification is correct and minimal before submitting.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The change is correct and confined to a non-test source file. Time to prepare the final submission by staging all modifications and showing the cached diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

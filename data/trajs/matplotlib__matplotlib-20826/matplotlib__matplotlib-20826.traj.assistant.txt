@@ -1,0 +1,440 @@
+THOUGHT: I need to inspect the repository layout to find where the Axes.clear()/clear logic lives and where shared-axis tick label hiding is implemented. First step is to list the project files and directories.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The bug is in Matplotlib’s Axes clearing logic; likely `Axes.clear()` resets tick parameters / label visibility in a way that ignores shared-axis hiding state. I’ll locate the implementation of `clear()` (and related `cla()`) in the source tree to understand what state is being reset.
+
+```bash
+cd /testbed && rg -n "def (clear|cla)\b" lib/matplotlib/axes -S
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to find where `Axes.clear()` / `Axes.cla()` is implemented in the Matplotlib sources under lib/.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E "def (clear|cla)\b" lib/matplotlib/axes
+```
+
+THOUGHT: Next I need to inspect the relevant portions of `lib/matplotlib/axes/_base.py` around `cla()` and `clear()` to see what state is reset and how it interacts with shared axes (tick visibility, label1/label2, tick params). I’ll print that section with line numbers.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1120,1600p'
+```
+
+THOUGHT: The issue likely comes from `Axes.cla()` calling `self.xaxis.clear()` / `self.yaxis.clear()`, which may reset tick/label visibility (including top/right ticks and shared-axis hidden labels). To confirm, I need to inspect `Axis.clear()` implementation in `lib/matplotlib/axis.py` (or wherever `Axis` is defined) and see what state it resets.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E "def clear\(self\):" lib/matplotlib/axis.py lib/matplotlib/axis*.py lib/matplotlib | head
+```
+
+THOUGHT: I’ll view the relevant section of `Axis.clear()` around line ~788 to see if it resets tick visibility, label1/label2 visibility, and tick positions (top/right). That will guide the fix: ensure `Axes.cla()` restores shared-axis tick label visibility state, or `Axis.clear()` preserves it when the axis is part of a shared group.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axis.py | sed -n '740,880p'
+```
+
+THOUGHT: `Axes.cla()` stashes patch/xaxis/yaxis visibility, but the reported regression is about tick/ticklabels (including shared-axis hidden inner labels) getting reset after `ax.clear()`. That suggests `cla()` restores only coarse axis visibility, not the per-side tick/label visibility that subplots with shared axes set up. I’ll locate where `patch_visible`/`xaxis_visible` are used later in `cla()` to see what gets restored and what doesn’t.
+
+```bash
+cd /testbed && grep -n "patch_visible\|xaxis_visible\|yaxis_visible" -n lib/matplotlib/axes/_base.py | head -n 50
+```
+
+THOUGHT: I need to inspect `cla()` around where those saved visibility values are restored (around ~1280-1330). That’s likely the right spot to also restore tick/label visibility for shared axes, or to call the shared-axis label-hiding routine after clearing.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1230,1345p'
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1230,1345p'
+```
+
+THOUGHT: The missing piece is likely a helper that hides “inner” tick labels for shared axes (the behavior from `plt.subplots(..., sharex/sharey)`), which `cla()` fails to re-apply after `xaxis.clear()/yaxis.clear()` resets tick parameters. I’ll search for the internal implementation of “label outer” / shared-axis ticklabel hiding in `_base.py` (or elsewhere) so we can call it from `cla()` after the axis objects are reset/re-shared.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E "label_outer|_label_outer|sharex.*label|sharey.*label" lib/matplotlib/axes/_base.py lib/matplotlib/figure.py lib/matplotlib/gridspec.py lib/matplotlib/pyplot.py | head -n 50
+```
+
+Need next command per rules: inspect axis init. Use sed around where Axis __init__ defined. Use grep -n "class XAxis" etc? We'll view part near top maybe around line 600? We'll locate "class Axis" in axis.py. We'll use grep to find "__init__".
+THOUGHT: To fix `ax.clear()` correctly, I need to understand what “default” tick/label visibility state Axis sets during initialization, and why `Axis.clear()` doesn’t restore it (leading to top/right ticks and unhidden shared-axis labels). I’ll inspect `Axis.__init__` and any code that initializes `_major_tick_kw` / `_minor_tick_kw` and applies rcParams defaults.
+
+```bash
+cd /testbed && grep -n "class Axis\|def __init__" -n lib/matplotlib/axis.py | head -n 80
+```
+
+THOUGHT: The regression likely stems from `Axis.clear()` not fully restoring the tick/label visibility defaults that `Axis.__init__` sets up (including per-side tick visibility and ticklabel visibility). I’ll inspect `Axis.__init__` around line ~636 to see what defaults are established so we can ensure `clear()`/`cla()` restores them (or preserves the shared-axis label hiding state).
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axis.py | sed -n '620,740p'
+```
+
+THOUGHT: I now need to inspect `Axes.clear()` itself (separate from `cla()`), because the regression is specifically triggered by `ax.clear()`. Understanding what `clear()` does differently from `cla()` will indicate where to preserve/restore tick visibility (including shared-axis label hiding and top/right tick state).
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1450,1525p'
+```
+
+THOUGHT: The shared-axis part of the regression likely relates to Matplotlib’s internal `_label_outer_xaxis/_label_outer_yaxis` helpers, which are normally called during `subplots(..., sharex/sharey)` creation. If `ax.clear()/cla()` doesn’t reapply them, inner tick labels will reappear. I’ll inspect these helper implementations to see what they control (tick labels vs ticks on top/right) so we can decide where to call them from `Axes.cla()`.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' "_label_outer_[xy]axis" lib/matplotlib/axes/_base.py && nl -ba lib/matplotlib/axes/_base.py | sed -n '4720,4905p'
+```
+
+THOUGHT: `_label_outer_xaxis/_label_outer_yaxis` are invoked from `Figure.subplots`/`GridSpec` when creating shared axes, but my last search didn’t find their definitions in `_base.py`. I need to locate where these methods are defined (likely elsewhere in `lib/matplotlib/axes/`) to understand what they toggle and to reuse them after `Axes.cla()` resets the axes.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E "def _label_outer_[xy]axis" lib/matplotlib/axes | head -n 50
+```
+
+THOUGHT: I’ll inspect `lib/matplotlib/axes/_subplots.py` around those methods to see exactly what they do. If they only hide tick labels for inner axes, then `Axes.cla()` should re-run them after clearing when axes are shared. This will likely fix the “un-hides shared-axis tick labels” part of the bug.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_subplots.py | sed -n '1,200p'
+```
+
+THOUGHT: `_label_outer_*` only hides tick labels via `set_tick_params`, so after `ax.clear()` resets axis tick parameters, those settings are lost. Separately, the unexpected top/right ticks suggest `Axis.clear()` (or `Axes.cla()`) isn’t restoring rcParams-driven tick-side defaults (top/bottom/left/right). Next I’ll locate where Axes initialization applies tick-side defaults (e.g., `tick_params` / `set_ticks_position`) so we can mirror/reinvoke that logic during `cla()`.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E "set_ticks_position|tick_(top|bottom|left|right)|xtick\.top|ytick\.right|tick_params\(.*(top|right)" lib/matplotlib/axes/_base.py lib/matplotlib/axes/_axes.py lib/matplotlib/axes/_subplots.py lib/matplotlib/rcsetup.py lib/matplotlib/axis.py | head -n 80
+```
+
+THOUGHT: The unexpected top/right ticks after `ax.clear()` likely come from losing the initial `tick_params` configuration that Axes applies from rcParams (e.g. `xtick.top`, `ytick.right`, and their major/minor variants). I’ll inspect the Axes initialization code in `_base.py` around the lines flagged by grep (~655-677) to see how these defaults are applied so we can reapply them during `cla()`.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '600,720p'
+```
+
+THOUGHT: The regression comes from `Axes.cla()` calling `xaxis.clear()/yaxis.clear()`, which resets tick state; unlike `Axes.__init__`, `cla()` does not reapply rcParams-driven tick visibility (top/right, labeltop/labelright, etc.), and it also doesn’t re-run the “label outer” logic used for shared subplots. I’ll patch `Axes.cla()` to (1) reapply the same rcParams `tick_params` initialization that `__init__` does and (2) if this is a shared subplot, re-hide the inner tick labels via `_label_outer_xaxis/_label_outer_yaxis`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/axes/_base.py")
+txt = path.read_text(encoding="utf-8")
+
+needle = """\
+        if self._sharey is not None:
+            self.yaxis.set_visible(yaxis_visible)
+            self.patch.set_visible(patch_visible)
+
+        self.stale = True
+"""
+if needle not in txt:
+    raise SystemExit("Expected insertion point not found; file layout changed.")
+
+insert = """\
+        if self._sharey is not None:
+            self.yaxis.set_visible(yaxis_visible)
+            self.patch.set_visible(patch_visible)
+
+        # Restore tick visibility based on rcParams.
+        # Axes.__init__ applies these settings after cla(); doing so here as well
+        # prevents clear()/cla() from changing tick placement/labels (e.g. top/right)
+        # and keeps shared-axis label hiding consistent.
+        rcParams = mpl.rcParams
+        self.tick_params(
+            top=rcParams['xtick.top'] and rcParams['xtick.minor.top'],
+            bottom=rcParams['xtick.bottom'] and rcParams['xtick.minor.bottom'],
+            labeltop=(rcParams['xtick.labeltop'] and
+                      rcParams['xtick.minor.top']),
+            labelbottom=(rcParams['xtick.labelbottom'] and
+                         rcParams['xtick.minor.bottom']),
+            left=rcParams['ytick.left'] and rcParams['ytick.minor.left'],
+            right=rcParams['ytick.right'] and rcParams['ytick.minor.right'],
+            labelleft=(rcParams['ytick.labelleft'] and
+                       rcParams['ytick.minor.left']),
+            labelright=(rcParams['ytick.labelright'] and
+                        rcParams['ytick.minor.right']),
+            which='minor')
+        self.tick_params(
+            top=rcParams['xtick.top'] and rcParams['xtick.major.top'],
+            bottom=rcParams['xtick.bottom'] and rcParams['xtick.major.bottom'],
+            labeltop=(rcParams['xtick.labeltop'] and
+                      rcParams['xtick.major.top']),
+            labelbottom=(rcParams['xtick.labelbottom'] and
+                         rcParams['xtick.major.bottom']),
+            left=rcParams['ytick.left'] and rcParams['ytick.major.left'],
+            right=rcParams['ytick.right'] and rcParams['ytick.major.right'],
+            labelleft=(rcParams['ytick.labelleft'] and
+                       rcParams['ytick.major.left']),
+            labelright=(rcParams['ytick.labelright'] and
+                        rcParams['ytick.major.right']),
+            which='major')
+
+        # If this is a shared subplot, re-hide inner tick labels.
+        if (self._sharex is not None or self._sharey is not None):
+            if self._sharex is not None and hasattr(self, "_label_outer_xaxis"):
+                self._label_outer_xaxis()
+            if self._sharey is not None and hasattr(self, "_label_outer_yaxis"):
+                self._label_outer_yaxis()
+
+        self.stale = True
+"""
+
+path.write_text(txt.replace(needle, insert), encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve made a source change; next I need to sanity-check the modified section for correctness (indentation, imports, etc.) by viewing the surrounding lines. This ensures we didn’t introduce syntax errors and that the logic sits inside `cla()`.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1288,1345p'
+```
+
+THOUGHT: I need to confirm the remainder of the inserted block (label_outer calls and stale=True) is correctly placed and indented. I’ll view a bit further down.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1345,1375p'
+```
+
+THOUGHT: Now I should reproduce the reported behavior programmatically to verify the fix: (1) shared-axis inner tick labels should remain hidden after `ax.clear()` and (2) top/right ticks should not spuriously become visible. I’ll run a small script using the in-repo Matplotlib (`PYTHONPATH=lib`) with the Agg backend and compare tick label/tick-line visibility before vs after calling `clear()`.
+
+```bash
+cd /testbed && MPLBACKEND=Agg PYTHONPATH=lib python - <<'PY'
+import numpy as np
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+
+print("mpl version:", mpl.__version__)
+
+fig, axes = plt.subplots(2, 2, sharex=True, sharey=True)
+
+def snap(ax):
+    # Examine a representative major tick for each axis.
+    xt = ax.xaxis.get_major_ticks()[0]
+    yt = ax.yaxis.get_major_ticks()[0]
+    return dict(
+        x_labelbottom=xt.label1.get_visible(),
+        x_labeltop=xt.label2.get_visible(),
+        x_tickbottom=xt.tick1line.get_visible(),
+        x_ticktop=xt.tick2line.get_visible(),
+        y_labelleft=yt.label1.get_visible(),
+        y_labelright=yt.label2.get_visible(),
+        y_tickleft=yt.tick1line.get_visible(),
+        y_tickright=yt.tick2line.get_visible(),
+    )
+
+before = [snap(ax) for ax in axes.flat]
+
+x = np.arange(0.0, 2*np.pi, 0.01)
+y = np.sin(x)
+for ax in axes.flat:
+    ax.clear()
+    ax.plot(x, y)
+
+after = [snap(ax) for ax in axes.flat]
+
+for i, (b, a) in enumerate(zip(before, after)):
+    print(f"\nAxes {i}:")
+    print("  before:", b)
+    print("  after: ", a)
+    diffs = {k: (b[k], a[k]) for k in b if b[k] != a[k]}
+    print("  diffs: ", diffs)
+
+# Basic expectations: inner labels stay hidden and top/right ticks remain off by default.
+# If anything differs, this will help diagnose.
+PY
+```
+
+THOUGHT: My change broke subplot creation because `Axes.__init__` calls `cla()` before `SubplotBase.__init__` has set `_subplotspec`. Calling `_label_outer_xaxis/_label_outer_yaxis` inside `cla()` must therefore be guarded to only run once `_subplotspec` exists. I’ll update the condition accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/axes/_base.py")
+txt = path.read_text(encoding="utf-8")
+
+old = """\
+        # If this is a shared subplot, re-hide inner tick labels.
+        if (self._sharex is not None or self._sharey is not None):
+            if self._sharex is not None and hasattr(self, "_label_outer_xaxis"):
+                self._label_outer_xaxis()
+            if self._sharey is not None and hasattr(self, "_label_outer_yaxis"):
+                self._label_outer_yaxis()
+"""
+
+new = """\
+        # If this is a shared subplot, re-hide inner tick labels.
+        # Guard against calling this during Axes initialization (SubplotBase sets
+        # _subplotspec *after* Axes.__init__ runs and calls cla()).
+        if ((self._sharex is not None or self._sharey is not None)
+                and hasattr(self, "_subplotspec")):
+            if self._sharex is not None and hasattr(self, "_label_outer_xaxis"):
+                self._label_outer_xaxis()
+            if self._sharey is not None and hasattr(self, "_label_outer_yaxis"):
+                self._label_outer_yaxis()
+"""
+
+if old not in txt:
+    raise SystemExit("Expected block to replace not found.")
+path.write_text(txt.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: With the guard in place, subplot creation should work again. I’ll rerun the earlier reproduction script to check that `ax.clear()` no longer changes tick/ticklabel visibility (especially for shared axes) and that no new exceptions occur.
+
+```bash
+cd /testbed && MPLBACKEND=Agg PYTHONPATH=lib python - <<'PY'
+import numpy as np
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+
+print("mpl version:", mpl.__version__)
+
+fig, axes = plt.subplots(2, 2, sharex=True, sharey=True)
+
+def snap(ax):
+    xt = ax.xaxis.get_major_ticks()[0]
+    yt = ax.yaxis.get_major_ticks()[0]
+    return dict(
+        x_labelbottom=xt.label1.get_visible(),
+        x_labeltop=xt.label2.get_visible(),
+        x_tickbottom=xt.tick1line.get_visible(),
+        x_ticktop=xt.tick2line.get_visible(),
+        y_labelleft=yt.label1.get_visible(),
+        y_labelright=yt.label2.get_visible(),
+        y_tickleft=yt.tick1line.get_visible(),
+        y_tickright=yt.tick2line.get_visible(),
+    )
+
+before = [snap(ax) for ax in axes.flat]
+
+x = np.arange(0.0, 2*np.pi, 0.01)
+y = np.sin(x)
+for ax in axes.flat:
+    ax.clear()
+    ax.plot(x, y)
+
+after = [snap(ax) for ax in axes.flat]
+
+for i, (b, a) in enumerate(zip(before, after)):
+    diffs = {k: (b[k], a[k]) for k in b if b[k] != a[k]}
+    print(f"Axes {i} diffs:", diffs)
+
+PY
+```
+
+THOUGHT: The remaining issue is that the “master” axes in a shared group typically has `_sharex/_sharey` set to None, so my current condition only re-hides tick labels on the *dependent* axes. After `ax.clear()`, the master axes (e.g. top-left) can regain inner ticklabels. The correct condition is: if this subplot participates in a shared-axes group (shared siblings count > 1) and it has a `_subplotspec`, then re-run `_label_outer_xaxis/_label_outer_yaxis` regardless of whether it is the master or not. I’ll patch that block accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/axes/_base.py")
+txt = path.read_text(encoding="utf-8")
+
+old = """\
+        # If this is a shared subplot, re-hide inner tick labels.
+        # Guard against calling this during Axes initialization (SubplotBase sets
+        # _subplotspec *after* Axes.__init__ runs and calls cla()).
+        if ((self._sharex is not None or self._sharey is not None)
+                and hasattr(self, "_subplotspec")):
+            if self._sharex is not None and hasattr(self, "_label_outer_xaxis"):
+                self._label_outer_xaxis()
+            if self._sharey is not None and hasattr(self, "_label_outer_yaxis"):
+                self._label_outer_yaxis()
+"""
+
+new = """\
+        # If this is a shared subplot, re-hide inner tick labels.
+        # Guard against calling this during Axes initialization (SubplotBase sets
+        # _subplotspec *after* Axes.__init__ runs and calls cla()).
+        if hasattr(self, "_subplotspec"):
+            sharedx = len(self._shared_axes["x"].get_siblings(self)) > 1
+            sharedy = len(self._shared_axes["y"].get_siblings(self)) > 1
+            if sharedx and hasattr(self, "_label_outer_xaxis"):
+                self._label_outer_xaxis()
+            if sharedy and hasattr(self, "_label_outer_yaxis"):
+                self._label_outer_yaxis()
+"""
+
+if old not in txt:
+    raise SystemExit("Expected block to replace not found.")
+path.write_text(txt.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now `cla()` should reapply label_outer hiding for all axes in a shared group (including the master). I’ll rerun the diff script to confirm no ticklabel visibility changes occur after `ax.clear()` across all subplots.
+
+```bash
+cd /testbed && MPLBACKEND=Agg PYTHONPATH=lib python - <<'PY'
+import numpy as np
+import matplotlib.pyplot as plt
+
+fig, axes = plt.subplots(2, 2, sharex=True, sharey=True)
+
+def snap(ax):
+    xt = ax.xaxis.get_major_ticks()[0]
+    yt = ax.yaxis.get_major_ticks()[0]
+    return (
+        xt.label1.get_visible(), xt.label2.get_visible(),
+        xt.tick1line.get_visible(), xt.tick2line.get_visible(),
+        yt.label1.get_visible(), yt.label2.get_visible(),
+        yt.tick1line.get_visible(), yt.tick2line.get_visible(),
+    )
+
+before = [snap(ax) for ax in axes.flat]
+
+x = np.arange(0.0, 2*np.pi, 0.01)
+y = np.sin(x)
+for ax in axes.flat:
+    ax.clear()
+    ax.plot(x, y)
+
+after = [snap(ax) for ax in axes.flat]
+
+print("before:", before)
+print("after: ", after)
+print("changed indices:", [i for i,(b,a) in enumerate(zip(before,after)) if b!=a])
+PY
+```
+
+THOUGHT: We’ve fixed the shared-subplot ticklabel regression in our local diff check. Next I want to confirm the other symptom: `ax.clear()` shouldn’t spuriously enable top/right ticks on a standalone Axes either. I’ll run a quick script that snapshots tick visibility before/after `clear()` for a single subplot to ensure they match.
+
+```bash
+cd /testbed && MPLBACKEND=Agg PYTHONPATH=lib python - <<'PY'
+import matplotlib.pyplot as plt
+
+fig, ax = plt.subplots()
+
+def snap(ax):
+    xt = ax.xaxis.get_major_ticks()[0]
+    yt = ax.yaxis.get_major_ticks()[0]
+    return dict(
+        x_tickbottom=xt.tick1line.get_visible(),
+        x_ticktop=xt.tick2line.get_visible(),
+        y_tickleft=yt.tick1line.get_visible(),
+        y_tickright=yt.tick2line.get_visible(),
+        x_labelbottom=xt.label1.get_visible(),
+        x_labeltop=xt.label2.get_visible(),
+        y_labelleft=yt.label1.get_visible(),
+        y_labelright=yt.label2.get_visible(),
+    )
+
+b = snap(ax)
+ax.clear()
+a = snap(ax)
+print("before:", b)
+print("after: ", a)
+print("diffs:", {k:(b[k],a[k]) for k in b if b[k]!=a[k]})
+PY
+```
+
+THOUGHT: The fix appears to work in our reproduction scripts; now I should review the exact source diff to ensure it’s minimal, well-placed, and doesn’t introduce unintended side effects. I’ll show the current git diff for the modified file.
+
+```bash
+cd /testbed && git diff -- lib/matplotlib/axes/_base.py
+```
+
+THOUGHT: Before submitting, I should ensure the modified source file is syntactically valid by compiling it (and only it) with the in-repo code on the PYTHONPATH.
+
+```bash
+cd /testbed && PYTHONPATH=lib python -m py_compile lib/matplotlib/axes/_base.py
+```
+
+THOUGHT: The fix is implemented and verified with small reproduction scripts. Now I will stage all changes and output the staged diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,180 @@
+THOUGHT: I need to locate and inspect the email message construction code where the Message-ID header is generated (mentioned as django/core/mail/message.py around make_msgid(domain=DNS_NAME)). First I’ll open that file around the relevant lines to understand how DNS_NAME is used and where best to apply a punycode conversion.
+
+```bash
+cd /testbed && nl -ba django/core/mail/message.py | sed -n '1,220p'
+```
+
+THOUGHT: The failure happens when EmailMessage.message() sets the Message-ID using make_msgid(domain=DNS_NAME). I need to inspect that portion of the file to see exactly how DNS_NAME is used and what other headers depend on it, so I can decide where to convert it to IDNA/punycode safely.
+
+```bash
+cd /testbed && nl -ba django/core/mail/message.py | sed -n '220,340p'
+```
+
+THOUGHT: The Message-ID currently uses DNS_NAME directly. Since sanitize_address already IDNA-encodes domains, the missing piece is DNS_NAME itself when it contains non-ASCII. I should inspect django/core/mail/utils.py to see how DNS_NAME is computed/cached and where to apply an IDNA (punycode) conversion in a central, reusable way.
+
+```bash
+cd /testbed && nl -ba django/core/mail/utils.py | sed -n '1,220p'
+```
+
+THOUGHT: Before changing behavior, I should confirm where DNS_NAME is used across the codebase and ensure that converting it to ASCII/IDNA won’t have unintended effects. I’ll search for references to DNS_NAME and make_msgid usage.
+
+```bash
+cd /testbed && rg -n "DNS_NAME|make_msgid\(" django/core/mail
+```
+
+THOUGHT: ripgrep isn’t available in this environment, so I’ll use grep to find all references to DNS_NAME and make_msgid within django/core/mail. This tells me the scope of the change and whether converting DNS_NAME to IDNA impacts other callers.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "DNS_NAME|make_msgid\(" django/core/mail
+```
+
+THOUGHT: I want to inspect how DNS_NAME is used in the SMTP backend since non-ASCII hostnames may also affect the HELO/EHLO local hostname. This will inform whether the same IDNA conversion should be applied there too.
+
+```bash
+cd /testbed && nl -ba django/core/mail/backends/smtp.py | sed -n '1,120p'
+```
+
+THOUGHT: The crash occurs because Message-ID (and potentially SMTP local_hostname) ends up containing non-ASCII when the machine hostname/FQDN is Unicode, and then Django’s header handling tries to encode it using the message’s (possibly non-Unicode) charset. The right fix is to ensure DNS_NAME is ASCII-safe by converting to IDNA (punycode) before it’s used in RFC-required ASCII contexts. I’ll implement an IDNA-safe accessor on CachedDnsName (and make __str__ return the IDNA form), then update the SMTP backend to use it, and update Message-ID generation to pass the IDNA value explicitly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+# 1) Update django/core/mail/utils.py to provide IDNA (punycode) output.
+utils_path = Path("django/core/mail/utils.py")
+utils_path.write_text(
+'''"""
+Email message and email sending related helper functions.
+"""
+
+import socket
+
+
+def _idna_encode(domain):
+    """
+    Return an ASCII-only representation of a domain name.
+
+    This is suitable for use in email headers (e.g. Message-ID) and SMTP
+    commands where only ASCII is permitted. For non-ASCII hostnames, use IDNA
+    (punycode) encoding.
+    """
+    if not domain:
+        return domain
+    try:
+        domain.encode('ascii')
+    except UnicodeEncodeError:
+        return domain.encode('idna').decode('ascii')
+    return domain
+
+
+# Cache the hostname, but do it lazily: socket.getfqdn() can take a couple of
+# seconds, which slows down the restart of the server.
+class CachedDnsName:
+    def __str__(self):
+        return self.get_fqdn_idna()
+
+    def get_fqdn(self):
+        if not hasattr(self, '_fqdn'):
+            self._fqdn = socket.getfqdn()
+        return self._fqdn
+
+    def get_fqdn_idna(self):
+        if not hasattr(self, '_fqdn_idna'):
+            self._fqdn_idna = _idna_encode(self.get_fqdn())
+        return self._fqdn_idna
+
+
+DNS_NAME = CachedDnsName()
+''',
+    encoding="utf-8",
+)
+
+# 2) Update SMTP backend to use the IDNA-safe hostname.
+smtp_path = Path("django/core/mail/backends/smtp.py")
+smtp_text = smtp_path.read_text(encoding="utf-8")
+smtp_text = smtp_text.replace(
+    "connection_params = {'local_hostname': DNS_NAME.get_fqdn()}",
+    "connection_params = {'local_hostname': DNS_NAME.get_fqdn_idna()}",
+)
+smtp_path.write_text(smtp_text, encoding="utf-8")
+
+# 3) Update Message-ID generation to pass the IDNA-safe domain explicitly.
+msg_path = Path("django/core/mail/message.py")
+msg_text = msg_path.read_text(encoding="utf-8")
+msg_text = msg_text.replace(
+    "msg['Message-ID'] = make_msgid(domain=DNS_NAME)",
+    "msg['Message-ID'] = make_msgid(domain=DNS_NAME.get_fqdn_idna())",
+)
+msg_text = msg_text.replace(
+    "# Use cached DNS_NAME for performance",
+    "# Use cached, IDNA-encoded DNS_NAME for performance and ASCII-safety",
+)
+msg_path.write_text(msg_text, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to verify the fix reproduces the PR scenario: patch DNS_NAME to a non-ASCII value, set email.encoding to iso-8859-1, and ensure EmailMessage.message() builds without crashing and contains punycode in Message-ID. I’ll run a small Python snippet using unittest.mock.patch. Since the patch in the PR description uses "django.core.mailmessage.DNS_NAME" (typo), I’ll patch the correct path: django.core.mail.message.DNS_NAME, setting its cached fqdn to a Unicode string and confirming output.
+
+```bash
+cd /testbed && python - <<'PY'
+from unittest.mock import patch
+from django.core.mail import EmailMessage
+
+# Ensure Django can import from this source tree.
+# (Assumes running within repo; if not, this will error.)
+with patch("django.core.mail.message.DNS_NAME.get_fqdn", return_value="漢字"):
+    email = EmailMessage('subject', '', 'from@example.com', ['to@example.com'])
+    email.encoding = 'iso-8859-1'
+    message = email.message()
+    mid = message['Message-ID']
+    print(mid)
+    assert 'xn--' in mid, mid
+print("OK")
+PY
+```
+
+THOUGHT: The earlier reproduction snippet failed because Django settings weren’t configured in this standalone run. I’ll rerun a minimal reproduction by calling `settings.configure()` with only the settings that EmailMessage.message() needs, then patch `DNS_NAME.get_fqdn()` to return a Unicode hostname and verify the generated Message-ID contains punycode and doesn’t crash under iso-8859-1.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DEFAULT_CHARSET='utf-8',
+        DEFAULT_FROM_EMAIL='from@example.com',
+        EMAIL_USE_LOCALTIME=False,
+    )
+
+from unittest.mock import patch
+from django.core.mail import EmailMessage
+
+with patch("django.core.mail.message.DNS_NAME.get_fqdn", return_value="漢字"):
+    email = EmailMessage('subject', '', 'from@example.com', ['to@example.com'])
+    email.encoding = 'iso-8859-1'
+    message = email.message()
+    mid = message['Message-ID']
+    print("Message-ID:", mid)
+    assert 'xn--' in mid, mid
+
+print("OK")
+PY
+```
+
+THOUGHT: The targeted scenario now works. Next I should ensure the new code compiles and I didn’t introduce syntax/import issues. I’ll run a quick import check for the touched modules and a minimal bytecode compile for the django/core/mail package.
+
+```bash
+cd /testbed && python -m compileall -q django/core/mail
+```
+
+THOUGHT: I should review the diffs to ensure changes are minimal, style-consistent, and only in non-test files. Then I’ll stage and provide the final diff for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diffs look correct and localized. The only remaining concern is backward-compatibility: __str__ now returns IDNA instead of Unicode, but that’s appropriate for contexts where it’s used as a domain/hostname token (Message-ID and SMTP local_hostname). Exposing get_fqdn() keeps the original Unicode hostname available. Now I’ll stage changes and output the final cached diff per instructions.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

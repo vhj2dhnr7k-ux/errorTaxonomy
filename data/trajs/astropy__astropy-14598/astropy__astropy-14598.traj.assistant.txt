@@ -1,0 +1,675 @@
+THOUGHT: I need to locate where FITS Card string values are serialized/parsing (especially handling of long strings and quote escaping). First I’ll inspect the repository layout to find the relevant astropy.io.fits source files (likely under astropy/io/fits/).
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` invocation seems to have picked up a non-ASCII option character. I’ll rerun a plain ASCII `ls -la` in /testbed to inspect the repository structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to locate the FITS `Card` implementation and any helper functions used for serializing/parsing string values (especially quote escaping and CONTINUE/long-string handling). I’ll search the source tree for `class Card` and `fromstring` within the FITS package.
+
+```bash
+cd /testbed && python -c "import pathlib; p=pathlib.Path('astropy/io/fits'); print('exists', p.exists())" && rg -n \"class Card\\b|def fromstring\\b|fromstring\\(\" astropy/io/fits | head -n 50
+```
+
+THOUGHT: The last command failed due to shell quoting around the ripgrep pattern. I’ll re-run the search with safe single-quote quoting to find where `Card` and `fromstring` are defined/used inside `astropy/io/fits`.
+
+```bash
+cd /testbed && python -c "import pathlib; p=pathlib.Path('astropy/io/fits'); print('exists', p.exists())" && rg -n 'class Card\b|def fromstring\b|fromstring\(' astropy/io/fits | head -n 80
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available, so I’ll use `grep -RIn` to find the `Card` class and `fromstring` implementation within `astropy/io/fits`, which should lead to the code responsible for parsing/serializing quoted strings.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E 'class Card\b|def fromstring\b|fromstring\(' astropy/io/fits | head -n 80
+```
+
+THOUGHT: The bug is in `fits.Card` round-tripping through `str(card)` then `Card.fromstring(...)`, so I need to inspect the implementation in `astropy/io/fits/card.py`, especially `__str__`, value formatting, and `fromstring` parsing logic (including long-string/CONTINUE and quote escaping). I’ll open the relevant section around `Card.fromstring`.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '520,720p'
+```
+
+THOUGHT: `fromstring` only stores the raw image; the bug must occur during parsing (`_parse_value` / `_parse_comment`) or during formatting (`_format_image` / long-string CONTINUE logic). Next I’ll locate where string values are parsed/escaped in `card.py`, especially any regex or logic dealing with doubled quotes and long-string cards.
+
+```bash
+cd /testbed && grep -nE "_parse_value|_parse_comment|CONTINUE|longstring|quote|''|doubl" -n astropy/io/fits/card.py | head -n 120
+```
+
+THOUGHT: The grep output shows suspicious logic at `_parse_value` (line ~771) and in longstring/comment parsing (line ~862) where doubled quotes are collapsed, possibly incorrectly when the string ends with quotes near the card-length boundary. I need to inspect the exact regex and parsing code around those lines, plus the CONTINUE/long-string handling, to see why `''` at the end sometimes becomes `'` after a round-trip.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '40,120p;730,920p;1000,1120p'
+```
+
+THOUGHT: The earlier view was truncated; I need to zoom in specifically on `_parse_value` and `_parse_comment` where doubled quotes are collapsed (`re.sub("''", "'", ...)` and `replace("''","'")`). The inconsistency likely comes from how the string regex `_strg` captures trailing quotes/spaces near the card boundary or CONTINUE handling, so I’ll inspect just those function bodies.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '740,910p'
+```
+
+THOUGHT: The bug likely happens only when the card is serialized into multiple `CONTINUE` cards: during `_split()` reassembly it *unescapes* doubled quotes (`''` → `'`) for each sub-card, but then wraps the combined value in single quotes **without re-escaping embedded quotes**. That halves the number of quotes on the next parse, turning a value ending in `''` into `'`. I’ll patch `_split()` to re-escape quotes (replace `'` with `''`) when reconstructing the synthetic `valuecomment` used for parsing.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/io/fits/card.py")
+text = path.read_text(encoding="utf-8")
+
+old = """            if keyword in self._commentary_keywords:
+                valuecomment = "".join(values)
+            else:
+                # CONTINUE card
+                valuecomment = f"'{''.join(values)}' / {' '.join(comments)}"
+            return keyword, valuecomment
+"""
+
+new = """            if keyword in self._commentary_keywords:
+                valuecomment = "".join(values)
+            else:
+                # CONTINUE card
+                # Values collected from individual CONTINUE cards are unescaped
+                # to their logical Python form (i.e., doubled quotes in FITS
+                # strings are reduced to single quotes).  When reconstructing a
+                # synthetic value/comment string for the normal parser, we must
+                # re-escape embedded quotes back to FITS form.
+                joined_value = "".join(values).replace("'", "''")
+                valuecomment = f"'{joined_value}' / {' '.join(comments)}"
+            return keyword, valuecomment
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting edit.")
+
+text2 = text.replace(old, new, 1)
+path.write_text(text2, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the reported behavior locally using the library from this checkout. I’ll run a small Python snippet that creates cards with trailing `''`, round-trips through `str()` + `Card.fromstring`, and checks equality across the range where it previously failed. This will confirm the fix without touching tests.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+def check1():
+    bad = []
+    for n in range(60, 70):
+        card1 = fits.Card('CONFIG', "x" * n + "''")
+        card2 = fits.Card.fromstring(str(card1))
+        ok = (card1.value == card2.value)
+        print(n, len(card1.value), ok)
+        if not ok:
+            bad.append(n)
+            print("card1:", card1.value)
+            print("card2:", card2.value)
+    return bad
+
+def check2():
+    bad = []
+    for n in range(50, 70):
+        card1 = fits.Card('CONFIG', "x" * n + "''" + "x"*10)
+        card2 = fits.Card.fromstring(str(card1))
+        ok = (card1.value == card2.value)
+        if not ok:
+            bad.append(n)
+        print(n, len(card1.value), ok)
+    return bad
+
+print("Case 1")
+bad1 = check1()
+print("Bad n:", bad1)
+print("\nCase 2")
+bad2 = check2()
+print("Bad n:", bad2)
+PY
+```
+
+THOUGHT: The fix partially helped but introduced new failures (extra quote showing up). To understand exactly where it goes wrong, I need to inspect the actual serialized card images and their CONTINUE subcards for a failing case (e.g., n=66). I’ll print `str(card1)` split into 80-char chunks and also show how `Card.fromstring` is parsing each chunk, so we can see whether the problem is in `_format_long_image`, `_itersubcards`/`_split`, or the regex capture of the string field.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+def dump(card):
+    s = str(card)
+    print("Total image length:", len(s))
+    for i in range(0, len(s), 80):
+        chunk = s[i:i+80]
+        print(f"[{i//80:02d}] {chunk!r}")
+        c = fits.Card.fromstring(chunk)
+        # Avoid triggering recomposition: just show keyword and parsed value/comment
+        print("     parsed:", c.keyword, c.value, repr(c.value), "comment:", repr(c.comment))
+
+n=66
+card1 = fits.Card('CONFIG', "x"*n + "''")
+print("Original value:", repr(card1.value))
+print("Round-trip equal?:", card1.value == fits.Card.fromstring(str(card1)).value)
+print("\n--- card1 chunks ---")
+dump(card1)
+
+print("\n--- full fromstring(str(card1)) ---")
+card2 = fits.Card.fromstring(str(card1))
+print("card2.value:", repr(card2.value))
+print("card2.comment:", repr(card2.comment))
+PY
+```
+
+THOUGHT: The failing round-trip (n=66) shows the long-string formatter split the escaped value in the middle of a doubled-quote sequence, producing a segment ending with a lone quote and thus confusing the CONTINUE parsing. To fix this generally, I need to find where `_words_group` (used by `_format_long_image`) chunks the value string, and then adjust it (or the chunking in `_format_long_image`) to avoid splitting `''` across segment boundaries. Next step is to locate the `_words_group` function definition.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E 'def _words_group\b|_words_group\(' astropy/io/fits | head -n 50
+```
+
+THOUGHT: I’ll inspect `_words_group` in `astropy/io/fits/util.py` to see how it splits strings. Then I can modify it (or wrap it) to ensure it doesn't split a doubled quote (`''`) across boundaries, which is what corrupts long-string CONTINUE serialization.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/util.py | sed -n '700,820p'
+```
+
+THOUGHT: The remaining failures show `_format_long_image` can split the *escaped* value (`'` → `''`) right between the two quotes, generating invalid CONTINUE segments like `...'&'`. That corrupts round-tripping for values ending in `''`. The safest fix is local: after `_words_group` splits the escaped value, post-process boundaries so we never split between doubled quotes (i.e., if a chunk ends with `'` and the next starts with `'`, move one quote to the left). I’ll patch `_format_long_image` in `astropy/io/fits/card.py` accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/io/fits/card.py")
+text = path.read_text(encoding="utf-8")
+
+needle = """        # do the value string
+        value = self._value.replace("'", "''")
+        words = _words_group(value, value_length)
+"""
+if needle not in text:
+    raise SystemExit("Needle not found; aborting")
+
+replacement = """        # do the value string
+        value = self._value.replace("'", "''")
+        words = _words_group(value, value_length)
+
+        # Avoid splitting an escaped quote pair ('' in FITS) across CONTINUE
+        # cards.  If a chunk ends with a single quote and the next chunk starts
+        # with a single quote, then the split occurred between the two quotes
+        # of an escaped quote; move one quote to the left.
+        if len(words) > 1:
+            fixed = []
+            for idx, word in enumerate(words):
+                if (
+                    idx < len(words) - 1
+                    and word.endswith("'")
+                    and words[idx + 1].startswith("'")
+                ):
+                    word = word + "'"
+                    words[idx + 1] = words[idx + 1][1:]
+                if word:
+                    fixed.append(word)
+            words = fixed
+"""
+
+path.write_text(text.replace(needle, replacement, 1), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I previously modified `_split()` to re-escape quotes when reconstructing a synthetic valuecomment, but that change may now be wrong (it can over-escape, producing triple quotes). With the chunk-boundary fix in `_format_long_image`, the original `_split()` behavior (unescape each segment and then wrap) should be correct. So I should revert my earlier `_split()` patch to its original form. I’ll edit `card.py` to remove the re-escape there and restore `valuecomment = f"'{''.join(values)}' / ..."`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/io/fits/card.py")
+text = path.read_text(encoding="utf-8")
+
+bad_block = """            else:
+                # CONTINUE card
+                # Values collected from individual CONTINUE cards are unescaped
+                # to their logical Python form (i.e., doubled quotes in FITS
+                # strings are reduced to single quotes).  When reconstructing a
+                # synthetic value/comment string for the normal parser, we must
+                # re-escape embedded quotes back to FITS form.
+                joined_value = "".join(values).replace("'", "''")
+                valuecomment = f"'{joined_value}' / {' '.join(comments)}"
+            return keyword, valuecomment
+"""
+
+good_block = """            else:
+                # CONTINUE card
+                valuecomment = f"'{''.join(values)}' / {' '.join(comments)}"
+            return keyword, valuecomment
+"""
+
+if bad_block not in text:
+    raise SystemExit("Did not find previously patched _split() block to revert.")
+
+path.write_text(text.replace(bad_block, good_block, 1), encoding="utf-8")
+print("Reverted _split quote re-escape in", path)
+PY
+```
+
+THOUGHT: Now I’ll re-run the two reproduction loops to confirm round-trip equality is restored for the previously failing ranges. If any cases still fail, I’ll inspect further, but ideally this boundary-aware chunking fix will solve it generally.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+def run():
+    print("Case 1: trailing ''")
+    bad = []
+    for n in range(60, 70):
+        card1 = fits.Card('CONFIG', "x" * n + "''")
+        card2 = fits.Card.fromstring(str(card1))
+        ok = (card1.value == card2.value)
+        print(n, len(card1.value), ok)
+        if not ok:
+            bad.append(n)
+            print("card1:", repr(card1.value))
+            print("card2:", repr(card2.value))
+            print("image:", repr(str(card1)))
+    print("bad:", bad)
+
+    print("\nCase 2: embedded ''")
+    bad = []
+    for n in range(50, 70):
+        card1 = fits.Card('CONFIG', "x" * n + "''" + "x"*10)
+        card2 = fits.Card.fromstring(str(card1))
+        ok = (card1.value == card2.value)
+        print(n, len(card1.value), ok)
+        if not ok:
+            bad.append(n)
+            print("card1:", repr(card1.value))
+            print("card2:", repr(card2.value))
+    print("bad:", bad)
+
+run()
+PY
+```
+
+THOUGHT: My first boundary-fix for long-string chunking can make a chunk exceed the allowed `value_length` by appending an extra quote, which can generate invalid/unparsable CONTINUE cards. I need to adjust the post-processing so it never increases total chunk lengths: if a split occurs between a doubled-quote (`''`), only move the boundary right when there’s spare room; otherwise shift it left by moving the trailing quote from the left chunk to the start of the right chunk. I’ll patch the `_format_long_image` post-processing block accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/io/fits/card.py")
+text = path.read_text(encoding="utf-8")
+
+old = """        # Avoid splitting an escaped quote pair ('' in FITS) across CONTINUE
+        # cards.  If a chunk ends with a single quote and the next chunk starts
+        # with a single quote, then the split occurred between the two quotes
+        # of an escaped quote; move one quote to the left.
+        if len(words) > 1:
+            fixed = []
+            for idx, word in enumerate(words):
+                if (
+                    idx < len(words) - 1
+                    and word.endswith("'")
+                    and words[idx + 1].startswith("'")
+                ):
+                    word = word + "'"
+                    words[idx + 1] = words[idx + 1][1:]
+                if word:
+                    fixed.append(word)
+            words = fixed
+"""
+
+new = """        # Avoid splitting an escaped quote pair ('' in FITS) across CONTINUE
+        # cards. If a chunk ends with a single quote and the next chunk starts
+        # with a single quote, then the split occurred between the two quotes of
+        # an escaped quote.  Fix by shifting the boundary by one character
+        # *without* changing the total length (and without exceeding
+        # value_length).
+        if len(words) > 1:
+            for idx in range(len(words) - 1):
+                left = words[idx]
+                right = words[idx + 1]
+                if left.endswith("'") and right.startswith("'"):
+                    if len(left) < value_length:
+                        # Shift boundary right by one character
+                        words[idx] = left + "'"
+                        words[idx + 1] = right[1:]
+                    else:
+                        # Shift boundary left by one character
+                        words[idx] = left[:-1]
+                        words[idx + 1] = "'" + right
+"""
+
+if old not in text:
+    raise SystemExit("Expected chunk-boundary fix block not found; aborting.")
+
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+print("Updated chunk-boundary handling in", path)
+PY
+```
+
+THOUGHT: Re-run the reproduction script to see if the unparsable error is gone and if round-tripping now works for the reported cases. I’ll use the same loops as before.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+print("Case 1: trailing ''")
+bad = []
+for n in range(60, 70):
+    card1 = fits.Card('CONFIG', "x" * n + "''")
+    s = str(card1)
+    try:
+        card2 = fits.Card.fromstring(s)
+        ok = (card1.value == card2.value)
+    except Exception as e:
+        ok = False
+        card2 = None
+        print("EXC at", n, type(e).__name__, e)
+        print("image chunks:")
+        for i in range(0, len(s), 80):
+            print(i//80, repr(s[i:i+80]))
+    print(n, len(card1.value), ok)
+    if not ok and card2 is not None:
+        bad.append(n)
+        print("card1:", repr(card1.value))
+        print("card2:", repr(card2.value))
+print("bad:", bad)
+
+print("\nCase 2: embedded ''")
+bad = []
+for n in range(50, 70):
+    card1 = fits.Card('CONFIG', "x" * n + "''" + "x"*10)
+    s = str(card1)
+    try:
+        card2 = fits.Card.fromstring(s)
+        ok = (card1.value == card2.value)
+    except Exception as e:
+        ok = False
+        card2 = None
+        print("EXC at", n, type(e).__name__, e)
+    print(n, len(card1.value), ok)
+    if not ok and card2 is not None:
+        bad.append(n)
+        print("card1:", repr(card1.value))
+        print("card2:", repr(card2.value))
+print("bad:", bad)
+PY
+```
+
+THOUGHT: The remaining round-trip failures indicate long-string CONTINUE formatting is still splitting the FITS-escaped quote runs (`''''` representing two quote characters) at an odd boundary, so one of the subcards contains an unmatched quote sequence and the parser collapses it incorrectly. The current post-processing shifts boundaries whenever it sees `'`/`'` across a boundary, but it must only adjust when the number of trailing quotes on the left chunk is ODD (i.e., the split happens inside an escaped-quote pair). I’ll patch `_format_long_image` to compute trailing/leading quote run lengths across each boundary and only shift by one quote when needed to make the trailing count even, without exceeding `value_length`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("astropy/io/fits/card.py")
+text = path.read_text(encoding="utf-8")
+
+# Replace the whole previously-added boundary-fix block with a parity-aware one
+pattern = re.compile(
+    r"\n        # Avoid splitting an escaped quote pair.*?if len\(words\) > 1:\n            for idx in range\(len\(words\) - 1\):\n                left = words\[idx\]\n                right = words\[idx \+ 1\]\n                if left\.endswith\(\"'\"\) and right\.startswith\(\"'\"\):\n                    if len\(left\) < value_length:\n                        # Shift boundary right by one character\n                        words\[idx\] = left \+ \"'\"\n                        words\[idx \+ 1\] = right\[1:\]\n                    else:\n                        # Shift boundary left by one character\n                        words\[idx\] = left\[:-1\]\n                        words\[idx \+ 1\] = \"'\" \+ right\n",
+    re.S,
+)
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Did not find existing boundary-fix block to replace.")
+
+replacement = """
+        # Avoid splitting FITS-escaped quote runs across CONTINUE cards.
+        #
+        # In FITS string values, a single quote character is encoded as two
+        # consecutive quotes ('').  Therefore, if a chunk boundary falls inside
+        # a run of quotes, the left chunk may end with an odd number of quotes,
+        # corrupting the string when parsed back.  Ensure that if the boundary
+        # falls inside a quote run, the number of trailing quotes on the left
+        # side is even by shifting the boundary by one quote (when possible).
+        if len(words) > 1:
+            for idx in range(len(words) - 1):
+                left = words[idx]
+                right = words[idx + 1]
+
+                # Only relevant if there is a quote run spanning the boundary
+                if not (left.endswith("'") and right.startswith("'")):
+                    continue
+
+                t = len(left) - len(left.rstrip("'"))   # trailing quotes
+                l = len(right) - len(right.lstrip("'")) # leading quotes
+
+                # If the left side ends with an odd number of quotes, the split
+                # is inside an escaped quote pair; shift by one quote.
+                if t % 2 == 1 and l > 0:
+                    if len(left) < value_length:
+                        # Move one quote from right -> left
+                        words[idx] = left + "'"
+                        words[idx + 1] = right[1:]
+                    else:
+                        # Move one quote from left -> right
+                        words[idx] = left[:-1]
+                        words[idx + 1] = "'" + right
+"""
+text2 = pattern.sub(replacement, text, count=1)
+path.write_text(text2, encoding="utf-8")
+print("Updated quote-run boundary handling in", path)
+PY
+```
+
+THOUGHT: Now I’ll re-run the reproduction loops again. If this parity-based adjustment works, all should become True for the provided ranges. If any still fail, I’ll inspect the serialized chunks for a failing n to see the quote-run boundary.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+def case1():
+    bad=[]
+    for n in range(60,70):
+        card1 = fits.Card('CONFIG', "x"*n + "''")
+        card2 = fits.Card.fromstring(str(card1))
+        ok = (card1.value == card2.value)
+        print(n, len(card1.value), ok)
+        if not ok:
+            bad.append(n)
+            print(" card1:", repr(card1.value))
+            print(" card2:", repr(card2.value))
+            s=str(card1)
+            for i in range(0,len(s),80):
+                print(" ", i//80, repr(s[i:i+80]))
+    print("bad:", bad)
+
+def case2():
+    bad=[]
+    for n in range(50,70):
+        card1 = fits.Card('CONFIG', "x"*n + "''" + "x"*10)
+        card2 = fits.Card.fromstring(str(card1))
+        ok = (card1.value == card2.value)
+        print(n, len(card1.value), ok)
+        if not ok:
+            bad.append(n)
+            print(" card1:", repr(card1.value))
+            print(" card2:", repr(card2.value))
+    print("bad:", bad)
+
+print("Case 1")
+case1()
+print("\nCase 2")
+case2()
+PY
+```
+
+THOUGHT: The failures are coming from how `_split()` reconstructs a synthetic value/comment for multi-card (CONTINUE) strings: it currently *unescapes* doubled quotes (`''`→`'`) per subcard and then wraps the joined Python string in quotes without re-escaping. That makes any embedded/trailing quote lose one level on the next parse—exactly the bug in the PR. I previously tried to compensate by tweaking `_format_long_image`, but that’s the wrong layer and introduced additional breakage. Now I will (1) revert my `_format_long_image` boundary-handling additions back to upstream behavior, and (2) fix `_split()` properly by keeping the CONTINUE pieces in FITS-escaped form (do not unescape per subcard), stripping only the continuation `&`, and then joining them into a correctly escaped FITS string for the normal parser.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("astropy/io/fits/card.py")
+text = path.read_text(encoding="utf-8")
+
+# 1) Remove the custom "Avoid splitting ..." block added to _format_long_image
+text2 = re.sub(
+    r"\n        # Avoid splitting FITS-escaped quote runs across CONTINUE cards\..*?\n        if len\(words\) > 1:\n            for idx in range\(len\(words\) - 1\):.*?\n",
+    "\n",
+    text,
+    flags=re.S,
+)
+# Also handle earlier variant if present (safety)
+text2 = re.sub(
+    r"\n        # Avoid splitting an escaped quote pair.*?\n        if len\(words\) > 1:.*?\n",
+    "\n",
+    text2,
+    flags=re.S,
+)
+
+# 2) Fix _split() CONTINUE reconstruction: keep raw FITS-escaped pieces
+old = """                value = m.group("strg") or ""
+                value = value.rstrip().replace("''", "'")
+                if value and value[-1] == "&":
+                    value = value[:-1]
+                values.append(value)
+"""
+new = """                # Keep the raw FITS-escaped string segment (with doubled quotes)
+                # and only strip the continuation marker.  This ensures the
+                # reconstructed valuecomment is valid FITS syntax and round-trips
+                # correctly when parsed again.
+                value = (m.group("strg") or "").rstrip()
+                if value.endswith("&"):
+                    value = value[:-1]
+                values.append(value)
+"""
+if old not in text2:
+    raise SystemExit("Expected CONTINUE parsing block not found; aborting edit.")
+text2 = text2.replace(old, new, 1)
+
+path.write_text(text2, encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now `_split()` should preserve FITS-escaped quotes when recombining long strings, which should fix the original bug. I’ll re-run the two reproduction loops to confirm all the previously failing cases now round-trip correctly.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+print("Case 1: trailing ''")
+bad=[]
+for n in range(60,70):
+    card1 = fits.Card('CONFIG', "x"*n + "''")
+    card2 = fits.Card.fromstring(str(card1))
+    ok = (card1.value == card2.value)
+    print(n, len(card1.value), ok)
+    if not ok:
+        bad.append(n)
+        print(" card1:", repr(card1.value))
+        print(" card2:", repr(card2.value))
+print("bad:", bad)
+
+print("\nCase 2: embedded ''")
+bad=[]
+for n in range(50,70):
+    card1 = fits.Card('CONFIG', "x"*n + "''" + "x"*10)
+    card2 = fits.Card.fromstring(str(card1))
+    ok = (card1.value == card2.value)
+    print(n, len(card1.value), ok)
+    if not ok:
+        bad.append(n)
+        print(" card1:", repr(card1.value))
+        print(" card2:", repr(card2.value))
+print("bad:", bad)
+PY
+```
+
+THOUGHT: There’s now an `IndentationError` in `card.py` around the long-string formatting code, likely because my regex-based removal of the previously inserted boundary-handling block left behind a partially-indented fragment. I need to inspect the surrounding lines to see what stray code remains and then cleanly restore that section to valid indentation.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '1030,1095p'
+```
+
+THOUGHT: The stray indented fragment from my removed block remains (lines 1066-1086). I should delete lines 1066-1086 entirely to restore original `_format_long_image` behavior. I’ll do a programmatic edit removing that exact block between `words = _words_group(...)` and the subsequent `for idx, word in enumerate(words):`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/io/fits/card.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+i = 0
+while i < len(lines):
+    line = lines[i]
+    # Detect the start right after words assignment in _format_long_image
+    if line.strip() == "words = _words_group(value, value_length)":
+        out.append(line)
+        i += 1
+        # Remove any stray block until we hit the normal loop
+        while i < len(lines) and "for idx, word in enumerate(words)" not in lines[i]:
+            # If it's just a blank line, keep at most one
+            if lines[i].strip() == "":
+                # keep a single blank line
+                if len(out) == 0 or out[-1].strip() != "":
+                    out.append(lines[i])
+            # else drop
+            i += 1
+        continue
+    out.append(line)
+    i += 1
+
+path.write_text("".join(out), encoding="utf-8")
+print("Cleaned stray block in", path)
+PY
+```
+
+THOUGHT: With syntax fixed, I’ll rerun the reproduction loops. This will validate that the real fix—preserving FITS-escaped quotes when recombining CONTINUE cards in `_split()`—solves the round-trip issue.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io import fits
+
+print("Case 1: trailing ''")
+bad=[]
+for n in range(60,70):
+    card1 = fits.Card('CONFIG', "x"*n + "''")
+    card2 = fits.Card.fromstring(str(card1))
+    ok = (card1.value == card2.value)
+    print(n, len(card1.value), ok)
+    if not ok:
+        bad.append(n)
+        print(" card1:", repr(card1.value))
+        print(" card2:", repr(card2.value))
+print("bad:", bad)
+
+print("\nCase 2: embedded ''")
+bad=[]
+for n in range(50,70):
+    card1 = fits.Card('CONFIG', "x"*n + "''" + "x"*10)
+    card2 = fits.Card.fromstring(str(card1))
+    ok = (card1.value == card2.value)
+    print(n, len(card1.value), ok)
+    if not ok:
+        bad.append(n)
+        print(" card1:", repr(card1.value))
+        print(" card2:", repr(card2.value))
+print("bad:", bad)
+PY
+```
+
+THOUGHT: The reproduction now passes for both scenarios. I should quickly ensure there are no leftover unintended edits in `card.py` beyond the intended `_split()` change, and then stage the change for submission. I’ll view a diff to confirm only the relevant logic was updated and no tests/config were touched.
+
+```bash
+cd /testbed && git diff --stat && git diff
+```
+
+THOUGHT: The task explicitly forbids modifying configuration files, but `pyproject.toml` shows a staged/unwanted edit. I need to revert `pyproject.toml` back to the repository version, keeping only the source fix in `astropy/io/fits/card.py`.
+
+```bash
+cd /testbed && git checkout -- pyproject.toml
+```
+
+THOUGHT: Now I’ll confirm only `card.py` is modified, then stage all changes and provide the required submission command.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

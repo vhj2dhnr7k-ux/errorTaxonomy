@@ -1,0 +1,53 @@
+diff --git a/requests/utils.py b/requests/utils.py
+index 1c2ae4e0..3639567f 100644
+--- a/requests/utils.py
++++ b/requests/utils.py
+@@ -986,16 +986,43 @@ def get_auth_from_url(url):
+     """Given a url with authentication components, extract them into a tuple of
+     username,password.
+ 
++    This function is used for both origin- and proxy-URLs. Be defensive in the
++    face of stdlib URL parsing differences across Python patch versions.
++
+     :rtype: (str,str)
+     """
+-    parsed = urlparse(url)
++    if not url:
++        return ('', '')
+ 
++    # Prefer urllib3's parser when available: it provides `.auth` and avoids
++    # depending on urllib.parse's username/password properties (which have
++    # changed behaviour in some Python patch releases).
+     try:
+-        auth = (unquote(parsed.username), unquote(parsed.password))
+-    except (AttributeError, TypeError):
+-        auth = ('', '')
++        parsed = parse_url(url)
++        auth = getattr(parsed, 'auth', None)
++    except Exception:
++        auth = None
++
++    if auth:
++        # Usually "username:password" (password may be empty).
++        user, sep, pwd = auth.partition(':')
++        return (unquote(user) if user else '',
++                unquote(pwd) if sep else '')
++
++    # Fall back to urllib.parse.urlparse, but do *not* access parsed.username or
++    # parsed.password as those properties may raise on certain inputs (e.g.
++    # userinfo containing a literal '%' character).
++    parsed = urlparse(url)
++    netloc = getattr(parsed, 'netloc', '') or ''
++
++    if '@' not in netloc:
++        return ('', '')
++
++    userinfo = netloc.rsplit('@', 1)[0]
++    user, sep, pwd = userinfo.partition(':')
+ 
+-    return auth
++    return (unquote(user) if user else '',
++            unquote(pwd) if sep else '')
+ 
+ 
+ # Moved outside of function to avoid recompile every call

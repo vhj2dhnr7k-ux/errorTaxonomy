@@ -1,0 +1,297 @@
+THOUGHT: I need to locate where models.E015 is raised/validated in the codebase (likely Django's model checks around Meta.ordering). I'll start by searching the repository for "models.E015" to find the relevant implementation site to patch.
+
+```bash
+cd /testbed && rg -n "models\.E015|E015" .
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to find where E015 is defined/raised. That should point to the model checks code that validates Meta.ordering and currently mishandles related-field "__pk"/"pk".
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "models\.E015\|E015" .
+```
+
+THOUGHT: The grep output shows the E015 check implementation in `django/db/models/base.py` around lines ~1721 and ~1748. I need to inspect that code to understand why `option__pk` (or related `__pk`) is incorrectly treated as nonexistent, then adjust the ordering validation logic. I’ll print a tight slice of that file around those lines.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '1680,1785p'
+```
+
+THOUGHT: The related-field ordering check walks each `part` of something like `option__pk` and calls `opts.get_field(part)`. That fails for `pk` because it’s an alias, so it incorrectly raises models.E015. The non-related path already special-cases `pk`, but the related-fields path doesn’t. I’ll patch `django/db/models/base.py` to treat `part == "pk"` as the model’s primary key field during this traversal, preventing the false error.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/base.py")
+s = path.read_text(encoding="utf-8")
+
+old = """            for part in field.split(LOOKUP_SEP):
+                try:
+                    fld = _cls._meta.get_field(part)
+"""
+new = """            for part in field.split(LOOKUP_SEP):
+                # "pk" is an alias for the model's primary key field and isn't
+                # returned by opts.get_field().
+                if part == 'pk':
+                    fld = _cls._meta.pk
+                    continue
+                try:
+                    fld = _cls._meta.get_field(part)
+"""
+
+if old not in s:
+    raise SystemExit("Patch failed: expected context not found.")
+
+path.write_text(s.replace(old, new, 1), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I should sanity-check the modified section for correctness/indentation and ensure it doesn’t accidentally bypass relation traversal logic incorrectly. For `option__pk`, after resolving `option` relation `_cls` becomes related model, then `pk` should be accepted and stop; for `option__pk__something` it will now treat `pk` as pk field, then next part should be transform lookup on pk field, which seems fine. I’ll view the surrounding lines to confirm.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '1695,1735p'
+```
+
+THOUGHT: Now that the code is patched, I should reproduce the reported failure case in a minimal way: define a model with `Meta.ordering = ["option__pk"]` where `option` is a FK, and run Django’s model checks. If the fix is correct, `models.E015` should no longer be raised for `__pk` on a related field.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        SECRET_KEY="x",
+    )
+django.setup()
+
+from django.db import models
+from django.test.utils import isolate_apps
+
+with isolate_apps("test_app"):
+    class Option(models.Model):
+        class Meta:
+            app_label = "test_app"
+
+    class SomeModel(models.Model):
+        option = models.ForeignKey(Option, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "test_app"
+            ordering = ["option__pk"]
+
+    errors = SomeModel.check()
+    print("Errors:", [(e.id, e.msg) for e in errors])
+    assert not any(e.id == "models.E015" for e in errors), "models.E015 still raised for option__pk"
+print("OK")
+PY
+```
+
+THOUGHT: `isolate_apps()` populates an app registry by importing the entries it’s given, so passing a non-existent `test_app` fails. To reproduce the check cleanly without creating files, I’ll inject a fake `test_app` and `test_app.apps` module into `sys.modules`, provide an `AppConfig`, and then run the model check again.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        SECRET_KEY="x",
+    )
+django.setup()
+
+# Create an importable fake app module for isolate_apps().
+test_app_mod = types.ModuleType("test_app")
+test_app_apps_mod = types.ModuleType("test_app.apps")
+sys.modules["test_app"] = test_app_mod
+sys.modules["test_app.apps"] = test_app_apps_mod
+
+from django.apps import AppConfig
+class TestAppConfig(AppConfig):
+    name = "test_app"
+    label = "test_app"
+
+test_app_apps_mod.TestAppConfig = TestAppConfig
+
+from django.db import models
+from django.test.utils import isolate_apps
+
+with isolate_apps("test_app.apps.TestAppConfig"):
+    class Option(models.Model):
+        class Meta:
+            app_label = "test_app"
+
+    class SomeModel(models.Model):
+        option = models.ForeignKey(Option, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "test_app"
+            ordering = ["option__pk"]
+
+    errors = SomeModel.check()
+    print("Errors:", [(e.id, e.msg) for e in errors])
+    assert not any(e.id == "models.E015" for e in errors), "models.E015 still raised for option__pk"
+
+print("OK")
+PY
+```
+
+THOUGHT: Django requires a filesystem path for dynamically created modules. I can satisfy this by setting `path` on the AppConfig to a real directory like `/tmp`. Then the isolated app registry should work and we can verify `SomeModel.check()` no longer raises models.E015.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        SECRET_KEY="x",
+    )
+django.setup()
+
+# Create an importable fake app module for isolate_apps().
+test_app_mod = types.ModuleType("test_app")
+test_app_apps_mod = types.ModuleType("test_app.apps")
+sys.modules["test_app"] = test_app_mod
+sys.modules["test_app.apps"] = test_app_apps_mod
+
+from django.apps import AppConfig
+class TestAppConfig(AppConfig):
+    name = "test_app"
+    label = "test_app"
+    path = "/tmp"
+
+test_app_apps_mod.TestAppConfig = TestAppConfig
+
+from django.db import models
+from django.test.utils import isolate_apps
+
+with isolate_apps("test_app.apps.TestAppConfig"):
+    class Option(models.Model):
+        class Meta:
+            app_label = "test_app"
+
+    class SomeModel(models.Model):
+        option = models.ForeignKey(Option, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "test_app"
+            ordering = ["option__pk"]
+
+    errors = SomeModel.check()
+    print("Errors:", [(e.id, e.msg) for e in errors])
+    assert not any(e.id == "models.E015" for e in errors), "models.E015 still raised for option__pk"
+
+print("OK")
+PY
+```
+
+THOUGHT: My initial fix skips `opts.get_field('pk')` by mapping `pk` to `_meta.pk`, but it mistakenly `continue`s without updating `_cls` when the primary key itself is a relation (e.g., `OneToOneField(primary_key=True)`), which should allow traversal. I’ll refactor the loop to treat `pk` like a normal resolved field and still run the `is_relation` branch.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/base.py")
+s = path.read_text(encoding="utf-8")
+
+old = """            for part in field.split(LOOKUP_SEP):
+                # "pk" is an alias for the model's primary key field and isn't
+                # returned by opts.get_field().
+                if part == 'pk':
+                    fld = _cls._meta.pk
+                    continue
+                try:
+                    fld = _cls._meta.get_field(part)
+                    if fld.is_relation:
+                        _cls = fld.get_path_info()[-1].to_opts.model
+"""
+new = """            for part in field.split(LOOKUP_SEP):
+                try:
+                    # "pk" is an alias for the model's primary key field and isn't
+                    # returned by opts.get_field().
+                    if part == 'pk':
+                        fld = _cls._meta.pk
+                    else:
+                        fld = _cls._meta.get_field(part)
+                    if fld.is_relation:
+                        _cls = fld.get_path_info()[-1].to_opts.model
+"""
+
+if old not in s:
+    raise SystemExit("Patch failed: expected context not found.")
+
+path.write_text(s.replace(old, new, 1), encoding="utf-8")
+print("Refactored pk handling in", path)
+PY
+```
+
+THOUGHT: I’ll re-run the minimal reproduction script to ensure the refactor still fixes `option__pk` and doesn’t reintroduce E015.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+import django
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=["django.contrib.contenttypes"],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        SECRET_KEY="x",
+    )
+django.setup()
+
+test_app_mod = types.ModuleType("test_app")
+test_app_apps_mod = types.ModuleType("test_app.apps")
+sys.modules["test_app"] = test_app_mod
+sys.modules["test_app.apps"] = test_app_apps_mod
+
+from django.apps import AppConfig
+class TestAppConfig(AppConfig):
+    name = "test_app"
+    label = "test_app"
+    path = "/tmp"
+test_app_apps_mod.TestAppConfig = TestAppConfig
+
+from django.db import models
+from django.test.utils import isolate_apps
+
+with isolate_apps("test_app.apps.TestAppConfig"):
+    class Option(models.Model):
+        class Meta:
+            app_label = "test_app"
+
+    class SomeModel(models.Model):
+        option = models.ForeignKey(Option, on_delete=models.CASCADE)
+        class Meta:
+            app_label = "test_app"
+            ordering = ["option__pk"]
+
+    errors = SomeModel.check()
+    print("Errors:", [(e.id, e.msg) for e in errors])
+    assert not any(e.id == "models.E015" for e in errors), "models.E015 still raised for option__pk"
+print("OK")
+PY
+```
+
+THOUGHT: Before finalizing, I want to re-open the modified ordering-check block to confirm it’s clean, correctly indented, and that the try/except still behaves as intended with the added pk alias handling.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '1700,1730p'
+```
+
+THOUGHT: The fix is implemented in the model ordering checks to treat `pk` as a valid alias when used after a relation lookup (e.g., `option__pk`), preventing the erroneous models.E015. I’ll now stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

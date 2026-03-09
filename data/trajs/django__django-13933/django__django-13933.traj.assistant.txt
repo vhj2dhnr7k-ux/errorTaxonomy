@@ -1,0 +1,191 @@
+THOUGHT: I need to locate the implementation of `ModelChoiceField`/`ModelMultipleChoiceField` in this codebase to understand how validation errors are raised and where to inject the invalid value into the `invalid_choice` error message. First I’ll inspect the repository structure.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command appears to have included a non-ASCII flag, causing `ls` to error. I’ll rerun a standard directory listing to see the repository layout and find where the form fields are implemented.
+
+```bash
+ls -la
+```
+
+THOUGHT: This is the Django codebase. The behavior described relates to `ModelChoiceField`/`ModelMultipleChoiceField`, which live in `django/forms/models.py`. I’ll locate the relevant class definitions and where `ValidationError` for `invalid_choice` is raised so we can adjust it to include the invalid value in the error params.
+
+```bash
+grep -RIn --line-number "class ModelChoiceField\|class ModelMultipleChoiceField\|invalid_choice" django/forms | head -n 80
+```
+
+THOUGHT: I’ve found the relevant code in `django/forms/models.py`, including where `ModelChoiceField` raises `invalid_choice` without params. Next I’ll open the surrounding source to see exactly how `to_python()`/`clean()` handle invalid values so I can pass `params={'value': ...}` consistently with `ChoiceField`.
+
+```bash
+nl -ba django/forms/models.py | sed -n '1160,1405p'
+```
+
+THOUGHT: The previous snippet was truncated; I need to zoom into the exact part of `ModelChoiceField.to_python()` where it raises `invalid_choice` so I can modify it to include `params={'value': ...}` and potentially update the default error message to match `ChoiceField`/`ModelMultipleChoiceField`.
+
+```bash
+nl -ba django/forms/models.py | sed -n '1258,1295p'
+```
+
+Need one command; view relevant part of django/forms/fields.py.
+THOUGHT: Before changing `ModelChoiceField`, I want to confirm how `ChoiceField` formats `invalid_choice` (message and `params`) so we can mirror that behavior and stay consistent with the codebase.
+
+```bash
+nl -ba django/forms/fields.py | sed -n '740,830p'
+```
+
+THOUGHT: The issue is that `ModelChoiceField.to_python()` raises `ValidationError` for `invalid_choice` without passing `params`, and its default error message doesn’t include `%(value)s`. I’ll update `ModelChoiceField.default_error_messages['invalid_choice']` to include `%(value)s` (matching `ChoiceField`/`ModelMultipleChoiceField`) and update the `ValidationError` raise to pass `params={'value': value}` so customized messages can display the invalid input.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/models.py")
+src = path.read_text(encoding="utf-8")
+
+old_msg = (
+"    default_error_messages = {\n"
+"        'invalid_choice': _('Select a valid choice. That choice is not one of'\n"
+"                            ' the available choices.'),\n"
+"    }\n"
+)
+new_msg = (
+"    default_error_messages = {\n"
+"        'invalid_choice': _('Select a valid choice. %(value)s is not one of the available choices.'),\n"
+"    }\n"
+)
+
+old_raise = "raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')"
+new_raise = (
+"raise ValidationError(\n"
+"                self.error_messages['invalid_choice'],\n"
+"                code='invalid_choice',\n"
+"                params={'value': value},\n"
+"            )"
+)
+
+if old_msg not in src:
+    raise SystemExit("Expected ModelChoiceField.default_error_messages block not found; aborting.")
+if old_raise not in src:
+    raise SystemExit("Expected ModelChoiceField invalid_choice raise not found; aborting.")
+
+src = src.replace(old_msg, new_msg, 1)
+src = src.replace(old_raise, new_raise, 1)
+
+path.write_text(src, encoding="utf-8")
+print("Patched django/forms/models.py")
+PY
+```
+
+THOUGHT: Now I should inspect the modified section to ensure indentation and formatting are correct and consistent with surrounding code, and confirm there are no syntax issues.
+
+```bash
+python -c "import itertools; p='django/forms/models.py'; import linecache as lc; [print(f'{i:5d}:'+lc.getline(p,i), end='') for i in range(1184,1291)]"
+```
+
+THOUGHT: The previous view used `linecache`, which can show cached/stale lines. I’ll re-read the relevant portion of `django/forms/models.py` directly via `nl|sed` to confirm the `ValidationError` now includes `params={'value': value}` and the multi-line formatting is correct.
+
+```bash
+nl -ba django/forms/models.py | sed -n '1278,1296p'
+```
+
+THOUGHT: The default error message change applied, but the `ValidationError` in `ModelChoiceField.to_python()` still doesn’t pass `params={'value': value}`—my earlier replace likely hit a different `invalid_choice` raise earlier in the file. I’ll patch the specific `except ... DoesNotExist` block inside `ModelChoiceField.to_python()` to include params, leaving other `invalid_choice` errors untouched.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/models.py")
+src = path.read_text(encoding="utf-8")
+
+old_block = (
+"        except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n"
+"            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n"
+)
+new_block = (
+"        except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n"
+"            raise ValidationError(\n"
+"                self.error_messages['invalid_choice'],\n"
+"                code='invalid_choice',\n"
+"                params={'value': value},\n"
+"            )\n"
+)
+
+if old_block not in src:
+    raise SystemExit("Target ModelChoiceField.to_python() except block not found; aborting.")
+
+src = src.replace(old_block, new_block, 1)
+path.write_text(src, encoding="utf-8")
+print("Updated ModelChoiceField.to_python() invalid_choice ValidationError to include params.")
+PY
+```
+
+THOUGHT: Verify the modified `to_python()` now raises `ValidationError` with the new multi-line structure and value params, and ensure surrounding code looks correct.
+
+```bash
+nl -ba django/forms/models.py | sed -n '1276,1298p'
+```
+
+THOUGHT: I previously attempted a global-ish replacement and it likely modified a different `invalid_choice` raise elsewhere in `django/forms/models.py` (e.g., inline FK validation). I need to audit all `invalid_choice` ValidationError raises in this file to ensure only `ModelChoiceField` (and existing `ModelMultipleChoiceField`) include `params={'value': ...}` where appropriate.
+
+```bash
+grep -n "invalid_choice" -n django/forms/models.py | head -n 60
+```
+
+THOUGHT: There are lines around 1135 that now appear to be a multi-line ValidationError for `invalid_choice`, likely altered by my first replacement. I need to inspect that section to ensure it still behaves correctly and, if necessary, restore it (it’s probably unrelated to `ModelChoiceField`). I’ll view a small slice around those lines.
+
+```bash
+nl -ba django/forms/models.py | sed -n '1090,1150p'
+```
+
+THOUGHT: My first broad replacement unintentionally changed `InlineForeignKeyField.clean()` to pass `params={'value': value}` for `invalid_choice`. That’s unrelated to the PR and could be an unintended behavioral/API change. I’ll revert that specific `ValidationError` back to its original simple form (no params), while keeping the intended `ModelChoiceField` fix.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/models.py")
+src = path.read_text(encoding="utf-8")
+
+old = (
+"            raise ValidationError(\n"
+"                self.error_messages['invalid_choice'],\n"
+"                code='invalid_choice',\n"
+"                params={'value': value},\n"
+"            )\n"
+)
+new = "            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n"
+
+if old not in src:
+    raise SystemExit("Did not find the unexpected InlineForeignKeyField ValidationError block to revert; aborting.")
+
+src = src.replace(old, new, 1)
+path.write_text(src, encoding="utf-8")
+print("Reverted InlineForeignKeyField invalid_choice ValidationError to not include params.")
+PY
+```
+
+THOUGHT: Re-check that `InlineForeignKeyField` is restored, and `ModelChoiceField.to_python()` still includes params. I’ll view both relevant snippets quickly.
+
+```bash
+nl -ba django/forms/models.py | sed -n '1124,1142p;1278,1297p'
+```
+
+THOUGHT: I’ve updated `ModelChoiceField` to include the invalid value in both the default `invalid_choice` message and the `ValidationError` params. Before submitting, I should ensure there are no syntax/indentation issues by compiling the modified module.
+
+```bash
+python -m compileall -q django/forms/models.py
+```
+
+THOUGHT: The fix is complete and compiles. I’ll stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command likely timed out because `git add -A` and/or `git diff --cached` scanned the whole (large) repo. I’ll stage only the modified source file and show the cached diff just for that file to complete submission efficiently.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/forms/models.py && git diff --cached django/forms/models.py
+```

@@ -1,0 +1,117 @@
+THOUGHT: I need to locate the auto-reloader implementation and how it respawns the child process. The bug suggests Python “-X” options (sys._xoptions) aren’t being preserved when Django restarts under the reloader. First step is to inspect the repository layout and find the autoreload code to modify.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` flags were mangled (likely due to a locale/encoding issue), so I’ll rerun a simple, standard directory listing from /testbed to inspect the repo structure and proceed to find the autoreloader code.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django codebase. The issue should be in the auto-reloader logic that respawns the process. I’ll search for the reloader entrypoints (e.g., `run_with_reloader`, `restart_with_reloader`) to find where the child process argv/env is constructed so we can ensure `-X` options are preserved.
+
+```bash
+cd /testbed && rg -n "run_with_reloader|restart_with_reloader|StatReloader|get_child_arguments|DJANGO_AUTORELOAD_ENV" django
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate the Django autoreload implementation and the functions that restart the process. Once found, we can inspect how argv is built and where `-X` options are being dropped.
+
+```bash
+cd /testbed && grep -RIn --line-number "run_with_reloader\|restart_with_reloader\|StatReloader\|get_child_arguments\|DJANGO_AUTORELOAD" django
+```
+
+THOUGHT: The key functions are `get_child_arguments()` and `restart_with_reloader()` in `django/utils/autoreload.py`. I need to inspect how Django currently reconstructs the Python invocation for the child process, and verify whether it omits CPython `-X` options (e.g., `-X utf8`). I’ll view the relevant section of the file around `get_child_arguments()` and `restart_with_reloader()`.
+
+```bash
+cd /testbed && nl -ba django/utils/autoreload.py | sed -n '180,320p'
+```
+
+THOUGHT: The child process argv is built in `django/utils/autoreload.py:get_child_arguments()`. It currently preserves `-W` warning options but drops CPython interpreter `-X` options, which explains the encoding flipping after reload (e.g., `-X utf8` not being passed). I’ll patch `get_child_arguments()` to append `sys._xoptions` (when present) as `-X` arguments so the reloaded subprocess matches the original interpreter configuration.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/utils/autoreload.py")
+src = path.read_text(encoding="utf-8")
+
+old = "    args = [sys.executable] + ['-W%s' % o for o in sys.warnoptions]\n"
+if old not in src:
+    raise SystemExit("Target line not found; file layout changed.")
+
+new = old + (
+    "    # Preserve CPython -X options (sys._xoptions) when restarting.\n"
+    "    # For example, this keeps `python -X utf8 manage.py runserver` using\n"
+    "    # UTF-8 after a reload on Windows.\n"
+    "    for opt, val in getattr(sys, '_xoptions', {}).items():\n"
+    "        if val is True or val is None:\n"
+    "            args += ['-X', opt]\n"
+    "        else:\n"
+    "            args += ['-X', f'{opt}={val}']\n"
+)
+
+path.write_text(src.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to review the modified portion to ensure the change is correctly inserted, follows code style, and won’t break on non-CPython or older versions. Then we should run a small sanity check (import and call get_child_arguments) to ensure it includes -X entries when sys._xoptions is set.
+
+```bash
+cd /testbed && nl -ba django/utils/autoreload.py | sed -n '208,270p'
+```
+
+THOUGHT: I should validate the change behaves as intended by simulating an interpreter with `sys._xoptions` set and confirming `get_child_arguments()` includes corresponding `-X` flags. This quick runtime check helps ensure no syntax/style issues and that the argv construction now preserves xoptions.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+from django.utils.autoreload import get_child_arguments
+
+# Simulate a CPython -X option; sys._xoptions is a dict on CPython.
+if hasattr(sys, "_xoptions"):
+    sys._xoptions["utf8"] = True
+    sys._xoptions["warn_default_encoding"] = True
+    sys._xoptions["faulthandler"] = "1"
+
+args = get_child_arguments()
+print("HAS_-X_utf8:", ("-X" in args and "utf8" in args))
+print("ARGS_SLICE:", args[:20])
+PY
+```
+
+THOUGHT: The check failed because when running code via stdin, `sys.argv[0]` is `'-'`, which triggers the “script does not exist” branch in `get_child_arguments()`. I’ll rerun the sanity test after setting `sys.argv[0]` to an existing file path so we can confirm `-X` options appear in the constructed argv.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+from pathlib import Path
+from django.utils.autoreload import get_child_arguments
+
+# Ensure argv[0] points to an existing path for this test.
+sys.argv[0] = str(Path("manage.py").resolve()) if Path("manage.py").exists() else str(Path("setup.py").resolve())
+
+if hasattr(sys, "_xoptions"):
+    sys._xoptions["utf8"] = True
+    sys._xoptions["warn_default_encoding"] = True
+    sys._xoptions["faulthandler"] = "1"
+
+args = get_child_arguments()
+print("ARGS_HEAD:", args[:30])
+print("INCLUDES_-X_utf8:", ["-X", "utf8"] in [args[i:i+2] for i in range(len(args)-1)])
+print("INCLUDES_-X_faulthandler=1:", "faulthandler=1" in args)
+PY
+```
+
+THOUGHT: The fix is in place; now I should inspect the repository diff to ensure only the intended source change was made and it looks correct. After confirming, we can proceed to final submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is minimal and addresses the issue by preserving `-X` options. No tests/configs were changed. I’ll stage and output the final patch for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

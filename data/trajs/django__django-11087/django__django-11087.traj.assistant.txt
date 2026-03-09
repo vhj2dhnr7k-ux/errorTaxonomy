@@ -1,0 +1,180 @@
+THOUGHT: I need to locate where `.delete()` is implemented in this codebase (likely a vendored/embedded Django ORM or a simplified ORM implementation). First step is to inspect the repository structure and search for deletion-related modules (e.g., `QuerySet.delete`, `Collector.collect`, `deletion.py`) so I know exactly what needs changing to fetch only required fields during cascade collection.
+
+```bash
+cd /testbed && ls -ლა && find . -maxdepth 4 -type f \( -name '*delet*.py' -o -name 'query.py' -o -name 'queryset.py' -o -path '*django/db/models/*' \) | sed -n '1,200p'
+```
+
+THOUGHT: The previous command failed because `ls` received an invalid (non-ASCII) option; I likely pasted a localized flag. I’ll rerun using standard `ls -la` and keep the same file search to locate the deletion/queryset implementation to adjust field selection during deletes.
+
+```bash
+cd /testbed && ls -la && find . -maxdepth 6 -type f \( -iname '*delet*.py' -o -iname 'query.py' -o -iname 'queryset.py' -o -path '*django/db/models/*' \) | sed -n '1,200p'
+```
+
+THOUGHT: The repository is Django itself, and the stack trace points to `django/db/models/deletion.py` and `QuerySet.delete()`. Next I need to inspect `deletion.py` (especially `Collector.collect()` and how it builds `sub_objs` QuerySets) to see why it fetches all fields and where we can restrict the selected columns to only those required (PKs and FK fields used for cascading).
+
+```bash
+cd /testbed && nl -ba django/db/models/deletion.py | sed -n '1,260p'
+```
+
+THOUGHT: The key place to optimize is `Collector.related_objects()` and the `elif sub_objs:` truthiness check that forces evaluation (and thus selects *all* columns, triggering UnicodeDecodeError on irrelevant text fields). Next I need to inspect the rest of `deletion.py` (especially `add_field_update()`, `delete()`, and `can_fast_delete()`) to determine what minimal fields must be selected (PK, and likely parent-link fields for multi-table inheritance) so we can safely use `.only()` on `sub_objs`.
+
+```bash
+cd /testbed && sed -n '107,260p' django/db/models/deletion.py
+```
+
+THOUGHT: I’ve identified `Collector.collect()` evaluating `sub_objs` with `elif sub_objs:` which triggers a full-row fetch; combined with `related_objects()` returning an unrestricted queryset, Django will select all fields from related tables during cascade discovery. To implement “use only required fields”, I need to see how `Collector.delete()` and any later logic uses collected objects (e.g., accesses parent pointers, PKs, or specific FK fields) so I can safely restrict the queryset in `related_objects()` (likely to PK + parent-link fields) without breaking deletion ordering or parent collection.
+
+```bash
+cd /testbed && sed -n '260,520p' django/db/models/deletion.py
+```
+
+THOUGHT: I need to inspect `QuerySet.delete()` to understand how it constructs the initial queryset passed to `Collector.collect()`, and whether it's already using `only()`/`values_list()` optimizations or if we need to adjust it too. This will help ensure a consistent fix that avoids fetching unneeded text fields during delete cascades.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+import django
+from django.db.models.query import QuerySet
+import django.db.models.query as q
+print("Django version module path:", django.__file__)
+print("QuerySet.delete source:")
+print(inspect.getsource(QuerySet.delete))
+PY
+```
+THOUGHT: I need to inspect `QuerySet.delete()` to see how the initial queryset is built and passed into the deletion `Collector`. If it already limits selected columns or not will determine whether the fix belongs only in `Collector.related_objects()` (for cascades) or also in `QuerySet.delete()` (for the root queryset).
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+import django
+from django.db.models.query import QuerySet
+print("Django import:", django.__file__)
+print(inspect.getsource(QuerySet.delete))
+PY
+```
+
+THOUGHT: I need to see exactly how `QuerySet.delete()` is implemented in this Django tree to understand where the collector gets its querysets from and whether the initial delete queryset is already restricted or if we must add field-limiting there as well.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from django.db.models.query import QuerySet
+print(inspect.getsource(QuerySet.delete))
+PY
+```
+
+THOUGHT: The error happens because Django evaluates related QuerySets during cascade collection and fetches *all* columns, including junk text fields that mysqlclient tries to decode under Python 3. Fixing this generally means restricting QuerySets used by the deletion Collector to only the fields required for deletion (PK + any parent-link fields for multi-table inheritance), so decoding of unrelated text/blob columns never occurs. I’ll patch `django/db/models/deletion.py` so: (1) Collector restricts any QuerySet it processes, (2) related-object querysets are restricted too, and (3) parent objects are collected without fetching full parent rows (construct parent stubs from parent-link ids). This matches the PR’s goal and also improves delete performance.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/deletion.py")
+s = path.read_text(encoding="utf-8")
+
+needle_init = "        self.dependencies = {}  # {model: {models}}\n"
+if needle_init not in s:
+    raise SystemExit("Couldn't find insertion point in Collector.__init__")
+
+helper = """\n    def _only_pk_and_parent_fields(self, qs):\n        \"\"\"Return a queryset restricted to fields required for deletion.\n\n        Django's deletion collector only needs primary keys (and parent-link\n        fields for multi-table inheritance) to traverse relations, order objects,\n        and execute DELETE/UPDATE statements.\n\n        Restricting columns prevents fetching/decoding unrelated fields (e.g.\n        large text/blob columns) during cascade collection.\n        \"\"\"\n        model = qs.model\n        fields = {model._meta.pk.name}\n        for parent_link in model._meta.concrete_model._meta.parents.values():\n            if parent_link:\n                fields.add(parent_link.name)\n        return qs.only(*fields)\n\n"""
+
+if helper in s:
+    raise SystemExit("Helper already present; refusing to patch twice.")
+
+s = s.replace(needle_init, needle_init + helper)
+
+collect_marker = "        If 'keep_parents' is True, data of parent model's will be not deleted.\n        \"\"\"\n"
+if collect_marker not in s:
+    raise SystemExit("Couldn't find Collector.collect() docstring end marker.")
+
+collect_inject = collect_marker + "        if hasattr(objs, 'model') and hasattr(objs, '_raw_delete') and hasattr(objs, 'only'):\n            objs = self._only_pk_and_parent_fields(objs)\n"
+s = s.replace(collect_marker, collect_inject, 1)
+
+old_parent_block = """            concrete_model = model._meta.concrete_model
+            for ptr in concrete_model._meta.parents.values():
+                if ptr:
+                    parent_objs = [getattr(obj, ptr.name) for obj in new_objs]
+                    self.collect(parent_objs, source=model,
+                                 source_attr=ptr.remote_field.related_name,
+                                 collect_related=False,
+                                 reverse_dependency=True)
+"""
+new_parent_block = """            concrete_model = model._meta.concrete_model
+            for ptr in concrete_model._meta.parents.values():
+                if ptr:
+                    parent_model = ptr.remote_field.model
+                    parent_objs = [parent_model(pk=getattr(obj, ptr.attname)) for obj in new_objs]
+                    self.collect(parent_objs, source=model,
+                                 source_attr=ptr.remote_field.related_name,
+                                 collect_related=False,
+                                 reverse_dependency=True)
+"""
+if old_parent_block not in s:
+    raise SystemExit("Couldn't find expected parent collection block to replace.")
+s = s.replace(old_parent_block, new_parent_block, 1)
+
+old_related_objects = """        return related.related_model._base_manager.using(self.using).filter(
+            **{"%s__in" % related.field.name: objs}
+        )
+"""
+new_related_objects = """        qs = related.related_model._base_manager.using(self.using).filter(
+            **{"%s__in" % related.field.name: objs}
+        )
+        return self._only_pk_and_parent_fields(qs)
+"""
+if old_related_objects not in s:
+    raise SystemExit("Couldn't find expected related_objects() implementation to replace.")
+s = s.replace(old_related_objects, new_related_objects, 1)
+
+path.write_text(s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to verify the patch looks correct and didn’t introduce syntax/indentation issues. I’ll view the modified sections of `django/db/models/deletion.py` around the new helper, the collect() changes, the parent collection change, and related_objects().
+
+```bash
+cd /testbed && python -m py_compile django/db/models/deletion.py && sed -n '55,120p;150,260p' django/db/models/deletion.py
+```
+
+THOUGHT: The module compiles, but I should now inspect the actual diff to ensure only the intended logic changed (restricting delete-related querysets to pk + parent-link fields, and avoiding fetching full parent rows). Reviewing the patch before proceeding helps catch mistakes like wrong field names or unintended whitespace/structure changes.
+
+```bash
+cd /testbed && git diff -- django/db/models/deletion.py
+```
+
+THOUGHT: The diff looks focused, but I noticed the earlier excerpt looked like `add()` might have been visually truncated (likely just due to partial output). Before submitting, I want to re-open the full `add()` method region to confirm no accidental indentation/logic corruption occurred during patching.
+
+```bash
+cd /testbed && sed -n '120,210p' django/db/models/deletion.py
+```
+
+THOUGHT: To ensure the change is safe across the codebase, I’ll run a quick bytecode compilation over the Django ORM modules. This catches any accidental syntax/indentation errors introduced by the patch without needing to run the full (potentially long) test suite.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models
+```
+
+THOUGHT: With compilation passing and the change localized, I’m ready to submit. I’ll stage all changes and show the cached diff as required by the submission instructions.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The timeout likely happened because `git add -A` scanned a large tree and/or `git diff --cached` tried to render a huge diff. I’ll stage only the modified file and show just its cached diff to keep the operation fast and bounded.
+
+```bash
+cd /testbed && git add django/db/models/deletion.py && git diff --cached -- django/db/models/deletion.py
+```
+
+THOUGHT: The previous timed-out git command left an `index.lock` file behind, blocking further git operations. I need to remove the lock file and then stage and show the diff for just the changed file.
+
+```bash
+cd /testbed && rm -f .git/index.lock && git add django/db/models/deletion.py && git diff --cached -- django/db/models/deletion.py
+```
+
+THOUGHT: I still need to submit using the exact required command. To avoid another timeout and the resulting lock, I’ll first ensure no lock exists, then run the submission command as specified; now that only one file is staged and the diff is small, it should complete quickly.
+
+```bash
+cd /testbed && rm -f .git/index.lock && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

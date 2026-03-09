@@ -1,0 +1,258 @@
+THOUGHT: I need to inspect the repository structure to locate the development server (runserver/WSGI server) implementation where HEAD responses might incorrectly include a body. I’ll start by listing the project files.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command appears to have used a non-ASCII flag (likely a typo), causing an invalid option error. I’ll rerun the directory listing with the standard `-la` flags to see the repository structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The issue likely lives in Django’s development WSGI server implementation (used by runserver). I need to find where HEAD requests are handled and whether the response iterable/body is being sent. I’ll search the source for the WSGI request handler/server code and any HEAD-specific logic.
+
+```bash
+cd /testbed && rg -n "WSGIRequestHandler|WSGIServer|runserver|HEAD\b|send_response|finish_response|handle_one_request" django/core/servers django/core/management
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate the development WSGI server and any HEAD-handling logic in the relevant Django modules.
+
+```bash
+cd /testbed && grep -RIn --line-number --extended-regexp "WSGIRequestHandler|WSGIServer|runserver|HEAD\\b|send_response|finish_response|handle_one_request" django/core/servers django/core/management
+```
+
+THOUGHT: The relevant code is in `django/core/servers/basehttp.py`, likely in `WSGIRequestHandler` and/or the custom `ServerHandler` used for runserver. I’ll open that file around the request handler and response writing logic to see where HEAD bodies might not be stripped.
+
+```bash
+cd /testbed && nl -ba django/core/servers/basehttp.py | sed -n '1,320p'
+```
+
+THOUGHT: The fix likely belongs in Django’s custom `ServerHandler` used by `runserver` (`django/core/servers/basehttp.py`). I need to inspect the elided middle of that class (especially any `write()` / response body handling) to see if it differs from `wsgiref` and where we can suppress output for `HEAD` requests.
+
+```bash
+cd /testbed && nl -ba django/core/servers/basehttp.py | sed -n '105,190p'
+```
+
+THOUGHT: To fix HEAD handling properly in Django’s runserver, I need to understand how `wsgiref`’s `ServerHandler` / `BaseHandler` iterates the response and writes the body. Then I can override the right hook (likely `finish_response()` or `write()`) in `django/core/servers/basehttp.py::ServerHandler` to ensure headers are sent but the body is not written for `REQUEST_METHOD=HEAD`. I’ll inspect the stdlib `wsgiref` handler source via Python’s `inspect`.
+
+```bash
+cd /testbed && python -c "import inspect, wsgiref.handlers, wsgiref.simple_server; print('BaseHandler.finish_response:\\n', inspect.getsource(wsgiref.handlers.BaseHandler.finish_response)); print('\\nServerHandler.write:\\n', inspect.getsource(wsgiref.simple_server.ServerHandler.write))"
+```
+
+Need one command each. We'll inspect finish_content and send_headers? Use python inspect for finish_content and send_headers.
+THOUGHT: To suppress the body for HEAD safely, I need to see how `wsgiref` finalizes responses (`finish_content`, `send_headers`) so I can override the minimal methods in Django’s `ServerHandler` while still sending correct headers (e.g., Content-Length) and properly closing the response.
+
+```bash
+cd /testbed && python -c "import inspect, wsgiref.handlers; print('BaseHandler.finish_content:\\n', inspect.getsource(wsgiref.handlers.BaseHandler.finish_content)); print('\\nBaseHandler.send_headers:\\n', inspect.getsource(wsgiref.handlers.BaseHandler.send_headers))"
+```
+
+THOUGHT: `wsgiref` mentions HEAD requests in `finish_content()`, implying it expects HEAD to be handled by the server layer. I need to inspect `BaseHandler.cleanup_headers()` to see whether it computes/adjusts `Content-Length` based on `bytes_sent`, since skipping the body might otherwise break `Content-Length` semantics. This will guide whether to override `finish_response()` or `write()` in Django’s `ServerHandler`.
+
+```bash
+cd /testbed && python -c "import inspect, wsgiref.handlers; print(inspect.getsource(wsgiref.handlers.BaseHandler.cleanup_headers))"
+```
+
+THOUGHT: `cleanup_headers()` calls `set_content_length()` if missing, so I need to see how `set_content_length()` behaves (especially for HEAD). If it relies on `bytes_sent` from `write()`, then overriding `finish_response()` to avoid iterating/writing body might leave Content-Length unset/incorrect unless the app sets it. Understanding this will help decide the safest override.
+
+```bash
+cd /testbed && python -c "import inspect, wsgiref.handlers; print(inspect.getsource(wsgiref.handlers.BaseHandler.set_content_length))"
+```
+
+THOUGHT: The bug is that Django’s development server (runserver) is sending the response body for HTTP HEAD requests. The correct fix point is `django/core/servers/basehttp.py`’s custom `ServerHandler`, which controls iterating over the WSGI result and writing to the socket. I’ll override `finish_response()` so that for `REQUEST_METHOD == "HEAD"` it sends headers (`finish_content()`), does not iterate/write the body (nor sendfile), and still properly closes the result iterable and handler.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/core/servers/basehttp.py")
+s = path.read_text(encoding="utf-8")
+
+needle = """    def close(self):
+        self.get_stdin().read()
+        super().close()
+"""
+
+if "def finish_response(self):" in s:
+    raise SystemExit("finish_response() already exists; aborting to avoid duplicate insertion.")
+
+insert = """    def finish_response(self):
+        # HEAD responses must not include a message-body (RFC 9110 Section 9.3.2).
+        # Common production WSGI servers handle this automatically, but Django's
+        # development server must do it itself.
+        if self.environ.get("REQUEST_METHOD") == "HEAD":
+            try:
+                # Ensure headers are sent, but don't iterate/write the body.
+                self.finish_content()
+            except Exception:
+                # Close the iterable returned by the WSGI application on error.
+                if hasattr(self.result, "close"):
+                    self.result.close()
+                raise
+            else:
+                if hasattr(self.result, "close"):
+                    self.result.close()
+                # BaseHandler.close() resets internal state.
+                self.close()
+            return
+        super().finish_response()
+
+"""
+
+if needle not in s:
+    raise SystemExit("Expected insertion point not found.")
+
+s = s.replace(needle, insert + needle)
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve inserted a `finish_response()` override. Now I need to verify the resulting code looks correct (indentation, imports, placement) and that it won’t break normal requests. I’ll print the relevant portion of `basehttp.py` around the modified `ServerHandler` class.
+
+```bash
+cd /testbed && nl -ba django/core/servers/basehttp.py | sed -n '105,175p'
+```
+
+THOUGHT: The current `finish_response()` override prevents iterating/writing the body for HEAD, but it unintentionally triggers wsgiref’s default `Content-Length: 0` behavior (and may still allow bodies via the WSGI `write()` callable). To make runserver compliant and robust, I’ll update `ServerHandler` to (1) skip wsgiref’s automatic Content-Length calculation for HEAD when the app didn’t set it, so we don’t incorrectly send `Content-Length: 0`, (2) override `write()` to discard any body bytes for HEAD while still sending headers, and (3) adjust `finish_response()` to send headers without forcing a default Content-Length and then close cleanly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/core/servers/basehttp.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(r"(?ms)^    def cleanup_headers\(self\):\n.*?^    def close\(self\):\n")
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Couldn't find ServerHandler cleanup_headers..close block to replace.")
+
+replacement = """    def cleanup_headers(self):
+        # For HEAD requests, don't let wsgiref automatically add Content-Length.
+        # Its default calculation can set Content-Length to "0" before any body
+        # is written/iterated, which is misleading for typical Django responses.
+        if self.environ.get("REQUEST_METHOD") != "HEAD" or "Content-Length" in self.headers:
+            super().cleanup_headers()
+
+        # HTTP/1.1 requires support for persistent connections. Send 'close' if
+        # the content length is unknown to prevent clients from reusing the
+        # connection.
+        if "Content-Length" not in self.headers:
+            self.headers["Connection"] = "close"
+        # Persistent connections require threading server.
+        elif not isinstance(self.request_handler.server, socketserver.ThreadingMixIn):
+            self.headers["Connection"] = "close"
+        # Mark the connection for closing if it's set as such above or if the
+        # application sent the header.
+        if self.headers.get("Connection") == "close":
+            self.request_handler.close_connection = True
+
+    def write(self, data):
+        # HEAD responses must not include a message-body (RFC 9110 Section 9.3.2).
+        if self.environ.get("REQUEST_METHOD") == "HEAD":
+            assert type(data) is bytes, "write() argument must be a bytes instance"
+            if not self.status:
+                raise AssertionError("write() before start_response()")
+            elif not self.headers_sent:
+                # Before the first output, send the stored headers.
+                self.bytes_sent = len(data)
+                self.send_headers()
+            else:
+                self.bytes_sent += len(data)
+            # Discard any body bytes for HEAD.
+            self._flush()
+            return
+        return super().write(data)
+
+    def finish_response(self):
+        # HEAD responses must not include a message-body (RFC 9110 Section 9.3.2).
+        if self.environ.get("REQUEST_METHOD") == "HEAD":
+            try:
+                # Ensure headers are sent, but don't iterate/write the body.
+                if not self.headers_sent:
+                    self.send_headers()
+            except Exception:
+                if hasattr(self.result, "close"):
+                    self.result.close()
+                raise
+            else:
+                if hasattr(self.result, "close"):
+                    self.result.close()
+                # BaseHandler.close() resets internal state.
+                self.close()
+            return
+        super().finish_response()
+
+    def close(self):
+"""
+
+s2 = s[: m.start()] + replacement + s[m.end():]
+path.write_text(s2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I replaced the block; now I need to inspect the updated section for correctness (indentation, no duplicate defs, and proper `close()` method body). Then I can run a minimal reproduction using Django’s internal server handler directly (without editing tests) by spinning up a tiny WSGI app with `basehttp.run()` and issuing a HEAD request to verify no body is returned and no broken pipe.
+
+```bash
+cd /testbed && nl -ba django/core/servers/basehttp.py | sed -n '120,220p'
+```
+
+THOUGHT: I need to validate the fix end-to-end by exercising Django’s development WSGI server stack directly: start a tiny server using `WSGIServer`/`WSGIRequestHandler`, send a raw HEAD request over a socket, read until the server closes the connection, and confirm that no response body bytes are present after the headers (and specifically that the sample body string doesn’t appear).
+
+```bash
+cd /testbed && python - <<'PY'
+import socket, threading, time
+from django.core.servers import basehttp
+
+def app(environ, start_response):
+    body = b"HELLO_BODY"
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [body]
+
+httpd = basehttp.WSGIServer(("127.0.0.1", 0), basehttp.WSGIRequestHandler)
+httpd.set_app(app)
+port = httpd.server_port
+
+t = threading.Thread(target=httpd.serve_forever, daemon=True)
+t.start()
+time.sleep(0.1)
+
+req = b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(req)
+
+chunks = []
+while True:
+    data = s.recv(4096)
+    if not data:
+        break
+    chunks.append(data)
+s.close()
+
+raw = b"".join(chunks)
+header_end = raw.find(b"\r\n\r\n")
+assert header_end != -1, raw
+body = raw[header_end + 4 :]
+
+print(raw.decode("latin-1"))
+assert b"HELLO_BODY" not in body, (body, raw)
+assert body == b"", body
+
+httpd.shutdown()
+httpd.server_close()
+print("OK: no body for HEAD")
+PY
+```
+
+THOUGHT: The functional behavior now looks correct (HEAD returns headers only). Next I should review the actual code changes as a patch to ensure only the intended non-test file was modified and that the diff is clean and reviewable before submitting.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The change is confined to Django’s development server handler and fixes HEAD responses by preventing any body bytes from being written while still sending headers. I’ve validated via a direct WSGI server/socket reproduction that the body is empty. Next step is to stage the change and provide the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,454 @@
+THOUGHT: I need to locate where `lambdify` handles `Mod` and how `modules=[]` changes code generation. First I’ll inspect the repository structure to find the SymPy source tree and relevant printing/lambdify modules.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because the dash character was likely a non-ASCII dash. I’ll rerun the directory listing using a plain ASCII `-la` to see the repository layout and locate SymPy’s `lambdify` implementation.
+
+```bash
+ls -la
+```
+
+THOUGHT: Next I need to pinpoint where `lambdify` behaves differently when `modules=[]`. I’ll search the SymPy source for `lambdify` and especially logic around `modules` handling and `%`/`mod` printing to see where `Mod` is translated.
+
+```bash
+cd /testbed && rg -n "def lambdify|modules=\[\]|modules\s*==\s*\[\]|_print_Mod|print_Mod|% y|\\%|mod\\(" sympy/utilities sympy/printing sympy/codegen
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate `lambdify` and `Mod` printing/translation logic, especially any special-casing for `modules=[]` that might switch from `mod(x, y)` to `%` and accidentally trigger an algebraic rewrite.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' -E "def lambdify|modules=\[\]|modules[[:space:]]*==[[:space:]]*\[\]|_print_Mod|print_Mod|\\%[[:space:]]*y|mod\\(" sympy/utilities sympy/printing sympy/codegen
+```
+
+THOUGHT: The wrong result comes from Python operator precedence: printing `-Mod(x, y)` as `-x % y` is parsed as `(-x) % y`, not `-(x % y)`. This suggests the printer used when `modules=[]` is emitting `%` without adding needed parentheses when a leading unary `-` is applied. Next I’ll inspect the Python code printer implementation for `_print_Mod` and related precedence/parenthesizing logic.
+
+```bash
+cd /testbed && python -c "import inspect, sympy; import sympy.printing.pycode as pc; import sympy.utilities.lambdify as l; print('pycode:', pc.__file__); print('lambdify:', l.__file__); print('--- _print_Mod source ---'); import sympy.printing.pycode as pycode; import sympy.printing.printer as printer; from sympy.printing.pycode import PythonCodePrinter; import textwrap; print(textwrap.dedent(inspect.getsource(PythonCodePrinter._print_Mod)))"
+```
+
+THOUGHT: My previous introspection failed because I imported the `lambdify` *function* rather than the `sympy.utilities.lambdify` *module*. I’ll re-run using `importlib.import_module` and then inspect the PythonCodePrinter’s `_print_Mod` implementation to see how `%` is emitted and whether it should be parenthesized under unary minus.
+
+```bash
+cd /testbed && python - <<'PY'
+import importlib, inspect, textwrap
+lmb = importlib.import_module("sympy.utilities.lambdify")
+pycode = importlib.import_module("sympy.printing.pycode")
+from sympy.printing.pycode import PythonCodePrinter
+print("lambdify module:", lmb.__file__)
+print("pycode module:", pycode.__file__)
+print("--- PythonCodePrinter._print_Mod ---")
+print(textwrap.dedent(inspect.getsource(PythonCodePrinter._print_Mod)))
+PY
+```
+
+THOUGHT: The core issue is missing parentheses around a `Mod` expression when it appears under unary minus; this is governed by SymPy’s internal precedence table (`precedence(Mod(...))`). I’ll first check what precedence SymPy currently assigns to `Mod` (and unary minus/Mul) so we know whether to adjust precedence or printer logic.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Mod, symbols
+from sympy.printing.precedence import precedence
+x,y = symbols('x y')
+print("precedence(Mod(x,y)) =", precedence(Mod(x,y)))
+print("precedence(-Mod(x,y)) =", precedence(-Mod(x,y)))
+print("precedence(-x) =", precedence(-x))
+print("precedence(x%y) (as Mod) =", precedence(Mod(x,y)))
+PY
+```
+
+THOUGHT: To fix the missing parentheses, I need to see how `PythonCodePrinter` prints a multiplication by `-1` (since `-Mod(x, y)` is typically `Mul(-1, Mod(x, y))`). The `%` string comes from `_print_Mod`, but whether it’s wrapped in parentheses is controlled by `_print_Mul`/sign-handling. I’ll inspect the relevant methods in `sympy/printing/pycode.py` to understand where to add parenthesizing for `Mod` when it appears in a negated context.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, textwrap
+from sympy.printing.pycode import PythonCodePrinter
+for name in ["_print_Mul", "_print_Add", "_print_Pow", "_print_NegativeOne", "_print_Integer"]:
+    if hasattr(PythonCodePrinter, name):
+        print(f"--- {name} ---")
+        print(textwrap.dedent(inspect.getsource(getattr(PythonCodePrinter, name))))
+PY
+```
+
+THOUGHT: The bug likely comes from `_print_Mul` prefixing a unary `-` without considering Python’s precedence rules: `-(x % y)` must be parenthesized, otherwise Python parses `-x % y` as `(-x) % y`. To implement a correct, general fix, I need to inspect SymPy’s precedence definitions and available helper functions so I can choose the right precedence level (or special-case `Mod`) when a negative coefficient is printed as a leading unary minus.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, textwrap
+import sympy.printing.precedence as precmod
+print("precedence module:", precmod.__file__)
+print("--- precedence() ---")
+print(textwrap.dedent(inspect.getsource(precmod.precedence)))
+print("--- PRECEDENCE dict keys (sample) ---")
+print(sorted(list(precmod.PRECEDENCE.keys()))[:40], "...")
+print("Unary precedence?", any("Unary" in k or "Neg" in k for k in precmod.PRECEDENCE.keys()))
+PY
+```
+
+THOUGHT: I need the actual numeric precedence levels SymPy uses (especially for `Mul`, `Add`, `Pow`, and any custom handling for `Mod`) to decide how to parenthesize correctly. I’ll print the precedence constants and the specific precedence function for `Mod`/`Modulo` if present.
+
+```bash
+cd /testbed && python - <<'PY'
+import sympy.printing.precedence as p
+print("PRECEDENCE:", p.PRECEDENCE)
+print("\nPRECEDENCE_VALUES:", p.PRECEDENCE_VALUES)
+print("\nPRECEDENCE_FUNCTIONS:", sorted(p.PRECEDENCE_FUNCTIONS.keys()))
+for k in ["Mod", "Modulo", "PythonMod", "NegativeOne", "Mul", "Add"]:
+    if k in p.PRECEDENCE_FUNCTIONS:
+        print("\nfunction for", k, ":\n", p.PRECEDENCE_FUNCTIONS[k])
+    if k in p.PRECEDENCE_VALUES:
+        print("\nvalue for", k, ":", p.PRECEDENCE_VALUES[k])
+PY
+```
+
+THOUGHT: Before changing printing behavior, I need to see what existing (non-modifiable) tests expect for `Mod` in Python code printing. I’ll quickly search the test suite for occurrences of `%` or `Mod(` in `test_pycode.py` and lambdify tests so we can avoid breaking formatting expectations (e.g., whether `x % y` must be printed without extra parentheses).
+
+```bash
+cd /testbed && grep -RIn --line-number -E "doprint\(.*Mod|Mod\(.*\)|\%|x % y|mod\(x, y\)" sympy/printing/tests/test_pycode.py sympy/utilities/tests/test_lambdify.py
+```
+
+Need inspect parenthesize in pycode printer. We'll search quickly.
+THOUGHT: I need to see how `parenthesize` decides when to wrap subexpressions and whether `PythonCodePrinter` can override precedence locally (without changing global precedence for `Mod`, which could affect `str()` and other printers). I’ll inspect the base printer methods (`parenthesize`, any precedence hooks) to decide the cleanest fix (likely adding a Python-specific precedence for `Mod`/%).
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, textwrap, importlib
+printer = importlib.import_module("sympy.printing.printer")
+strp = importlib.import_module("sympy.printing.str")
+pycode = importlib.import_module("sympy.printing.pycode")
+from sympy.printing.printer import Printer
+from sympy.printing.str import StrPrinter
+from sympy.printing.pycode import PythonCodePrinter
+print("printer:", printer.__file__)
+print("--- Printer.parenthesize ---")
+print(textwrap.dedent(inspect.getsource(Printer.parenthesize)))
+print("--- Printer._print ---")
+print(textwrap.dedent(inspect.getsource(Printer._print)))
+print("--- StrPrinter.parenthesize (if overridden) ---")
+if StrPrinter.parenthesize is not Printer.parenthesize:
+    print(textwrap.dedent(inspect.getsource(StrPrinter.parenthesize)))
+else:
+    print("StrPrinter uses base Printer.parenthesize")
+print("--- PythonCodePrinter.parenthesize (if overridden) ---")
+if PythonCodePrinter.parenthesize is not Printer.parenthesize:
+    print(textwrap.dedent(inspect.getsource(PythonCodePrinter.parenthesize)))
+else:
+    print("PythonCodePrinter uses base Printer.parenthesize")
+PY
+```
+
+THOUGHT: The `Printer` base class apparently doesn’t define `parenthesize`; it’s likely implemented in `StrPrinter` (or another mixin). I’ll search the printing package for the `parenthesize` definition so I can understand and possibly adjust how `%` (Mod) is parenthesized under unary minus in the Python code printer.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' -E "def parenthesize\(" sympy/printing | head -n 50
+```
+
+THOUGHT: I’ll inspect `StrPrinter.parenthesize` since `PythonCodePrinter` likely inherits it, and see how it compares precedence using `precedence(item)` vs the given level and the `strict` flag. Then I can decide whether to change `_print_Mul` to call `parenthesize` with `strict=True` for certain cases (like `Mod` under a leading `-`), or adjust `_print_Mod` to lower its precedence in Python printing.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, textwrap
+from sympy.printing.str import StrPrinter
+print(textwrap.dedent(inspect.getsource(StrPrinter.parenthesize)))
+PY
+```
+
+THOUGHT: To implement a clean fix, I need to see whether printers have an overridable precedence mechanism (e.g., a `precedence` method or printer-local precedence table). If not, I can override `PythonCodePrinter.parenthesize` to special-case `Mod` and treat it like a multiplicative operator in Python (`%`). I’ll search the printing code for precedence-related hooks.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' -E "def (precedence|_precedence)|PRECEDENCE_FUNCTIONS|precedence\\(" sympy/printing/pycode.py sympy/printing/str.py sympy/printing/codeprinter.py sympy/printing/printer.py | head -n 200
+```
+THOUGHT: To implement a clean fix, I need to see whether printers have an overridable precedence mechanism (e.g., a `precedence` method or printer-local precedence table). If not, I can override `PythonCodePrinter.parenthesize` to special-case `Mod` and treat it like a multiplicative operator in Python (`%`). I’ll search the printing code for precedence-related hooks.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' -E "def (precedence|_precedence)|PRECEDENCE_FUNCTIONS|precedence\\(" sympy/printing/pycode.py sympy/printing/str.py sympy/printing/codeprinter.py sympy/printing/printer.py | head -n 200
+```
+
+THOUGHT: I accidentally issued duplicate commands previously. Now I’ll do a single search for any precedence/parenthesize hooks in the Python code printer stack to find the best place to implement a printer-local precedence adjustment for `Mod`/`%`.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' -E "def (precedence|_precedence)|PRECEDENCE_FUNCTIONS|precedence\\(" sympy/printing/pycode.py sympy/printing/str.py sympy/printing/codeprinter.py sympy/printing/printer.py | head -n 200
+```
+
+THOUGHT: I need to inspect `sympy/printing/pycode.py` around `_print_Mod` and the printing of unary minus/multiplication, to determine the smallest, most general fix (likely adjusting `_print_Mul` when it emits a leading `-` so that it parenthesizes the rest if it contains operators like `%`). I’ll view the relevant sections of `pycode.py`.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '180,280p'
+```
+
+THOUGHT: I now need to inspect the `PythonCodePrinter` class definition to see its inheritance and where best to override `parenthesize` (to apply Python-specific operator precedence for `%`/`Mod` without altering global SymPy precedence). I’ll print the relevant part of `sympy/printing/pycode.py` around the class header.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '1,120p'
+```
+
+THOUGHT: I need to locate where `PythonCodePrinter` is defined (likely subclassing `AbstractPythonCodePrinter`) to see if it already customizes precedence/parenthesize and to decide where to implement a Python-specific parenthesis rule for `%` under unary `-`. I’ll jump further down in `pycode.py` around where `PythonCodePrinter` is declared.
+
+```bash
+cd /testbed && grep -n "class PythonCodePrinter" -n sympy/printing/pycode.py
+```
+
+THOUGHT: I’ll inspect `PythonCodePrinter` class body around its definition to see how it prints `Mul`/negation and whether overriding `parenthesize` or `_print_Mul` there would be appropriate (since `_print_Mul` we saw earlier might belong to `StrPrinter` or `CodePrinter` vs this class). Understanding the inheritance will help implement a minimal fix only for the Python code printer used by `lambdify(modules=[])`.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '380,520p'
+```
+
+THOUGHT: The bad code `return (-x % y)` is produced by `lambdify`, which may use `lambdarepr` rather than `pycode`. Before implementing a fix in `pycode.py`, I need to confirm where `Mod` is printed as `%` in the lambdify pipeline and locate the relevant `_print_Mod`/parenthesizing code.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' -E "class .*Lambda|lambdarepr|_print_Mod|return.*%|\\%\\s*y" sympy/printing/lambdarepr.py sympy/utilities/lambdify.py sympy/printing | head -n 200
+```
+
+THOUGHT: The wrong evaluation with `modules=[]` comes from Python operator precedence: `-x % y` is parsed as `(-x) % y`, not `-(x % y)`. SymPy’s Python printers currently treat `Mod` as a function (high precedence) even though they print it with the `%` operator (multiplicative precedence). I’ll fix this by overriding `parenthesize` in `AbstractPythonCodePrinter` to use Python-appropriate precedence for `Mod` (treat it like `Mul`), so that `-Mod(x, y)` prints as `-(x % y)` and similar cases are correct.
+THOUGHT: The wrong evaluation with `modules=[]` is due to Python operator precedence: `-x % y` is parsed as `(-x) % y`, which is not the same as `-(x % y)` for general `x,y`. The Python printer currently assigns `Mod` the same precedence as a function (high), even though it prints `Mod` using the `%` operator (multiplicative precedence). I’ll fix this by overriding `parenthesize` in `AbstractPythonCodePrinter` to treat `Mod` as multiplicative precedence, ensuring negated `Mod` expressions are parenthesized correctly in generated Python code.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sympy/printing/pycode.py
+@@
+ from collections import defaultdict
+ from itertools import chain
+ from sympy.core import S
+-from .precedence import precedence
++from .precedence import precedence, PRECEDENCE
+ from .codeprinter import CodePrinter
+ 
+ _kw_py2and3 = {
+@@
+ class AbstractPythonCodePrinter(CodePrinter):
+@@
+     def __init__(self, settings=None):
+         super().__init__(settings)
+@@
+         self.known_constants = dict(self._kc, **(settings or {}).get(
+             'user_constants', {}))
+ 
++    def _py_precedence(self, item):
++        """
++        Return a precedence value consistent with Python operator precedence.
++
++        The global SymPy precedence table is designed for :class:`~.StrPrinter`.
++        Python printers sometimes output infix operators for objects that are
++        otherwise function-like in SymPy. In particular, :class:`~sympy.core.mod.Mod`
++        is printed using the ``%`` operator, which has multiplicative precedence
++        in Python. Treating it as a generic function (high precedence) can lead
++        to missing parentheses in contexts like ``-Mod(x, y)`` which would be
++        printed as ``-x % y`` (parsed by Python as ``(-x) % y``).
++        """
++        try:
++            from sympy.core.mod import Mod
++            if getattr(item, "func", None) is Mod:
++                return PRECEDENCE["Mul"]
++        except Exception:
++            pass
++        return precedence(item)
++
++    def parenthesize(self, item, level, strict=False):
++        p = self._py_precedence(item)
++        if (p < level) or ((not strict) and p <= level):
++            return "(%s)" % self._print(item)
++        return self._print(item)
++
+     def _declare_number_const(self, name, value):
+         return "%s = %s" % (name, value)
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t have `apply_patch`, so I’ll modify `sympy/printing/pycode.py` using a small Python patch script. The fix is to make Python printers use Python-operator precedence for `Mod` (printed as `%`), so expressions like `-Mod(x, y)` are emitted as `-(x % y)` rather than `-x % y` (which Python parses as `(-x) % y`). I’ll (1) import `PRECEDENCE` and (2) add `AbstractPythonCodePrinter._py_precedence` plus an overridden `parenthesize` method that treats `Mod` as multiplicative precedence.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/printing/pycode.py")
+s = path.read_text(encoding="utf-8")
+
+old_import = "from .precedence import precedence\n"
+new_import = "from .precedence import precedence, PRECEDENCE\n"
+if old_import in s and new_import not in s:
+    s = s.replace(old_import, new_import, 1)
+
+if "def _py_precedence(" not in s:
+    marker = "    def _declare_number_const(self, name, value):"
+    insert = """    def _py_precedence(self, item):
+        \"\"\"Return a precedence value consistent with Python operator precedence.
+
+        The global SymPy precedence table is designed for ``StrPrinter``.
+        Python printers sometimes output infix operators for objects that are
+        otherwise function-like in SymPy. In particular, ``Mod`` is printed
+        using the ``%`` operator, which has multiplicative precedence in Python.
+
+        Treating it as a generic function (high precedence) can lead to missing
+        parentheses in contexts like ``-Mod(x, y)`` which would be printed as
+        ``-x % y`` (parsed by Python as ``(-x) % y``).
+        \"\"\"
+        try:
+            from sympy.core.mod import Mod
+            if getattr(item, "func", None) is Mod:
+                return PRECEDENCE["Mul"]
+        except Exception:
+            pass
+        return precedence(item)
+
+    def parenthesize(self, item, level, strict=False):
+        p = self._py_precedence(item)
+        if (p < level) or ((not strict) and p <= level):
+            return "(%s)" % self._print(item)
+        return self._print(item)
+
+"""
+    if marker not in s:
+        raise SystemExit("Could not find insertion marker in pycode.py")
+    s = s.replace(marker, insert + marker, 1)
+
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to verify the change is in place and that `lambdify(modules=[])` prints `-(x % y)` and evaluates correctly. I’ll run a short Python snippet reproducing the PR example, printing the generated source and evaluating both lambdified functions.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from sympy import Mod, lambdify, symbols
+x, y = symbols('x y')
+expr = -Mod(x, y)
+
+f = lambdify([x, y], expr)
+g = lambdify([x, y], expr, modules=[])
+
+print("f(3,7) =", f(3,7))
+print("g(3,7) =", g(3,7))
+
+print("\n--- f source ---")
+print(inspect.getsource(f))
+print("\n--- g source ---")
+print(inspect.getsource(g))
+PY
+```
+
+THOUGHT: The reproduction now shows both default `lambdify` and `modules=[]` generating `-x % y`, which changes behavior from the PR example (default should use `mod(x, y)` and give `-3`). So my change affected the general Python printer used by lambdify, not just the empty-modules case, and it didn’t fix the precedence issue (still `-x % y` without parentheses). Next I need to inspect `sympy/printing/lambdarepr.py` to see how `LambdaPrinter` prints `Mod` and why it’s now using `%`, so I can implement a targeted fix (likely in `lambdarepr`/`LambdaPrinter` for `modules=[]` only).
+
+```bash
+cd /testbed && nl -ba sympy/printing/lambdarepr.py | sed -n '1,120p'
+```
+
+THOUGHT: The fix I added didn’t change output, so I need to confirm whether my new `parenthesize` override is actually present in `AbstractPythonCodePrinter` and being used. I’ll inspect the relevant portion of `sympy/printing/pycode.py` around where the new methods should have been inserted.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '105,190p'
+```
+
+THOUGHT: My override of `parenthesize` in `AbstractPythonCodePrinter` should have forced parentheses around `Mod` when printed as `%`, but the output still shows `-x % y`. I need to confirm what `parenthesize` implementation is actually being used at runtime (MRO/bound method) and directly test `PythonCodePrinter.doprint(-Mod(x,y))` to see whether my override is active and what precedence it computes for `Mod`.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from sympy import Mod, symbols
+from sympy.printing.pycode import PythonCodePrinter, AbstractPythonCodePrinter
+x, y = symbols('x y')
+p = PythonCodePrinter()
+print("MRO:", [c.__name__ for c in PythonCodePrinter.__mro__])
+print("parenthesize resolved from:", p.parenthesize.__qualname__, "in", p.parenthesize.__module__)
+print("AbstractPythonCodePrinter.parenthesize is p.parenthesize?", p.parenthesize.__func__ is AbstractPythonCodePrinter.parenthesize)
+print("py precedence(Mod(x,y)):", p._py_precedence(Mod(x,y)))
+print("py precedence(-Mod(x,y)):", p._py_precedence(-Mod(x,y)))
+print("doprint(Mod(x,y)):", p.doprint(Mod(x,y)))
+print("doprint(-Mod(x,y)):", p.doprint(-Mod(x,y)))
+print("doprint(-(Mod(x,y))):", p.doprint(-(Mod(x,y))))
+PY
+```
+
+THOUGHT: The remaining problem is that `-Mod(x, y)` is represented as a `Mul` with a negative coefficient, and SymPy’s precedence for that `Mul` is `Add`-level (40). When the Mod prints as the `%` operator, it must be parenthesized under a leading `-` (and also when multiplied) to preserve Python semantics. My current Python-specific precedence for `Mod` is `Mul` (50), which is too high to trigger parentheses when the outer “unary minus via Mul” uses level 40. I’ll adjust `_py_precedence(Mod(...))` to return `PRECEDENCE["Add"]` (40), ensuring `-(x % y)` and `x*(a % b)` are generated.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("sympy/printing/pycode.py")
+s = path.read_text(encoding="utf-8")
+s2 = s.replace('return PRECEDENCE["Mul"]', 'return PRECEDENCE["Add"]')
+if s2 == s:
+    raise SystemExit("Expected pattern not found; no changes made.")
+path.write_text(s2, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I’ll rerun the PR reproduction and also check `PythonCodePrinter.doprint(-Mod(x,y))` to confirm it prints `-(x % y)`. I also want to ensure `Mod(x, 2)` still prints as `x % 2` without extra parentheses in the simple case.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from sympy import Mod, lambdify, symbols
+from sympy.printing.pycode import PythonCodePrinter
+x, y = symbols('x y')
+p = PythonCodePrinter()
+print("printer:", p.doprint(-Mod(x,y)))
+print("printer Mod:", p.doprint(Mod(x,y)))
+print("printer Mod(x,2):", p.doprint(Mod(x,2)))
+
+expr = -Mod(x, y)
+f = lambdify([x, y], expr)
+g = lambdify([x, y], expr, modules=[])
+print("f(3,7) =", f(3,7))
+print("g(3,7) =", g(3,7))
+print("\n--- f source ---")
+print(inspect.getsource(f))
+print("\n--- g source ---")
+print(inspect.getsource(g))
+PY
+```
+
+THOUGHT: My change fixed the numerical result, but it also changed the generated source for default `lambdify` in the reproduction. Before finalizing, I should see whether the existing test suite asserts specific string output like `mod(x, y)` for lambdified code, which could be impacted. I’ll search the tests for expectations involving `mod(` or `%` in lambdify-generated code.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "inspect\.getsource\(.*lambdify|_lambdifygenerated|mod\\(x, y\\)|mod\\(|% y" sympy/utilities/tests sympy/printing/tests | head -n 200
+```
+
+THOUGHT: I should validate the fix is general: when `Mod` is used as an infix `%` in generated Python code, it must be parenthesized when it appears in a product or under a leading minus, otherwise Python parses `expr* x % y` as `(expr*x) % y`. I’ll run a quick script that prints `PythonCodePrinter` output and evaluates `lambdify(modules=[])` for representative expressions.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from sympy import Mod, lambdify, symbols
+from sympy.printing.pycode import PythonCodePrinter
+
+x, y = symbols('x y')
+cases = {
+    "-Mod(x,y)": -Mod(x, y),
+    "2*Mod(x,y)": 2*Mod(x, y),
+    "(x+1)*Mod(x,y)": (x+1)*Mod(x, y),
+    "Mod(x,y)+1": Mod(x, y) + 1,
+    "Mod(Mod(x,y), 3)": Mod(Mod(x, y), 3),
+}
+p = PythonCodePrinter()
+for k, e in cases.items():
+    print(k, "->", p.doprint(e))
+
+print("\nEvaluation check (modules=[]):")
+for k, e in cases.items():
+    f = lambdify([x, y], e, modules=[])
+    print(k, "at x=3,y=7 ->", f(3, 7))
+    print("  src:", inspect.getsource(f).strip().splitlines()[-1])
+PY
+```
+
+THOUGHT: The change affects Python code printing precedence, so I should run the most relevant existing tests to ensure nothing obvious breaks. The focused suite is `sympy/printing/tests/test_pycode.py`, which covers `%`/`Mod` printing expectations.
+
+```bash
+cd /testbed && python -m pytest -q sympy/printing/tests/test_pycode.py
+```
+
+THOUGHT: I’ve implemented a Python-printer-specific precedence fix for `Mod` (printed as `%`) to ensure generated code preserves Python semantics under unary minus and multiplication. Now I’ll review the staged/un-staged changes to confirm only the intended source file was modified and the patch looks correct before submitting.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The fix is in `sympy/printing/pycode.py` only. Next I’ll stage the change and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

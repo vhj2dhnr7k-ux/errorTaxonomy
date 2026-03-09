@@ -1,0 +1,257 @@
+THOUGHT: I need to locate where Django handles i18n_patterns and language-prefix URL resolving so I can identify why locales with both script and region (e.g., en-Latn-US) aren’t matching. First I’ll inspect the repository structure to find the relevant Django source files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find the URL resolver logic for i18n_patterns and the regex/pattern used to match language codes in URL prefixes. I’ll search the Django source for i18n_patterns and the LocalePrefixPattern implementation to see how the language prefix is parsed.
+
+```bash
+cd /testbed && rg -n "i18n_patterns|LocalePrefixPattern|language_prefix|LANGUAGE_CODE_PREFIX|get_language_from_path" django
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate where i18n_patterns and locale prefix matching are implemented (likely in django/conf/urls/i18n.py and django/urls/resolvers.py). This will point me to the exact regex or parsing logic that fails for script+region locales.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "i18n_patterns|LocalePrefixPattern|get_language_from_path|language_prefix" django | head -n 80
+```
+
+THOUGHT: The failure likely comes from either (1) LocalePrefixPattern building a prefix that doesn’t match BCP47 script+region tags, or (2) translation.get_language_from_path() not recognizing those tags when parsing the URL. I’ll inspect django/urls/resolvers.py around LocalePrefixPattern and django/utils/translation/trans_real.py around get_language_from_path() to find the current matching logic.
+
+```bash
+cd /testbed && nl -ba django/urls/resolvers.py | sed -n '260,380p' && echo "----" && nl -ba django/utils/translation/trans_real.py | sed -n '470,560p'
+```
+
+THOUGHT: The core problem likely sits in `language_code_prefix_re` (used by `get_language_from_path()`), which probably only matches `xx/` or `xx-yy/` but not `xx-Script-YY/`. I’ll locate where `language_code_prefix_re` is defined to see its current regex and constraints before changing it to support BCP47 tags with both script and region.
+
+```bash
+cd /testbed && grep -RIn --line-number "language_code_prefix_re" -n django/utils/translation/trans_real.py
+```
+
+THOUGHT: The regex `^/(\w+([@-]\w+)?)(/|$)` only allows a single “-subtag” segment, so it can’t capture `en-latn-us` (two hyphens) or other longer BCP47 tags. Before editing, I’ll inspect how Django stores/normalizes supported language codes (e.g., whether it lowercases them) by reading the `get_languages()` implementation in trans_real.py so I can adjust matching in a compatible way.
+
+```bash
+cd /testbed && nl -ba django/utils/translation/trans_real.py | sed -n '1,140p'
+```
+
+THOUGHT: Now that I’ve found the problematic regex, I need to confirm how Django builds the “supported languages” mapping from `settings.LANGUAGES`, especially regarding case normalization (since the PR includes `en-Latn-US`). If supported language codes are normalized to lowercase, then fixing the path regex to accept multi-subtag tags may be sufficient; if not, we may also need to normalize casing for matching. I’ll inspect `get_languages()` and related helpers in `trans_real.py`.
+
+```bash
+cd /testbed && grep -n "def get_languages" -n django/utils/translation/trans_real.py && nl -ba django/utils/translation/trans_real.py | sed -n '380,470p'
+```
+
+THOUGHT: The URL language prefix is extracted by `get_language_from_path()` using `language_code_prefix_re`, which currently only allows a single `-subtag` segment. That prevents matching locales with both script and region (multiple hyphens), e.g. `en-Latn-US`. I’ll update `language_code_prefix_re` to accept BCP47-style language tags with any number of subtags (and optional `@variant`), reusing the same structure as `language_code_re` and making it case-insensitive.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/utils/translation/trans_real.py")
+s = path.read_text(encoding="utf-8")
+
+old = r"language_code_prefix_re = _lazy_re_compile(r'^/(\w+([@-]\w+)?)(/|$)')"
+new = r"language_code_prefix_re = _lazy_re_compile(r'^/([a-z]{1,8}(?:-[a-z0-9]{1,8})*(?:@[a-z0-9]{1,20})?)(/|$)', re.IGNORECASE)"
+
+if old not in s:
+    raise SystemExit("Expected definition not found; aborting.")
+path.write_text(s.replace(old, new), encoding="utf-8")
+print("Updated language_code_prefix_re")
+PY
+```
+
+THOUGHT: I should now reproduce the behavior with a small minimal Django project/script to confirm that `/en-latn-us/` and `/en-Latn-US/` are recognized by `get_language_from_path()` and i18n_patterns routing. Since full server runs are heavy, I can at least directly test `get_language_from_path()` and URL resolving with a tiny configured environment. I’ll write and run a short Python snippet that sets up settings, configures URLs with i18n_patterns, and resolves paths.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+from django.http import HttpResponse
+from django.urls import path, resolve
+from django.conf.urls.i18n import i18n_patterns
+from django.utils.translation import get_language_from_path
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        DEBUG=True,
+        ROOT_URLCONF=__name__,
+        MIDDLEWARE=[],
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        LANGUAGE_CODE="en-us",
+        LANGUAGES=[
+            ("en-us", "English"),
+            ("en-latn-us", "Latin English"),
+            ("en-Latn-US", "BCP 47 case format"),
+        ],
+        USE_I18N=True,
+    )
+
+django.setup()
+
+def bangiah(request):  # pragma: no cover
+    return HttpResponse("U!")
+
+urlpatterns = []
+urlpatterns += i18n_patterns(path("", bangiah),)
+
+paths = ["/en-us/", "/en-latn-us/", "/en-Latn-US/", "/en-lat-us/"]
+for p in paths:
+    print(p, "lang_from_path=", get_language_from_path(p))
+    try:
+        m = resolve(p)
+        print("  resolved:", m.func.__name__)
+    except Exception as e:
+        print("  resolve error:", type(e).__name__, e)
+PY
+```
+
+THOUGHT: My previous resolve() test didn’t include LocaleMiddleware behavior. In real requests, LocaleMiddleware activates the language from the URL path *before* URL resolving, which makes LocalePrefixPattern match dynamically. Now that `get_language_from_path()` recognizes multi-subtag tags, I should simulate middleware by activating the language derived from each path and then calling resolve() again to confirm that en-latn-us and en-Latn-US routes resolve.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+from django.http import HttpResponse
+from django.urls import path, resolve
+from django.conf.urls.i18n import i18n_patterns
+from django.utils import translation
+from django.utils.translation import get_language_from_path
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        DEBUG=True,
+        ROOT_URLCONF=__name__,
+        MIDDLEWARE=[],
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        LANGUAGE_CODE="en-us",
+        LANGUAGES=[
+            ("en-us", "English"),
+            ("en-latn-us", "Latin English"),
+            ("en-Latn-US", "BCP 47 case format"),
+        ],
+        USE_I18N=True,
+    )
+
+django.setup()
+
+def bangiah(request):  # pragma: no cover
+    return HttpResponse("U!")
+
+urlpatterns = []
+urlpatterns += i18n_patterns(path("", bangiah),)
+
+paths = ["/en-us/", "/en-latn-us/", "/en-Latn-US/", "/en-lat-us/"]
+for p in paths:
+    lang = get_language_from_path(p)
+    print(p, "lang_from_path=", lang)
+    if lang:
+        translation.activate(lang)
+    try:
+        m = resolve(p)
+        print("  resolved:", m.func.__name__, "active_lang=", translation.get_language())
+    except Exception as e:
+        print("  resolve error:", type(e).__name__, e, "active_lang=", translation.get_language())
+    finally:
+        translation.deactivate_all()
+PY
+```
+
+THOUGHT: `get_language_from_path()` now recognizes multi-subtag language tags, so LocaleMiddleware can activate `en-latn-us`. However, when the URL uses RFC5646 casing (`/en-Latn-US/`), `translation.activate()` normalizes the active language to lowercase, so `LocalePrefixPattern` expects `en-latn-us/` and does a case-sensitive `startswith()`, causing a 404. Language tags are case-insensitive, so `LocalePrefixPattern.match()` should compare prefixes case-insensitively while still stripping the same-length prefix from the path.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+p = Path("django/urls/resolvers.py")
+s = p.read_text(encoding="utf-8")
+
+old = """    def match(self, path):
+        language_prefix = self.language_prefix
+        if path.startswith(language_prefix):
+            return path[len(language_prefix):], (), {}
+        return None
+"""
+new = """    def match(self, path):
+        language_prefix = self.language_prefix
+        if path[:len(language_prefix)].lower() == language_prefix.lower():
+            return path[len(language_prefix):], (), {}
+        return None
+"""
+if old not in s:
+    raise SystemExit("Expected LocalePrefixPattern.match() block not found; aborting.")
+p.write_text(s.replace(old, new), encoding="utf-8")
+print("Updated LocalePrefixPattern.match() to be case-insensitive.")
+PY
+```
+
+THOUGHT: Now I should re-run the same small simulation to confirm `/en-Latn-US/` resolves as well. This validates that both multi-subtag extraction and case-insensitive prefix matching work together in the typical LocaleMiddleware flow.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+from django.http import HttpResponse
+from django.urls import path, resolve
+from django.conf.urls.i18n import i18n_patterns
+from django.utils import translation
+from django.utils.translation import get_language_from_path
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        DEBUG=True,
+        ROOT_URLCONF=__name__,
+        MIDDLEWARE=[],
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        LANGUAGE_CODE="en-us",
+        LANGUAGES=[
+            ("en-us", "English"),
+            ("en-latn-us", "Latin English"),
+            ("en-Latn-US", "BCP 47 case format"),
+        ],
+        USE_I18N=True,
+    )
+
+django.setup()
+
+def bangiah(request):  # pragma: no cover
+    return HttpResponse("U!")
+
+urlpatterns = []
+urlpatterns += i18n_patterns(path("", bangiah),)
+
+paths = ["/en-us/", "/en-latn-us/", "/en-Latn-US/", "/en-lat-us/"]
+for p in paths:
+    lang = get_language_from_path(p)
+    print(p, "lang_from_path=", lang)
+    if lang:
+        translation.activate(lang)
+    try:
+        m = resolve(p)
+        print("  resolved:", m.func.__name__, "active_lang=", translation.get_language())
+    except Exception as e:
+        print("  resolve error:", type(e).__name__, e, "active_lang=", translation.get_language())
+    finally:
+        translation.deactivate_all()
+PY
+```
+
+THOUGHT: I’ve implemented the two core fixes (broader language prefix regex and case-insensitive locale prefix matching). Before submitting, I should at least ensure the modified modules still compile cleanly, catching any syntax/indentation errors without running the full Django test suite.
+
+```bash
+cd /testbed && python -m compileall -q django/utils/translation/trans_real.py django/urls/resolvers.py
+```
+
+THOUGHT: Ready to submit. I’ll stage all changes and show the diff for review as required by the submission instructions.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The timeout likely came from `git add -A` scanning the entire (large) Django repo. I’ll stage only the two edited source files and then show the cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/utils/translation/trans_real.py django/urls/resolvers.py && git diff --cached
+```

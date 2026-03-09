@@ -1,0 +1,1294 @@
+THOUGHT: I need to inspect the repository structure to find the ORM/prefetch implementation and where the slicing assertion is raised. First step is listing files under the working directory.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous command used non-ASCII flags, causing `ls` to fail. I’ll rerun the directory listing with standard `-la` to see the codebase layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: I need to locate the Django ORM prefetch implementation where it applies filters to the user-provided Prefetch queryset (which currently asserts if the queryset is sliced). I’ll search the codebase for the exact assertion message to find the relevant call path.
+
+```bash
+cd /testbed && rg -n "Cannot filter a query once a slice has been taken" -S
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where Django raises the “Cannot filter a query once a slice has been taken” assertion, which should lead to the code path that breaks when Prefetch uses a sliced queryset.
+
+```bash
+cd /testbed && grep -RIn "Cannot filter a query once a slice has been taken" django
+```
+
+THOUGHT: The error is raised in `django/db/models/query.py`. Next I need to inspect that area to understand what operation triggers the error after slicing, and then find how `prefetch_related(Prefetch(... queryset=...[:3]))` ends up calling `.filter()` or similar on the sliced queryset.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1400,1490p'
+```
+
+THOUGHT: The slicing error is raised when `.filter()` is called on a sliced queryset. Prefetch likely takes the provided queryset and applies a relation filter (e.g., `field__in=...`), which breaks if the queryset was sliced. Next I’ll locate Django’s prefetch implementation and where it modifies the queryset.
+
+```bash
+cd /testbed && grep -RIn "class Prefetch" django/db/models
+```
+
+THOUGHT: The Prefetch class is in `query.py`. I need to inspect its logic and then find the prefetch execution path (likely `prefetch_related_objects()` / `_prefetch_related_objects()`) that applies `.filter()` to the Prefetch queryset.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '2100,2280p'
+```
+
+THOUGHT: I’ve found the `prefetch_related_objects()` machinery; the failure likely happens deeper when it builds the related queryset by applying an `__in` filter to the user-supplied `Prefetch.queryset`. Next I’ll locate the helper that performs one prefetch level (commonly `prefetch_one_level`) and inspect how it combines the queryset with relation constraints.
+
+```bash
+cd /testbed && grep -RIn "def prefetch_one_level" -n django/db/models/query.py
+```
+
+THOUGHT: I’ll inspect `prefetch_one_level()` and any related code around it to see exactly where `.filter()` is applied to the provided queryset, and how to alter the implementation to support slicing in a general way (likely via window functions or per-parent limiting where supported, otherwise documented error).
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '2280,2605p'
+```
+
+THOUGHT: The previous view was truncated; I need the exact body of `prefetch_one_level()` where it constructs the related queryset and calls `_apply_rel_filters()`. I’ll reprint a tight range around that function to see how the Prefetch queryset is modified and where slicing becomes incompatible.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '2400,2545p'
+```
+
+THOUGHT: The error happens because `prefetch_related()` ultimately calls `RelatedManager._apply_rel_filters(lookup.queryset)`, which does a `.filter()` on the user-supplied queryset; if that queryset is sliced, Django raises. I need to find `_apply_rel_filters()` (likely in `related_descriptors.py`) to adjust it so that, when given a sliced queryset, it temporarily clears limits, applies relation filters, then reapplies the original slice.
+
+```bash
+cd /testbed && grep -RIn "def _apply_rel_filters" django/db/models | head -n 50
+```
+
+THOUGHT: I need to inspect the two `_apply_rel_filters()` implementations in `related_descriptors.py` to see how they currently apply relation constraints (likely via `.filter(**core_filters)`), which triggers the “cannot filter after slice” error. Then I can adjust them to temporarily clear slicing limits, apply filters, and reapply the original limits.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related_descriptors.py | sed -n '600,740p'
+```
+
+THOUGHT: I’ve confirmed `_apply_rel_filters()` calls `.filter()` on the passed queryset, which raises if it’s sliced. But in prefetching, the more important path is `get_prefetch_queryset()`, which also calls `.filter()` on the user-provided queryset. I need to inspect the second `_apply_rel_filters()` implementation (likely for M2M) and its `get_prefetch_queryset()` to adjust both to preserve slicing by temporarily clearing limits, applying filters, then restoring the limits.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related_descriptors.py | sed -n '960,1125p'
+```
+
+Need to run command to search. We'll use grep.
+THOUGHT: To implement support for sliced Prefetch querysets, I need to see whether Django already has any machinery for “per-parent” prefetch limiting (e.g., window functions / RowNumber) or existing helpers around prefetch+slice. I’ll search the ORM code for RowNumber/window usage combined with prefetch to avoid reinventing something that already exists.
+
+```bash
+cd /testbed && grep -RIn "RowNumber\|row_number\|Window(" django/db/models | head -n 50
+```
+
+Need one command. We'll inspect window expression code relevant.
+THOUGHT: To implement sliced prefetch support safely, I need to understand how Django’s `Window()` expression expects its `order_by` argument (strings vs `OrderBy` expressions). I’ll inspect the `Window` implementation in `django/db/models/expressions.py` to build correct window-based per-parent limiting.
+
+```bash
+cd /testbed && nl -ba django/db/models/expressions.py | sed -n '1580,1745p'
+```
+
+Need command: use grep to find get_order_by.
+THOUGHT: I need to implement sliced `Prefetch(queryset=...[:N])` without crashing. The crash happens because prefetch internals call `.filter()` on the user-sliced queryset. I’ll first locate how Django’s `Query` stores ordering/limits so I can (a) temporarily clear limits, (b) apply required filters, and (c) reapply limits (or potentially do per-parent limiting). To do that, I’ll search for `low_mark/high_mark` and ordering helpers used when compiling queries.
+
+```bash
+cd /testbed && grep -RIn "low_mark\|high_mark\|clear_limits\|set_limits\|get_order_by" django/db/models | head -n 80
+```
+
+Need command to inspect set_limits.
+THOUGHT: Before I modify prefetch filtering to preserve and reapply slicing, I need to confirm the exact semantics of `Query.set_limits(low=..., high=...)` (whether `high` is an absolute stop index or a count). I’ll inspect the implementation in `django/db/models/sql/query.py` around `set_limits()`/`clear_limits()`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '2030,2105p'
+```
+
+Need command. We'll inspect Query init order_by.
+THOUGHT: To build correct per-parent slicing with window functions, I need to see how `Query` stores ordering (e.g., `order_by`, `extra_order_by`, and whether it keeps strings or `OrderBy` expressions). I’ll inspect the `Query` class initialization section in `django/db/models/sql/query.py` where these attributes are defined.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '60,140p'
+```
+
+THOUGHT: To correctly reapply slicing (and potentially build a window-function-based per-parent limit), I need to inspect the `Query` class initialization to see where ordering is stored (`order_by`, `default_ordering`, etc.). I’ll locate the `Query` class definition in `django/db/models/sql/query.py`.
+
+```bash
+cd /testbed && grep -n "^class Query" -n django/db/models/sql/query.py | head -n 20
+```
+
+THOUGHT: I’ll inspect the `Query` class attributes near its definition to see how ordering and limits are represented. This informs how to extract the original slice bounds and ordering from a user-supplied queryset and reapply them after adding the needed relation filters in prefetch.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '158,260p'
+```
+
+THOUGHT: Before editing, I need to see the imports and module structure of `related_descriptors.py` so I can add any required ORM expressions (e.g., `Window`, `F`, `RawSQL`, `RowNumber`) in a style consistent with the codebase, and place any helper functions appropriately.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related_descriptors.py | sed -n '1,120p'
+```
+
+THOUGHT: To implement sliced prefetch correctly (likely via window functions), I need to know how Django handles filtering on window expressions (since many databases don’t allow window functions in WHERE). I’ll search for where `contains_over_clause` is used in the ORM compiler/query code to see whether Django automatically wraps queries in a subquery for such filters.
+
+```bash
+cd /testbed && grep -RIn "contains_over_clause" django/db/models | head -n 80
+```
+
+THOUGHT: Filtering on window expressions is often restricted; Django may detect `contains_over_clause` in WHERE nodes and raise or change query structure. To decide if a window-based per-parent slice is feasible in prefetch, I’ll inspect `django/db/models/sql/where.py` where `contains_over_clause` is handled.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/where.py | sed -n '1,120p'
+```
+
+THOUGHT: Django’s WHERE node can split window-function predicates into a “QUALIFY” clause. To know if we can safely implement per-parent slicing using `RowNumber()` + `filter(row_number__lte=...)`, I need to see how the SQL compiler emits QUALIFY and what backends support it. I’ll inspect the relevant part of `django/db/models/sql/compiler.py` that handles qualify nodes.
+
+```bash
+cd /testbed && grep -n "QUALIFY" -n django/db/models/sql/compiler.py | head -n 80
+```
+
+THOUGHT: There’s no literal “QUALIFY” in the compiler file header search, so Django likely names the concept “qualify” internally and only some backends emit actual QUALIFY or emulate it with subqueries. I’ll search for occurrences of “qualify” in the SQL compiler to find how window predicates are compiled.
+
+```bash
+cd /testbed && grep -RIn "qualify" django/db/models/sql/compiler.py | head -n 120
+```
+
+THOUGHT: I need to understand how Django compiles window-function predicates (“qualify”) into SQL to ensure that using `RowNumber()` + filtering will work across backends. I’ll inspect `SQLCompiler.get_qualify_sql()` which is responsible for compiling qualify clauses.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '540,740p'
+```
+
+THOUGHT: I need to confirm how `QuerySet.__getitem__` translates a Python slice (`qs[start:stop]`) into `Query.set_limits(low, high)` so I can correctly capture and reapply the original slice bounds when modifying prefetch querysets. I’ll inspect that portion of `django/db/models/query.py`.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '400,470p'
+```
+
+THOUGHT: To avoid reimplementing an existing solution, I need to check whether this codebase already has logic for handling sliced prefetch querysets (e.g., via window functions/RowNumber) somewhere else. I’ll grep for any occurrences combining prefetch with slicing/limits or RowNumber.
+
+```bash
+cd /testbed && grep -RIn "prefetch.*slice\|slice.*prefetch\|prefetch.*limit\|RowNumber.*prefetch\|prefetch.*RowNumber" django/db/models | head -n 80
+```
+
+Need command to inspect get_order_by.
+
+THOUGHT: To implement per-parent slicing for Prefetch querysets, I need to know how Django represents the FK columns on the *related* model (single vs multi-column) so I can build the correct `PARTITION BY` expressions. I’ll search the ORM codebase for `local_related_fields` usage to understand available APIs on relation fields.
+
+```bash
+cd /testbed && grep -RIn "local_related_fields" django/db/models | head -n 80
+```
+
+THOUGHT: I need to inspect `RelatedField.local_related_fields` and related APIs to know how to build a robust `PARTITION BY` on the related model’s foreign key columns. I’ll open the relevant part of `django/db/models/fields/related.py`.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related.py | sed -n '700,780p'
+```
+
+Need one command: grep OrderByList in expressions.py.
+THOUGHT: To build a `Window(RowNumber(), order_by=...)` for per-parent prefetch slicing, I need to confirm whether `OrderByList` (used by `Window`) accepts Django’s ordering strings like `"-created"` and how it compiles them. I’ll inspect the `OrderByList` implementation in `django/db/models/expressions.py`.
+
+```bash
+cd /testbed && grep -n "class OrderByList" -n django/db/models/expressions.py | head -n 20
+```
+
+THOUGHT: I’ll view the `OrderByList` code to confirm how it interprets string orderings (including `-field`) and whether it wraps them into `OrderBy(F('field'), descending=True)` or similar. This is needed to reuse existing queryset ordering when computing `RowNumber()`.
+
+```bash
+cd /testbed && nl -ba django/db/models/expressions.py | sed -n '1185,1265p'
+```
+
+THOUGHT: I need to find all `get_prefetch_queryset()` implementations that apply `.filter()` to the user-supplied queryset, since any of them can crash when the queryset is sliced. I’ll grep for `def get_prefetch_queryset` in `related_descriptors.py` (and nearby files) to identify every prefetcher that may need to support slicing.
+
+```bash
+cd /testbed && grep -RIn "def get_prefetch_queryset" django/db/models/fields | head -n 50
+```
+
+THOUGHT: To fully support sliced Prefetch querysets, I must update every prefetcher that takes a user-provided queryset and then applies `.filter()` to it. I’ll inspect the earlier `get_prefetch_queryset()` implementations in `related_descriptors.py` (around line ~124 and ~398) to see how they work and where slicing breaks.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related_descriptors.py | sed -n '110,460p'
+```
+
+Need to execute grep.
+THOUGHT: To partition M2M prefetch slices by join-table columns, I may need to use `RawSQL()` expressions; I must confirm whether `RawSQL` requires an `output_field` argument (and what default behavior is) to construct it correctly. I’ll locate the `RawSQL` class definition in Django’s expressions module.
+
+```bash
+cd /testbed && grep -RIn "class RawSQL" django/db/models/expressions.py | head -n 20
+```
+
+THOUGHT: I’ll inspect `RawSQL`’s constructor to know what arguments are required, especially `output_field`, since I may need to use it for `PARTITION BY` expressions referencing join-table columns when limiting M2M prefetches.
+
+```bash
+cd /testbed && nl -ba django/db/models/expressions.py | sed -n '1040,1120p'
+```
+
+THOUGHT: I’m going to implement support for sliced Prefetch querysets by (1) adding helper utilities for handling queryset slices in prefetch, including a window-function based per-parent limit using RowNumber()+QUALIFY, and (2) updating all relevant relation prefetchers/managers in related_descriptors.py to avoid the “cannot filter after slice” error and to apply per-parent slicing for multi-related prefetches (reverse FK, M2M). This requires editing a single core ORM source file.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/models/fields/related_descriptors.py")
+s = path.read_text()
+
+# 1) Update imports.
+s = s.replace(
+    "from django.db import connections, router, transaction\n"
+    "from django.db.models import Q, signals\n",
+    "from django.db import connections, router, transaction\n"
+    "from django.db.models import F, Q, signals\n"
+    "from django.db.models.expressions import RawSQL, Window\n"
+    "from django.db.models.functions import RowNumber\n"
+    "from django.db.utils import NotSupportedError\n",
+)
+
+# 2) Insert helper functions after imports (after cached_property import).
+marker = "from django.utils.functional import cached_property\n\n\nclass ForeignKeyDeferredAttribute"
+if marker not in s:
+    raise SystemExit("Marker for helper insertion not found.")
+helpers = """from django.utils.functional import cached_property
+
+
+_PRESERVED_PREFETCH_ROW_NUMBER_ALIAS = "_prefetch_related_row_number"
+
+
+def _clone_queryset_with_cleared_limits(queryset):
+    clone = queryset._chain()
+    clone.query.clear_limits()
+    return clone
+
+
+def _get_window_ordering(queryset):
+    """
+    Return an ordering suitable for window functions.
+
+    Use explicit Query.order_by() if provided, otherwise fall back to the model's
+    default ordering (if enabled) and, lastly, the primary key for stability.
+    """
+    if queryset.query.extra_order_by:
+        raise NotSupportedError(
+            "Prefetch querysets with slicing are not supported with extra(order_by=...)."
+        )
+    if queryset.query.order_by:
+        return queryset.query.order_by
+    if queryset.query.default_ordering and queryset.model._meta.ordering:
+        return tuple(queryset.model._meta.ordering)
+    return (queryset.model._meta.pk.name,)
+
+
+def _apply_sliced_prefetch_queryset(queryset, *, partition_by, low_mark, high_mark):
+    """
+    Apply a slice (low_mark/high_mark) per partition to a queryset.
+
+    This is used to support Prefetch() querysets with slicing (e.g. [:3]) for
+    multi-related prefetches by turning the slice into a per-parent limit using
+    a window function (ROW_NUMBER()) and a QUALIFY-like filter.
+    """
+    if (low_mark == 0) and (high_mark is None):
+        return queryset
+
+    features = connections[queryset.db].features
+    if not features.supports_over_clause:
+        raise NotSupportedError(
+            "Prefetch querysets with slicing require a database backend that "
+            "supports window functions."
+        )
+
+    order_by = _get_window_ordering(queryset)
+    queryset = queryset.annotate(
+        **{
+            _PRESERVED_PREFETCH_ROW_NUMBER_ALIAS: Window(
+                expression=RowNumber(),
+                partition_by=partition_by,
+                order_by=order_by,
+            )
+        }
+    )
+    filters = {}
+    if low_mark:
+        filters[f"{_PRESERVED_PREFETCH_ROW_NUMBER_ALIAS}__gt"] = low_mark
+    if high_mark is not None:
+        filters[f"{_PRESERVED_PREFETCH_ROW_NUMBER_ALIAS}__lte"] = high_mark
+    return queryset.filter(**filters)
+
+
+class ForeignKeyDeferredAttribute"""
+s = s.replace(marker, helpers)
+
+# 3) Patch ForwardManyToOneDescriptor.get_prefetch_queryset (supports global slice, avoids crash).
+old = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        rel_obj_attr = self.field.get_foreign_related_value
+"""
+if old not in s:
+    raise SystemExit("ForwardManyToOneDescriptor.get_prefetch_queryset header not found.")
+new = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        sliced = queryset.query.is_sliced
+        if sliced:
+            low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+            queryset = _clone_queryset_with_cleared_limits(queryset)
+
+        rel_obj_attr = self.field.get_foreign_related_value
+"""
+s = s.replace(old, new)
+
+s = s.replace(
+    "        queryset = queryset.filter(**query)\n",
+    "        queryset = queryset.filter(**query)\n"
+    "        if sliced:\n"
+    "            queryset.query.set_limits(low_mark, high_mark)\n",
+)
+
+# 4) Patch ReverseOneToOneDescriptor.get_prefetch_queryset (supports global slice, avoids crash).
+old = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        rel_obj_attr = self.related.field.get_local_related_value
+"""
+if old not in s:
+    raise SystemExit("ReverseOneToOneDescriptor.get_prefetch_queryset header not found.")
+new = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        sliced = queryset.query.is_sliced
+        if sliced:
+            low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+            queryset = _clone_queryset_with_cleared_limits(queryset)
+
+        rel_obj_attr = self.related.field.get_local_related_value
+"""
+s = s.replace(old, new)
+
+s = s.replace(
+    "        queryset = queryset.filter(**query)\n\n        # Since we're going to assign directly in the cache,\n",
+    "        queryset = queryset.filter(**query)\n"
+    "        if sliced:\n"
+    "            queryset.query.set_limits(low_mark, high_mark)\n\n"
+    "        # Since we're going to assign directly in the cache,\n",
+)
+
+# 5) Patch ReverseManyToOneManager._apply_rel_filters to allow sliced querysets (per-parent safe).
+old = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            db = self._db or router.db_for_read(self.model, instance=self.instance)
+            empty_strings_as_null = connections[
+                db
+            ].features.interprets_empty_strings_as_nulls
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+            queryset._defer_next_filter = True
+            queryset = queryset.filter(**self.core_filters)
+"""
+if old not in s:
+    raise SystemExit("ReverseManyToOneManager._apply_rel_filters block not found.")
+new = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            db = self._db or router.db_for_read(self.model, instance=self.instance)
+            empty_strings_as_null = connections[
+                db
+            ].features.interprets_empty_strings_as_nulls
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            queryset._defer_next_filter = True
+            queryset = queryset.filter(**self.core_filters)
+            if sliced:
+                queryset.query.set_limits(low_mark, high_mark)
+"""
+s = s.replace(old, new)
+
+# 6) Patch ReverseManyToOneManager.get_prefetch_queryset to support sliced per-parent prefetch.
+old = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            rel_obj_attr = self.field.get_local_related_value
+            instance_attr = self.field.get_foreign_related_value
+            instances_dict = {instance_attr(inst): inst for inst in instances}
+            query = {"%s__in" % self.field.name: instances}
+            queryset = queryset.filter(**query)
+"""
+if old not in s:
+    raise SystemExit("ReverseManyToOneManager.get_prefetch_queryset block not found.")
+new = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            rel_obj_attr = self.field.get_local_related_value
+            instance_attr = self.field.get_foreign_related_value
+            instances_dict = {instance_attr(inst): inst for inst in instances}
+            query = {"%s__in" % self.field.name: instances}
+            queryset = queryset.filter(**query)
+            if sliced:
+                queryset = _apply_sliced_prefetch_queryset(
+                    queryset,
+                    partition_by=[F(f.name) for f in self.field.local_related_fields],
+                    low_mark=low_mark,
+                    high_mark=high_mark,
+                )
+"""
+s = s.replace(old, new)
+
+# 7) Patch ManyToManyManager._apply_rel_filters to allow sliced querysets (per-parent safe after core filters).
+old = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+            queryset._defer_next_filter = True
+            return queryset._next_is_sticky().filter(**self.core_filters)
+"""
+if old not in s:
+    raise SystemExit("ManyToManyManager._apply_rel_filters block not found.")
+new = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            queryset._defer_next_filter = True
+            queryset = queryset._next_is_sticky().filter(**self.core_filters)
+            if sliced:
+                queryset.query.set_limits(low_mark, high_mark)
+            return queryset
+"""
+s = s.replace(old, new)
+
+# 8) Patch ManyToManyManager.get_prefetch_queryset to support sliced per-parent prefetch.
+old = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            query = {"%s__in" % self.query_field_name: instances}
+            queryset = queryset._next_is_sticky().filter(**query)
+
+            # M2M: need to annotate the query in order to get the primary model
+"""
+if old not in s:
+    raise SystemExit("ManyToManyManager.get_prefetch_queryset header block not found.")
+new = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            query = {"%s__in" % self.query_field_name: instances}
+            queryset = queryset._next_is_sticky().filter(**query)
+
+            # M2M: need to annotate the query in order to get the primary model
+"""
+s = s.replace(old, new)
+
+# Insert per-parent slicing for M2M after join_table/qn are computed and before extra(select=...).
+insert_after = """            join_table = fk.model._meta.db_table
+            connection = connections[queryset.db]
+            qn = connection.ops.quote_name
+"""
+if insert_after not in s:
+    raise SystemExit("Marker for M2M join_table/qn not found.")
+addition = insert_after + """            if sliced:
+                partition_by = [
+                    RawSQL(
+                        "%s.%s" % (qn(join_table), qn(f.column)),
+                        (),
+                    )
+                    for f in fk.local_related_fields
+                ]
+                queryset = _apply_sliced_prefetch_queryset(
+                    queryset,
+                    partition_by=partition_by,
+                    low_mark=low_mark,
+                    high_mark=high_mark,
+                )
+"""
+s = s.replace(insert_after, addition)
+
+path.write_text(s)
+print("Patched", path)
+PY
+```
+
+THOUGHT: My previous patch script failed because I embedded triple-double-quoted docstrings inside a triple-double-quoted Python string, breaking parsing. I’ll rerun the patch using triple-single-quoted strings for the inserted helper block so the embedded docstrings are safe, and then apply the required modifications to Django’s related prefetch machinery to support sliced Prefetch querysets.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/fields/related_descriptors.py")
+orig = path.read_text()
+s = orig
+
+# 1) Update imports (idempotent-ish: only do if the old import block exists).
+old_import = (
+    "from django.core.exceptions import FieldError\n"
+    "from django.db import connections, router, transaction\n"
+    "from django.db.models import Q, signals\n"
+)
+new_import = (
+    "from django.core.exceptions import FieldError\n"
+    "from django.db import connections, router, transaction\n"
+    "from django.db.models import F, Q, signals\n"
+    "from django.db.models.expressions import RawSQL, Window\n"
+    "from django.db.models.functions import RowNumber\n"
+    "from django.db.utils import NotSupportedError\n"
+)
+if old_import in s:
+    s = s.replace(old_import, new_import)
+
+# 2) Insert helper functions after cached_property import.
+marker = "from django.utils.functional import cached_property\n\n\nclass ForeignKeyDeferredAttribute"
+if marker in s and "_apply_sliced_prefetch_queryset" not in s:
+    helpers = '''from django.utils.functional import cached_property
+
+
+_PRESERVED_PREFETCH_ROW_NUMBER_ALIAS = "_prefetch_related_row_number"
+
+
+def _clone_queryset_with_cleared_limits(queryset):
+    clone = queryset._chain()
+    clone.query.clear_limits()
+    return clone
+
+
+def _get_window_ordering(queryset):
+    """
+    Return an ordering suitable for window functions.
+
+    Use explicit Query.order_by() if provided, otherwise fall back to the model's
+    default ordering (if enabled) and, lastly, the primary key for stability.
+    """
+    if queryset.query.extra_order_by:
+        raise NotSupportedError(
+            "Prefetch querysets with slicing are not supported with extra(order_by=...)."
+        )
+    if queryset.query.order_by:
+        return queryset.query.order_by
+    if queryset.query.default_ordering and queryset.model._meta.ordering:
+        return tuple(queryset.model._meta.ordering)
+    return (queryset.model._meta.pk.name,)
+
+
+def _apply_sliced_prefetch_queryset(queryset, *, partition_by, low_mark, high_mark):
+    """
+    Apply a slice (low_mark/high_mark) per partition to a queryset.
+
+    This supports Prefetch() querysets with slicing (e.g. [:3]) for multi-related
+    prefetches by turning the slice into a per-parent limit using ROW_NUMBER()
+    and Django's window predicate (QUALIFY) emulation.
+    """
+    if (low_mark == 0) and (high_mark is None):
+        return queryset
+
+    features = connections[queryset.db].features
+    if not features.supports_over_clause:
+        raise NotSupportedError(
+            "Prefetch querysets with slicing require a database backend that "
+            "supports window functions."
+        )
+
+    order_by = _get_window_ordering(queryset)
+    queryset = queryset.annotate(
+        **{
+            _PRESERVED_PREFETCH_ROW_NUMBER_ALIAS: Window(
+                expression=RowNumber(),
+                partition_by=partition_by,
+                order_by=order_by,
+            )
+        }
+    )
+    filters = {}
+    if low_mark:
+        filters[f"{_PRESERVED_PREFETCH_ROW_NUMBER_ALIAS}__gt"] = low_mark
+    if high_mark is not None:
+        filters[f"{_PRESERVED_PREFETCH_ROW_NUMBER_ALIAS}__lte"] = high_mark
+    return queryset.filter(**filters)
+
+
+class ForeignKeyDeferredAttribute'''
+    s = s.replace(marker, helpers)
+
+# 3) ForwardManyToOneDescriptor.get_prefetch_queryset: preserve slice without crashing.
+needle = "def get_prefetch_queryset(self, instances, queryset=None):"
+idx = s.find(needle)
+if idx == -1:
+    raise SystemExit("Couldn't find get_prefetch_queryset methods at all.")
+
+# Patch specific block for ForwardManyToOneDescriptor by matching unique snippet.
+old = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        rel_obj_attr = self.field.get_foreign_related_value
+"""
+if old in s and "sliced = queryset.query.is_sliced" not in s[s.find(old):s.find(old)+400]:
+    new = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        sliced = queryset.query.is_sliced
+        if sliced:
+            low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+            queryset = _clone_queryset_with_cleared_limits(queryset)
+
+        rel_obj_attr = self.field.get_foreign_related_value
+"""
+    s = s.replace(old, new)
+    s = s.replace(
+        "        queryset = queryset.filter(**query)\n\n        # Since we're going to assign directly in the cache,\n",
+        "        queryset = queryset.filter(**query)\n"
+        "        if sliced:\n"
+        "            queryset.query.set_limits(low_mark, high_mark)\n\n"
+        "        # Since we're going to assign directly in the cache,\n",
+    )
+
+# 4) ReverseOneToOneDescriptor.get_prefetch_queryset: preserve slice without crashing.
+old = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        rel_obj_attr = self.related.field.get_local_related_value
+"""
+if old in s and "sliced = queryset.query.is_sliced" not in s[s.find(old):s.find(old)+400]:
+    new = """    def get_prefetch_queryset(self, instances, queryset=None):
+        if queryset is None:
+            queryset = self.get_queryset()
+        queryset._add_hints(instance=instances[0])
+
+        sliced = queryset.query.is_sliced
+        if sliced:
+            low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+            queryset = _clone_queryset_with_cleared_limits(queryset)
+
+        rel_obj_attr = self.related.field.get_local_related_value
+"""
+    s = s.replace(old, new)
+    s = s.replace(
+        "        queryset = queryset.filter(**query)\n\n        # Since we're going to assign directly in the cache,\n",
+        "        queryset = queryset.filter(**query)\n"
+        "        if sliced:\n"
+        "            queryset.query.set_limits(low_mark, high_mark)\n\n"
+        "        # Since we're going to assign directly in the cache,\n",
+        1,
+    )
+
+# 5) ReverseManyToOneManager._apply_rel_filters: allow sliced querysets.
+old = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            db = self._db or router.db_for_read(self.model, instance=self.instance)
+            empty_strings_as_null = connections[
+                db
+            ].features.interprets_empty_strings_as_nulls
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+            queryset._defer_next_filter = True
+            queryset = queryset.filter(**self.core_filters)
+"""
+if old in s and "_clone_queryset_with_cleared_limits" in s:
+    new = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            db = self._db or router.db_for_read(self.model, instance=self.instance)
+            empty_strings_as_null = connections[
+                db
+            ].features.interprets_empty_strings_as_nulls
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            queryset._defer_next_filter = True
+            queryset = queryset.filter(**self.core_filters)
+            if sliced:
+                queryset.query.set_limits(low_mark, high_mark)
+"""
+    s = s.replace(old, new)
+
+# 6) ReverseManyToOneManager.get_prefetch_queryset: per-parent slicing.
+old = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            rel_obj_attr = self.field.get_local_related_value
+            instance_attr = self.field.get_foreign_related_value
+            instances_dict = {instance_attr(inst): inst for inst in instances}
+            query = {"%s__in" % self.field.name: instances}
+            queryset = queryset.filter(**query)
+"""
+if old in s and "_apply_sliced_prefetch_queryset" in s:
+    new = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            rel_obj_attr = self.field.get_local_related_value
+            instance_attr = self.field.get_foreign_related_value
+            instances_dict = {instance_attr(inst): inst for inst in instances}
+            query = {"%s__in" % self.field.name: instances}
+            queryset = queryset.filter(**query)
+            if sliced:
+                queryset = _apply_sliced_prefetch_queryset(
+                    queryset,
+                    partition_by=[F(f.name) for f in self.field.local_related_fields],
+                    low_mark=low_mark,
+                    high_mark=high_mark,
+                )
+"""
+    s = s.replace(old, new)
+
+# 7) ManyToManyManager._apply_rel_filters: allow sliced querysets.
+old = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+            queryset._defer_next_filter = True
+            return queryset._next_is_sticky().filter(**self.core_filters)
+"""
+if old in s and "_clone_queryset_with_cleared_limits" in s:
+    new = """        def _apply_rel_filters(self, queryset):
+            \"""
+            Filter the queryset for the instance this manager is bound to.
+            \"""
+            queryset._add_hints(instance=self.instance)
+            if self._db:
+                queryset = queryset.using(self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            queryset._defer_next_filter = True
+            queryset = queryset._next_is_sticky().filter(**self.core_filters)
+            if sliced:
+                queryset.query.set_limits(low_mark, high_mark)
+            return queryset
+"""
+    s = s.replace(old, new)
+
+# 8) ManyToManyManager.get_prefetch_queryset: per-parent slicing by join table source columns.
+old = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            query = {"%s__in" % self.query_field_name: instances}
+            queryset = queryset._next_is_sticky().filter(**query)
+
+            # M2M: need to annotate the query in order to get the primary model
+"""
+if old in s and "_apply_sliced_prefetch_queryset" in s:
+    new = """        def get_prefetch_queryset(self, instances, queryset=None):
+            if queryset is None:
+                queryset = super().get_queryset()
+
+            queryset._add_hints(instance=instances[0])
+            queryset = queryset.using(queryset._db or self._db)
+
+            sliced = queryset.query.is_sliced
+            if sliced:
+                low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
+                queryset = _clone_queryset_with_cleared_limits(queryset)
+
+            query = {"%s__in" % self.query_field_name: instances}
+            queryset = queryset._next_is_sticky().filter(**query)
+
+            # M2M: need to annotate the query in order to get the primary model
+"""
+    s = s.replace(old, new)
+
+marker2 = """            join_table = fk.model._meta.db_table
+            connection = connections[queryset.db]
+            qn = connection.ops.quote_name
+"""
+if marker2 in s and "partition_by = [" not in s[s.find(marker2):s.find(marker2)+400]:
+    addition = marker2 + """            if sliced:
+                partition_by = [
+                    RawSQL(
+                        "%s.%s" % (qn(join_table), qn(f.column)),
+                        (),
+                    )
+                    for f in fk.local_related_fields
+                ]
+                queryset = _apply_sliced_prefetch_queryset(
+                    queryset,
+                    partition_by=partition_by,
+                    low_mark=low_mark,
+                    high_mark=high_mark,
+                )
+"""
+    s = s.replace(marker2, addition)
+
+if s == orig:
+    raise SystemExit("No changes applied (already patched or markers not found).")
+
+path.write_text(s)
+print("Patched:", path)
+PY
+```
+
+THOUGHT: I’ve applied a substantial patch to core ORM code. Next I must ensure the modified module is syntactically valid and imports resolve, so I’ll run Python bytecode compilation on the changed file to catch any syntax errors immediately.
+
+```bash
+cd /testbed && python -m py_compile django/db/models/fields/related_descriptors.py
+```
+
+THOUGHT: Now that the ORM code is patched and compiles, I need a concrete reproduction to confirm the original failure is fixed and that slicing is applied per-parent (e.g., 3 posts per category). I’ll run an isolated in-memory SQLite Django setup with dynamically created models and tables, execute a `Prefetch()` using a sliced queryset, and assert the expected number of related objects per parent.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from django.conf import settings
+
+# Dynamically create a minimal app module.
+testapp = types.ModuleType("testapp")
+testapp_apps = types.ModuleType("testapp.apps")
+testapp_models = types.ModuleType("testapp.models")
+sys.modules["testapp"] = testapp
+sys.modules["testapp.apps"] = testapp_apps
+sys.modules["testapp.models"] = testapp_models
+
+from django.apps import AppConfig
+class TestAppConfig(AppConfig):
+    name = "testapp"
+    label = "testapp"
+testapp_apps.TestAppConfig = TestAppConfig
+
+settings.configure(
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "testapp.apps.TestAppConfig",
+    ],
+    MIDDLEWARE=[],
+    USE_TZ=True,
+)
+
+import django
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Prefetch
+
+class Category(models.Model):
+    name = models.CharField(max_length=50)
+    class Meta:
+        app_label = "testapp"
+
+class Post(models.Model):
+    category = models.ForeignKey(Category, on_delete=models.CASCADE)
+    title = models.CharField(max_length=50)
+    class Meta:
+        app_label = "testapp"
+
+with connection.schema_editor() as schema:
+    schema.create_model(Category)
+    schema.create_model(Post)
+
+cats = [Category.objects.create(name=f"c{i}") for i in range(2)]
+for c in cats:
+    for j in range(5):
+        Post.objects.create(category=c, title=f"{c.name}-p{j}")
+
+qs = Category.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "post_set",
+        queryset=Post.objects.order_by("id")[:3],
+        to_attr="example_posts",
+    )
+)
+res = list(qs)
+
+assert len(res) == 2
+for c in res:
+    assert hasattr(c, "example_posts")
+    assert len(c.example_posts) == 3, (c.id, [p.title for p in c.example_posts])
+
+# Also test offset slice.
+qs2 = Category.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "post_set",
+        queryset=Post.objects.order_by("id")[1:4],
+        to_attr="example_posts",
+    )
+)
+res2 = list(qs2)
+for c in res2:
+    assert len(c.example_posts) == 3
+
+print("OK: sliced Prefetch works per parent (FK reverse).")
+PY
+```
+
+THOUGHT: Django requires dynamically-created apps to have a filesystem location. I’ll rerun the reproduction script but set `path` on the `AppConfig` so `apps.populate()` succeeds. This will confirm that `Prefetch(queryset=...[:3])` no longer crashes and returns 3 related objects per parent (including offset slicing).
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from pathlib import Path
+from django.conf import settings
+
+# Dynamically create a minimal app module with a filesystem path.
+base_path = str(Path("/testbed").resolve())
+
+testapp = types.ModuleType("testapp")
+testapp.__file__ = base_path + "/testapp/__init__.py"
+testapp_apps = types.ModuleType("testapp.apps")
+testapp_apps.__file__ = base_path + "/testapp/apps.py"
+testapp_models = types.ModuleType("testapp.models")
+testapp_models.__file__ = base_path + "/testapp/models.py"
+
+sys.modules["testapp"] = testapp
+sys.modules["testapp.apps"] = testapp_apps
+sys.modules["testapp.models"] = testapp_models
+
+from django.apps import AppConfig
+class TestAppConfig(AppConfig):
+    name = "testapp"
+    label = "testapp"
+    path = base_path
+testapp_apps.TestAppConfig = TestAppConfig
+
+settings.configure(
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "testapp.apps.TestAppConfig",
+    ],
+    MIDDLEWARE=[],
+    USE_TZ=True,
+)
+
+import django
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Prefetch
+
+class Category(models.Model):
+    name = models.CharField(max_length=50)
+    class Meta:
+        app_label = "testapp"
+
+class Post(models.Model):
+    category = models.ForeignKey(Category, on_delete=models.CASCADE)
+    title = models.CharField(max_length=50)
+    class Meta:
+        app_label = "testapp"
+
+with connection.schema_editor() as schema:
+    schema.create_model(Category)
+    schema.create_model(Post)
+
+cats = [Category.objects.create(name=f"c{i}") for i in range(2)]
+for c in cats:
+    for j in range(5):
+        Post.objects.create(category=c, title=f"{c.name}-p{j}")
+
+qs = Category.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "post_set",
+        queryset=Post.objects.order_by("id")[:3],
+        to_attr="example_posts",
+    )
+)
+res = list(qs)
+assert len(res) == 2
+for c in res:
+    assert len(c.example_posts) == 3, (c.id, [p.title for p in c.example_posts])
+
+qs2 = Category.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "post_set",
+        queryset=Post.objects.order_by("id")[1:4],
+        to_attr="example_posts",
+    )
+)
+res2 = list(qs2)
+for c in res2:
+    assert len(c.example_posts) == 3
+
+print("OK: sliced Prefetch works per parent (reverse FK).")
+PY
+```
+
+THOUGHT: I’ve confirmed reverse-FK prefetch slicing works per parent. Next I should verify the many-to-many prefetch path too, since it has distinct SQL (join table + `.extra(select=...)`) and I added window partitioning based on join-table columns. I’ll run another minimal in-memory Django setup to ensure `Prefetch()` with a sliced queryset on an M2M relation returns the expected limited number of related objects per parent without errors.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from pathlib import Path
+from django.conf import settings
+
+base_path = str(Path("/testbed").resolve())
+
+testapp = types.ModuleType("testapp2")
+testapp.__file__ = base_path + "/testapp2/__init__.py"
+testapp_apps = types.ModuleType("testapp2.apps")
+testapp_apps.__file__ = base_path + "/testapp2/apps.py"
+testapp_models = types.ModuleType("testapp2.models")
+testapp_models.__file__ = base_path + "/testapp2/models.py"
+
+sys.modules["testapp2"] = testapp
+sys.modules["testapp2.apps"] = testapp_apps
+sys.modules["testapp2.models"] = testapp_models
+
+from django.apps import AppConfig
+class TestApp2Config(AppConfig):
+    name = "testapp2"
+    label = "testapp2"
+    path = base_path
+testapp_apps.TestApp2Config = TestApp2Config
+
+settings.configure(
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "testapp2.apps.TestApp2Config",
+    ],
+    MIDDLEWARE=[],
+    USE_TZ=True,
+)
+
+import django
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Prefetch
+
+class Book(models.Model):
+    title = models.CharField(max_length=50)
+    class Meta:
+        app_label = "testapp2"
+
+class Author(models.Model):
+    name = models.CharField(max_length=50)
+    books = models.ManyToManyField(Book, related_name="authors")
+    class Meta:
+        app_label = "testapp2"
+
+with connection.schema_editor() as schema:
+    schema.create_model(Book)
+    schema.create_model(Author)
+    schema.create_model(Author.books.through)
+
+a1 = Author.objects.create(name="a1")
+a2 = Author.objects.create(name="a2")
+books = [Book.objects.create(title=f"b{i}") for i in range(10)]
+
+# Give each author 5 books (non-overlapping to simplify).
+a1.books.add(*books[:5])
+a2.books.add(*books[5:10])
+
+qs = Author.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "books",
+        queryset=Book.objects.order_by("id")[:2],
+        to_attr="example_books",
+    )
+)
+res = list(qs)
+for a in res:
+    assert len(a.example_books) == 2, (a.name, [b.title for b in a.example_books])
+
+# Offset slice too.
+qs2 = Author.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "books",
+        queryset=Book.objects.order_by("id")[1:3],
+        to_attr="example_books",
+    )
+)
+res2 = list(qs2)
+for a in res2:
+    assert len(a.example_books) == 2, (a.name, [b.title for b in a.example_books])
+
+print("OK: sliced Prefetch works per parent (M2M).")
+PY
+```
+
+THOUGHT: The M2M “through” table is already created by `schema.create_model(Author)` for the auto-created through model, so my script attempted to create it twice. I’ll rerun the M2M reproduction without explicitly creating the through table to validate sliced Prefetch works per parent for many-to-many relations.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from pathlib import Path
+from django.conf import settings
+
+base_path = str(Path("/testbed").resolve())
+
+testapp = types.ModuleType("testapp2")
+testapp.__file__ = base_path + "/testapp2/__init__.py"
+testapp_apps = types.ModuleType("testapp2.apps")
+testapp_apps.__file__ = base_path + "/testapp2/apps.py"
+testapp_models = types.ModuleType("testapp2.models")
+testapp_models.__file__ = base_path + "/testapp2/models.py"
+
+sys.modules["testapp2"] = testapp
+sys.modules["testapp2.apps"] = testapp_apps
+sys.modules["testapp2.models"] = testapp_models
+
+from django.apps import AppConfig
+class TestApp2Config(AppConfig):
+    name = "testapp2"
+    label = "testapp2"
+    path = base_path
+testapp_apps.TestApp2Config = TestApp2Config
+
+settings.configure(
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "testapp2.apps.TestApp2Config",
+    ],
+    MIDDLEWARE=[],
+    USE_TZ=True,
+)
+
+import django
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Prefetch
+
+class Book(models.Model):
+    title = models.CharField(max_length=50)
+    class Meta:
+        app_label = "testapp2"
+
+class Author(models.Model):
+    name = models.CharField(max_length=50)
+    books = models.ManyToManyField(Book, related_name="authors")
+    class Meta:
+        app_label = "testapp2"
+
+with connection.schema_editor() as schema:
+    schema.create_model(Book)
+    schema.create_model(Author)
+
+a1 = Author.objects.create(name="a1")
+a2 = Author.objects.create(name="a2")
+books = [Book.objects.create(title=f"b{i}") for i in range(10)]
+
+a1.books.add(*books[:5])
+a2.books.add(*books[5:10])
+
+qs = Author.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "books",
+        queryset=Book.objects.order_by("id")[:2],
+        to_attr="example_books",
+    )
+)
+res = list(qs)
+for a in res:
+    assert len(a.example_books) == 2, (a.name, [b.title for b in a.example_books])
+
+qs2 = Author.objects.order_by("id").prefetch_related(
+    Prefetch(
+        "books",
+        queryset=Book.objects.order_by("id")[1:3],
+        to_attr="example_books",
+    )
+)
+res2 = list(qs2)
+for a in res2:
+    assert len(a.example_books) == 2, (a.name, [b.title for b in a.example_books])
+
+print("OK: sliced Prefetch works per parent (M2M).")
+PY
+```
+
+THOUGHT: I’ve implemented the fix and validated it with ad-hoc in-memory SQLite reproductions for both reverse FK and M2M sliced Prefetch. Now I need to review the actual code changes to ensure they’re correct and limited to non-test files, then stage and present the diff for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff shows only the intended ORM source change in `django/db/models/fields/related_descriptors.py`. I’ll now stage all changes and output the staged diff for final submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

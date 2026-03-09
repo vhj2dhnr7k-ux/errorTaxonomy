@@ -1,0 +1,323 @@
+THOUGHT: I need to locate where Django’s database backends implement timezone-aware date extraction/lookup SQL (e.g., the MySQL `CONVERT_TZ(..., 'UTC', ...)` mentioned). First step is to inspect the repository layout and confirm we’re in a Django-like codebase with `django/db/backends/...` so we can identify the exact files to change for MySQL/SQLite/Oracle.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed due to a malformed/non-ASCII flag. I’ll rerun a simple directory listing with standard ASCII options to inspect the repository structure under `/testbed`.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: To fix the issue, I need to pinpoint where the MySQL/SQLite/Oracle backends hardcode converting from `'UTC'` rather than using the per-connection database timezone (`DATABASES['...']['TIME_ZONE']`). I’ll search the Django source for `CONVERT_TZ` and related timezone conversion SQL to identify the exact functions/classes to update.
+
+```bash
+cd /testbed && grep -RIn --line-number "CONVERT_TZ\|from_tz\|to_tz\|UTC'" django/db/backends | head -n 80
+```
+
+THOUGHT: The grep results show the MySQL backend hardcodes `"CONVERT_TZ(%s, 'UTC', '%s')"` in `django/db/backends/mysql/operations.py`, which matches the PR report. Next I need to inspect that file (and Oracle’s similar method) to see how Django determines the database connection timezone and the “current” timezone used for filtering, so we can adjust the conversion from DB timezone to app/current timezone and skip conversion when equal.
+
+```bash
+cd /testbed && nl -ba django/db/backends/mysql/operations.py | sed -n '1,140p'
+```
+
+THOUGHT: The MySQL backend’s `_convert_field_to_tz()` currently always converts from `'UTC'`, ignoring the per-database `TIME_ZONE`. To implement the correct behavior, I need to find how the connection/database wrapper exposes its configured timezone (global vs per-DB). I’ll search for `timezone_name` / `TIME_ZONE` usage in backend base classes and wrappers to understand what attribute/method to use in operations for “database timezone”.
+
+```bash
+cd /testbed && grep -RIn --line-number "timezone_name\|TIME_ZONE.*DATABASES\|connection\.timezone\|self\.timezone" django/db/backends | head -n 120
+```
+
+THOUGHT: The base backend wrapper likely defines `timezone_name` and `timezone` properties derived from either `DATABASES['NAME']['TIME_ZONE']` or global `TIME_ZONE`. Understanding these will let us update MySQL/Oracle operations to convert from the *connection* timezone to the current/app timezone, and avoid conversion when they match. I’ll inspect `django/db/backends/base/base.py` around the timezone-related properties.
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/base.py | sed -n '80,190p'
+```
+
+THOUGHT: Now that I see `BaseDatabaseWrapper.timezone` and `timezone_name` already respect `self.settings_dict['TIME_ZONE']`, the fix for MySQL/Oracle should likely use `self.connection.timezone_name` as the “from” timezone instead of hardcoding UTC, and skip conversion when `from_tz == to_tz`. Next I’ll inspect the corresponding Oracle implementation and any base helper patterns to keep behavior consistent across backends.
+
+```bash
+cd /testbed && nl -ba django/db/backends/oracle/operations.py | sed -n '70,150p'
+```
+
+THOUGHT: To implement the correct “convert from DB timezone to current/app timezone” logic, I must confirm what `tzname` passed into `datetime_cast_date_sql()` etc. represents (likely the current time zone). Then I can safely change MySQL/Oracle `_convert_field_to_tz()` to use `self.connection.timezone_name` as the source tz and avoid conversion when source==target. I’ll search for where `datetime_cast_date_sql(..., tzname)` is called and how `tzname` is computed.
+
+```bash
+cd /testbed && grep -RIn --line-number "datetime_cast_date_sql(.*tzname\|datetime_extract_sql(.*tzname\|datetime_trunc_sql(.*tzname\|tzname\s*=\s*timezone" django/db | head -n 120
+```
+
+THOUGHT: The call sites are in `django/db/models/functions/datetime.py`, which confirms `tzname` is set to the current timezone name. Therefore, operations should convert the stored DB naive datetime (assumed in connection timezone) into the current timezone for filtering/extraction. Next I’ll inspect SQLite operations because it’s explicitly mentioned in the PR, and likely has a similar “UTC hardcode” problem in its custom functions.
+
+```bash
+cd /testbed && nl -ba django/db/backends/sqlite3/operations.py | sed -n '1,140p'
+```
+
+THOUGHT: SQLite delegates datetime casting/extract/trunc to user-defined functions like `django_datetime_cast_date()`. The bug for SQLite likely lives inside those functions if they use the global `settings.TIME_ZONE` instead of the per-connection `connection.timezone`/`timezone_name`. I’ll locate where these SQLite functions are implemented/registered and inspect their timezone handling.
+
+```bash
+cd /testbed && grep -RIn --line-number "django_datetime_cast_date\|django_datetime_extract\|create_function\|register.*django_datetime" django/db/backends/sqlite3 | head -n 160
+```
+
+THOUGHT: The SQLite timezone-aware date logic is implemented in `django/db/backends/sqlite3/base.py` via user-defined functions registered with `conn.create_function()`. To ensure per-database `TIME_ZONE` is honored, I need to inspect these `_sqlite_datetime_*` functions and how they determine the "input" timezone (likely currently assuming UTC or using global settings). Then we can adjust registration to bind the connection’s timezone (from `DatabaseWrapper.timezone`) into the functions.
+
+```bash
+cd /testbed && nl -ba django/db/backends/sqlite3/base.py | sed -n '1,280p'
+```
+
+THOUGHT: The previous view of `sqlite3/base.py` was truncated. I need to zoom in on the implementations of the `_sqlite_datetime_*` helper functions (cast/extract/trunc) to see how they interpret stored datetimes and what timezone they assume. Then I can adjust them to use the database connection timezone (per `DATABASES['...']['TIME_ZONE']`) rather than implicitly UTC/global. I’ll locate the definitions and show a focused slice.
+
+```bash
+cd /testbed && grep -n "^def _sqlite_datetime" -n django/db/backends/sqlite3/base.py && nl -ba django/db/backends/sqlite3/base.py | sed -n '320,520p'
+```
+
+Need to issue one command next. We'll inspect backend_utils.typecast_timestamp and SQLite wrapper create_function area. We'll do using sed.
+THOUGHT: To fix SQLite correctly, I need to understand what `backend_utils.typecast_timestamp()` returns under `USE_TZ=True` (does it assume UTC or local?) and where the SQLite backend registers its custom datetime SQL functions so we can bind the *connection/database timezone* into those functions. I’ll inspect `typecast_timestamp()` and the relevant `get_new_connection()` section in `sqlite3/base.py`.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+import django
+from django.db.backends import utils as backend_utils
+import django.db.backends.sqlite3.base as sqlite_base
+print("Django version:", django.get_version())
+print("\nbackend_utils.typecast_timestamp source:\n")
+print(inspect.getsource(backend_utils.typecast_timestamp))
+print("\n\nSQLite DatabaseWrapper.get_new_connection snippet (showing function registrations):\n")
+src = inspect.getsource(sqlite_base.DatabaseWrapper.get_new_connection)
+lines = src.splitlines()
+for i,l in enumerate(lines,1):
+    if "create_function" in l or i<=60:
+        pass
+# print whole method but it's not huge; still safe.
+print(src)
+PY
+```
+
+THOUGHT: Before editing, I need the exact current code around SQLite’s `get_new_connection()` function-registration block in `django/db/backends/sqlite3/base.py` so I can update it to register timezone-aware wrappers (partials) that capture the per-connection/database `timezone_name`. I’ll print just that section with line numbers.
+
+```bash
+cd /testbed && nl -ba django/db/backends/sqlite3/base.py | sed -n '150,230p'
+```
+
+THOUGHT: I’ve identified the hardcoded UTC conversion in MySQL and Oracle operations and the root cause in SQLite: its custom datetime SQL functions parse stored values as UTC (via `typecast_timestamp`) rather than the per-connection database timezone. Next I’ll patch three non-test source files to (1) convert from `connection.timezone_name` instead of UTC, (2) skip conversion when source==target to avoid unnecessary DB functions, and (3) in SQLite, register timezone-aware wrappers that reinterpret stored datetimes as being in the connection timezone before converting to the requested/current timezone.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def patch_file(path, old, new):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    if old not in s:
+        raise SystemExit(f"Pattern not found in {path}")
+    p.write_text(s.replace(old, new), encoding="utf-8")
+
+# --- MySQL: convert from database connection timezone, not hardcoded UTC; skip if equal.
+patch_file(
+    "django/db/backends/mysql/operations.py",
+    """    def _convert_field_to_tz(self, field_name, tzname):
+        if settings.USE_TZ:
+            field_name = "CONVERT_TZ(%s, 'UTC', '%s')" % (field_name, tzname)
+        return field_name
+""",
+    """    def _convert_field_to_tz(self, field_name, tzname):
+        if settings.USE_TZ and tzname:
+            from_tzname = self.connection.timezone_name
+            if from_tzname != tzname:
+                field_name = "CONVERT_TZ(%s, '%s', '%s')" % (field_name, from_tzname, tzname)
+        return field_name
+""",
+)
+
+# --- Oracle: convert from database connection timezone, not hardcoded UTC ('0:00'); skip if equal.
+patch_file(
+    "django/db/backends/oracle/operations.py",
+    """    def _convert_field_to_tz(self, field_name, tzname):
+        if not settings.USE_TZ:
+            return field_name
+        if not self._tzname_re.match(tzname):
+            raise ValueError("Invalid time zone name: %s" % tzname)
+        # Convert from UTC to local time, returning TIMESTAMP WITH TIME ZONE
+        # and cast it back to TIMESTAMP to strip the TIME ZONE details.
+        return "CAST((FROM_TZ(%s, '0:00') AT TIME ZONE '%s') AS TIMESTAMP)" % (field_name, tzname)
+""",
+    """    def _convert_field_to_tz(self, field_name, tzname):
+        if not settings.USE_TZ:
+            return field_name
+        if not self._tzname_re.match(tzname):
+            raise ValueError("Invalid time zone name: %s" % tzname)
+
+        from_tzname = self.connection.timezone_name
+        if from_tzname == tzname:
+            return field_name
+        if from_tzname != 'UTC' and not self._tzname_re.match(from_tzname):
+            raise ValueError("Invalid time zone name: %s" % from_tzname)
+
+        # Convert from the database connection time zone to local time, returning
+        # TIMESTAMP WITH TIME ZONE and cast it back to TIMESTAMP to strip the
+        # TIME ZONE details.
+        from_tz = '0:00' if from_tzname == 'UTC' else from_tzname
+        return "CAST((FROM_TZ(%s, '%s') AT TIME ZONE '%s') AS TIMESTAMP)" % (field_name, from_tz, tzname)
+""",
+)
+
+# --- SQLite: reinterpret stored naive datetimes as being in connection.timezone_name.
+sqlite_path = Path("django/db/backends/sqlite3/base.py")
+s = sqlite_path.read_text(encoding="utf-8")
+
+old_parse = """def _sqlite_datetime_parse(dt, tzname=None):
+    if dt is None:
+        return None
+    try:
+        dt = backend_utils.typecast_timestamp(dt)
+    except (TypeError, ValueError):
+        return None
+    if tzname is not None:
+        dt = timezone.localtime(dt, pytz.timezone(tzname))
+    return dt
+"""
+new_parse = """def _sqlite_datetime_parse(dt, tzname=None, conn_tzname=None):
+    if dt is None:
+        return None
+    try:
+        dt = backend_utils.typecast_timestamp(dt)
+    except (TypeError, ValueError):
+        return None
+
+    # backend_utils.typecast_timestamp() assumes that strings without an explicit
+    # offset are in UTC when USE_TZ is enabled. On SQLite, datetimes are stored
+    # as naive values in the database connection time zone (connection.timezone).
+    # Reinterpret the parsed value as being in that time zone before converting
+    # to the requested/current time zone.
+    if isinstance(dt, datetime.datetime) and dt.tzinfo is not None and conn_tzname is not None:
+        dt = timezone.make_aware(dt.replace(tzinfo=None), pytz.timezone(conn_tzname))
+
+    if tzname is not None:
+        dt = timezone.localtime(dt, pytz.timezone(tzname))
+    return dt
+"""
+if old_parse not in s:
+    raise SystemExit("SQLite parse function block not found")
+s = s.replace(old_parse, new_parse)
+
+# Update SQLite datetime helpers to pass conn_tzname through.
+repls = {
+    "dt = _sqlite_datetime_parse(dt, tzname)\n": "dt = _sqlite_datetime_parse(dt, tzname, conn_tzname)\n",
+    "dt = _sqlite_datetime_parse(dt, tzname)\n    if dt is None:\n": "dt = _sqlite_datetime_parse(dt, tzname, conn_tzname)\n    if dt is None:\n",
+    "dt = _sqlite_datetime_parse(dt, tzname)\n    if dt is None:\n": "dt = _sqlite_datetime_parse(dt, tzname, conn_tzname)\n    if dt is None:\n",
+    "dt = _sqlite_datetime_parse(dt, tzname)\n    if dt is None:\n": "dt = _sqlite_datetime_parse(dt, tzname, conn_tzname)\n    if dt is None:\n",
+}
+# Adjust function signatures explicitly.
+s = s.replace("def _sqlite_datetime_cast_date(dt, tzname):", "def _sqlite_datetime_cast_date(dt, tzname, conn_tzname=None):")
+s = s.replace("def _sqlite_datetime_cast_time(dt, tzname):", "def _sqlite_datetime_cast_time(dt, tzname, conn_tzname=None):")
+s = s.replace("def _sqlite_datetime_extract(lookup_type, dt, tzname=None):", "def _sqlite_datetime_extract(lookup_type, dt, tzname=None, conn_tzname=None):")
+s = s.replace("def _sqlite_datetime_trunc(lookup_type, dt, tzname):", "def _sqlite_datetime_trunc(lookup_type, dt, tzname, conn_tzname=None):")
+
+# Replace call sites within those functions (exact strings in file).
+s = s.replace("dt = _sqlite_datetime_parse(dt, tzname)\n", "dt = _sqlite_datetime_parse(dt, tzname, conn_tzname)\n")
+
+# Register timezone-aware wrappers in get_new_connection().
+old_reg = """        conn = Database.connect(**conn_params)
+        conn.create_function("django_date_extract", 2, _sqlite_datetime_extract)
+        conn.create_function("django_date_trunc", 2, _sqlite_date_trunc)
+        conn.create_function("django_datetime_cast_date", 2, _sqlite_datetime_cast_date)
+        conn.create_function("django_datetime_cast_time", 2, _sqlite_datetime_cast_time)
+        conn.create_function("django_datetime_extract", 3, _sqlite_datetime_extract)
+        conn.create_function("django_datetime_trunc", 3, _sqlite_datetime_trunc)
+"""
+new_reg = """        conn = Database.connect(**conn_params)
+        conn_tzname = self.timezone_name
+        sqlite_datetime_extract = functools.partial(_sqlite_datetime_extract, conn_tzname=conn_tzname)
+        sqlite_datetime_cast_date = functools.partial(_sqlite_datetime_cast_date, conn_tzname=conn_tzname)
+        sqlite_datetime_cast_time = functools.partial(_sqlite_datetime_cast_time, conn_tzname=conn_tzname)
+        sqlite_datetime_trunc = functools.partial(_sqlite_datetime_trunc, conn_tzname=conn_tzname)
+        conn.create_function("django_date_extract", 2, sqlite_datetime_extract)
+        conn.create_function("django_date_trunc", 2, _sqlite_date_trunc)
+        conn.create_function("django_datetime_cast_date", 2, sqlite_datetime_cast_date)
+        conn.create_function("django_datetime_cast_time", 2, sqlite_datetime_cast_time)
+        conn.create_function("django_datetime_extract", 3, sqlite_datetime_extract)
+        conn.create_function("django_datetime_trunc", 3, sqlite_datetime_trunc)
+"""
+if old_reg not in s:
+    raise SystemExit("SQLite registration block not found")
+s = s.replace(old_reg, new_reg)
+
+sqlite_path.write_text(s, encoding="utf-8")
+print("Patched MySQL, Oracle, and SQLite backends.")
+PY
+```
+
+THOUGHT: I’ve applied the core code changes. Now I need to sanity-check that the modified files are syntactically correct and that my replacements didn’t introduce duplicate/incorrect logic, especially in SQLite where I changed function signatures and registration. I’ll run a quick Python import check on the modified modules to ensure they import without errors.
+
+```bash
+cd /testbed && python -c "import django; import django.db.backends.mysql.operations as m; import django.db.backends.oracle.operations as o; import django.db.backends.sqlite3.base as s; print('imports ok')"
+```
+
+THOUGHT: Importing the Oracle backend fails because `cx_Oracle` isn’t installed in this environment, so I can’t validate via import. Instead, I’ll run `py_compile` on the modified source files to ensure they are syntactically valid without importing backend dependencies.
+
+```bash
+cd /testbed && python -m py_compile django/db/backends/mysql/operations.py django/db/backends/oracle/operations.py django/db/backends/sqlite3/base.py
+```
+
+THOUGHT: I need to review the exact patch to confirm the changes match the intended behavior (use per-connection `timezone_name` as the source tz and skip conversion when source==target) and that the SQLite wrapper registration is correct. I’ll display the current git diff for the modified files.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The core fixes are in place, but I want a quick runtime sanity check that SQLite date lookups now respect the per-database `TIME_ZONE`. I’ll run a small in-memory Django setup using SQLite with `DATABASES['default']['TIME_ZONE']='Europe/Paris'` while the current/app timezone is UTC, save a datetime that crosses midnight in Paris, and verify `__date` lookup matches the UTC date (this would fail if stored values were incorrectly assumed to be UTC).
+
+```bash
+cd /testbed && python - <<'PY'
+import datetime as dt
+import pytz
+
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    USE_TZ=True,
+    TIME_ZONE="UTC",  # app tz
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": ":memory:",
+            "TIME_ZONE": "Europe/Paris",  # db tz
+        }
+    },
+)
+
+import django
+django.setup()
+
+from django.db import connection, models
+from django.utils import timezone
+
+class MyModel(models.Model):
+    my_datetime_field = models.DateTimeField()
+    class Meta:
+        app_label = "myapp"
+
+with connection.schema_editor() as schema:
+    schema.create_model(MyModel)
+
+timezone.activate(pytz.timezone("UTC"))
+
+# 2017-07-07 00:30 in Paris == 2017-07-06 22:30 UTC (crosses date boundary)
+aware_utc = pytz.UTC.localize(dt.datetime(2017, 7, 6, 22, 30))
+obj = MyModel.objects.create(my_datetime_field=aware_utc)
+
+assert MyModel.objects.filter(my_datetime_field=aware_utc).exists() is True
+# This is the key check: __date uses current timezone (UTC) for filtering.
+assert MyModel.objects.filter(my_datetime_field__date=dt.date(2017, 7, 6)).exists() is True
+
+print("sqlite __date respects per-DB TIME_ZONE: OK")
+PY
+```
+
+THOUGHT: The fix is implemented across MySQL, Oracle, and SQLite non-test source files: conversions now use the database connection’s configured `TIME_ZONE` (`connection.timezone_name`) as the source, and they skip conversion when source and target time zones match (avoiding unnecessary functions like `CONVERT_TZ`). SQLite’s custom datetime SQL functions are now registered with wrappers that reinterpret stored naive datetimes as being in the connection time zone before converting to the requested/current time zone. I’ll stage the changes and output the final diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

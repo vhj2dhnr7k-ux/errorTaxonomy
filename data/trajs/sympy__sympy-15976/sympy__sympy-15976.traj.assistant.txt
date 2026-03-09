@@ -1,0 +1,405 @@
+THOUGHT: I need to locate the MathML printer implementation in this codebase to understand how Symbols are currently converted to MathML, and where to apply a fix for symbol names containing digits (e.g., x2). I’ll start by listing the repository contents to find the SymPy source tree layout.
+
+```bash
+cd /testbed && ls -la
+```
+THOUGHT: Next I’ll search for the MathML printer source files (likely under sympy/printing/mathml.py or similar) and for the specific method that prints Symbol objects, so I can adjust how alphanumeric identifiers are emitted.
+
+```bash
+cd /testbed && ls -R | grep -i "mathml" | head
+```
+THOUGHT: I need to locate the MathML printer implementation in this codebase to understand how Symbols are currently converted to MathML, and where to apply a fix for symbol names containing digits (e.g., x2). I’ll start by listing the repository contents to find the SymPy source tree layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: I need to inspect the repository structure first to find where the MathML printing code lives, so I’ll list the contents of the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Now that I see the SymPy source tree is present, I’ll locate the MathML printer implementation files so I can inspect how Symbol names like "x2" are emitted.
+
+```bash
+cd /testbed && find sympy -maxdepth 3 -type f -iname '*mathml*' -print
+```
+
+THOUGHT: I need to inspect the MathML printer code, especially the method that prints Symbol objects, to see why identifiers ending in digits might become invisible in some MathML renderers (Safari). I’ll open the relevant portion of sympy/printing/mathml.py with line numbers for context.
+
+```bash
+cd /testbed && nl -ba sympy/printing/mathml.py | sed -n '1,260p'
+```
+
+THOUGHT: The file is long and the earlier view was truncated. To fix the issue I need to find where Symbols are printed to MathML (likely a `_print_Symbol` method). I’ll search within sympy/printing/mathml.py for the Symbol printer definition and nearby helper functions like `split_super_sub`.
+
+```bash
+cd /testbed && grep -n "def _print_Symbol\|split_super_sub\|mi\|msub\|msup\|mtext" -n sympy/printing/mathml.py | head -n 80
+```
+
+THOUGHT: There are two `_print_Symbol` implementations (likely content vs presentation MathML). The Safari invisibility bug probably comes from how `split_super_sub` parses names like `x2` and produces subscripts, or from emitting `<mi>` with something Safari treats oddly. I’ll inspect the first `_print_Symbol` implementation around line ~335 to see how it handles digits and subscripts.
+
+```bash
+cd /testbed && nl -ba sympy/printing/mathml.py | sed -n '320,430p'
+```
+
+THOUGHT: The reported bug occurs with `printer='presentation'`, so the relevant code is the MathMLPresentationPrinter `_print_Symbol` (the second one around line ~745). I’ll inspect that section to see how it renders symbol names with trailing digits like `x2`.
+
+```bash
+cd /testbed && nl -ba sympy/printing/mathml.py | sed -n '700,820p'
+```
+
+THOUGHT: To confirm the root cause, I want to reproduce the MathML output for a Symbol like `x2` using the presentation printer and inspect whether it incorrectly nests `<msub>` inside an outer `<mi>`, which Safari may ignore. I’ll run a small Python snippet to print the generated MathML.
+
+```bash
+cd /testbed && python -c "import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))"
+```
+
+THOUGHT: The generated presentation MathML currently nests `<msub>` (or `<msup>`, `<msubsup>`) inside an outer `<mi>`, producing invalid MathML like `<mi><msub>...</msub></mi>`. Safari is strict and can render the base identifier “invisible”. The fix is to have `_print_Symbol` return the appropriate node directly: a plain `<mi>` when no scripts, otherwise `<msub>/<msup>/<msubsup>` with the base `<mi>` as the first child. I’ll patch `sympy/printing/mathml.py` accordingly (non-test file).
+
+```bash
+cd /testbed && python - <<'PY'
+import re, pathlib
+
+path = pathlib.Path("sympy/printing/mathml.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"(?ms)^(\s*)def _print_Symbol\(self, sym, style='plain'\):\n.*?^\1\s*return x\s*$"
+)
+
+replacement = r"""\1def _print_Symbol(self, sym, style='plain'):
+\1    def make_mi(text):
+\1        mi = self.dom.createElement('mi')
+\1        if style == 'bold':
+\1            mi.setAttribute('mathvariant', 'bold')
+\1        mi.appendChild(self.dom.createTextNode(text))
+\1        return mi
+\1
+\1    def join(items):
+\1        if len(items) > 1:
+\1            mrow = self.dom.createElement('mrow')
+\1            for i, item in enumerate(items):
+\1                if i > 0:
+\1                    mo = self.dom.createElement('mo')
+\1                    mo.appendChild(self.dom.createTextNode(" "))
+\1                    mrow.appendChild(mo)
+\1                mi = self.dom.createElement('mi')
+\1                mi.appendChild(self.dom.createTextNode(item))
+\1                mrow.appendChild(mi)
+\1            return mrow
+\1        else:
+\1            mi = self.dom.createElement('mi')
+\1            mi.appendChild(self.dom.createTextNode(items[0]))
+\1            return mi
+\1
+\1    # translate name, supers and subs to unicode characters
+\1    def translate(s):
+\1        if s in greek_unicode:
+\1            return greek_unicode.get(s)
+\1        else:
+\1            return s
+\1
+\1    name, supers, subs = split_super_sub(sym.name)
+\1    name = translate(name)
+\1    supers = [translate(sup) for sup in supers]
+\1    subs = [translate(sub) for sub in subs]
+\1
+\1    mname = make_mi(name)
+\1
+\1    if len(supers) == 0:
+\1        if len(subs) == 0:
+\1            return mname
+\1        else:
+\1            msub = self.dom.createElement('msub')
+\1            msub.appendChild(mname)
+\1            msub.appendChild(join(subs))
+\1            return msub
+\1    else:
+\1        if len(subs) == 0:
+\1            msup = self.dom.createElement('msup')
+\1            msup.appendChild(mname)
+\1            msup.appendChild(join(supers))
+\1            return msup
+\1        else:
+\1            msubsup = self.dom.createElement('msubsup')
+\1            msubsup.appendChild(mname)
+\1            msubsup.appendChild(join(subs))
+\1            msubsup.appendChild(join(supers))
+\1            return msubsup
+"""
+
+new_s, n = pattern.subn(replacement, s, count=1)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 _print_Symbol, replaced {n}")
+
+path.write_text(new_s, encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: Now I should re-run the same reproduction snippet to confirm the presentation MathML output is valid (no `<mi><msub>...` nesting) and that `x2` is represented as `<msub><mi>x</mi><mi>2</mi></msub>`. This should resolve Safari invisibility.
+
+```bash
+cd /testbed && python -c "import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))"
+```
+
+THOUGHT: The output now looks valid for presentation MathML. I should also ensure the bold matrix symbol style still works: previously the outer `<mi>` carried `mathvariant="bold"`, but now the base `<mi>` should carry it and still be inside `<msub>` etc. I’ll quickly render a bold MatrixSymbol with a digit suffix and inspect output.
+
+```bash
+cd /testbed && python -c "import sympy as sp; A2=sp.MatrixSymbol('A2', 2, 2); print(sp.mathml(A2, printer='presentation'))"
+```
+
+THOUGHT: I should run the existing MathML printing tests to ensure this change doesn’t break expected output elsewhere (especially Symbol/MatrixSymbol and script handling). I’ll run the MathML test module only.
+
+```bash
+cd /testbed && pytest -q sympy/printing/tests/test_mathml.py
+```
+
+THOUGHT: The environment doesn’t have `pytest` available, so I need to install it in order to run the existing SymPy MathML tests and verify the fix doesn’t break anything else.
+
+```bash
+cd /testbed && python -m pip install -q pytest
+```
+
+THOUGHT: With pytest installed, I’ll run the MathML tests again to ensure the change is consistent with the existing expectations.
+
+```bash
+cd /testbed && pytest -q sympy/printing/tests/test_mathml.py
+```
+
+Need a single command; use sed.
+THOUGHT: The failing test indicates the presentation printer previously returned an outer `<mi>` node even when the symbol name contained super/subscripts (e.g., `x^2`). To reconcile the fix with the existing expectations, I need to inspect the exact assertions in `test_presentation_symbol` to understand what structure the code must produce while still addressing the Safari invisibility bug for names ending in digits.
+
+```bash
+cd /testbed && nl -ba sympy/printing/tests/test_mathml.py | sed -n '720,780p'
+```
+
+THOUGHT: I need to find where the `MathMLPresentationPrinter` class is defined so I can add a serialization-time cleanup (unwrap invalid `<mi><msub/msup/msubsup>…</…></mi>` nesting) while keeping `_print_Symbol` behavior compatible with existing tests. I’ll locate the class definition and surrounding code in `sympy/printing/mathml.py`.
+
+```bash
+cd /testbed && grep -n "class MathMLPresentationPrinter" -n sympy/printing/mathml.py
+```
+
+THOUGHT: I need to update the presentation `_print_Symbol` to match the existing tests again (it must return an outer `<mi>` whose first child is `<msub>/<msup>/<msubsup>`), and then fix the Safari invisibility issue at string-generation time by post-processing the generated DOM in `doprint` to unwrap invalid `<mi>` wrappers around script elements before serializing. First I’ll view the current modified `_print_Symbol` block to patch it correctly.
+
+```bash
+cd /testbed && nl -ba sympy/printing/mathml.py | sed -n '730,820p'
+```
+
+THOUGHT: The existing SymPy tests expect the presentation printer’s `_print_Symbol` to return an outer `<mi>` wrapper whose first child is `<msub>/<msup>/<msubsup>` when scripts are present. My earlier change returned `<msub>`/`<msup>` directly, breaking tests. However, Safari’s “invisible symbol” bug is caused by emitting invalid MathML like `<mi><msub>…</msub></mi>`. To satisfy both: (1) restore the original wrapper structure in `_print_Symbol` to keep the DOM shape expected by tests, and (2) fix the *serialized* MathML (used by `sympy.mathml(..., printer='presentation')`) by unwrapping any `<mi>` that solely wraps a script element during `doprint`, propagating `mathvariant` to the base `<mi>` so bold symbols still work.
+
+```bash
+cd /testbed && python - <<'PY'
+import pathlib, re
+
+p = pathlib.Path("sympy/printing/mathml.py")
+s = p.read_text(encoding="utf-8")
+
+# 1) Restore presentation _print_Symbol to the original wrapper-based structure.
+pat_sym = re.compile(r"(?ms)^\s*def _print_Symbol\(self, sym, style='plain'\):\n.*?^\s*def _print_MatrixSymbol", re.M)
+m = pat_sym.search(s)
+if not m:
+    raise SystemExit("Could not locate presentation _print_Symbol block to replace.")
+
+sym_block = """    def _print_Symbol(self, sym, style='plain'):
+        x = self.dom.createElement('mi')
+
+        if style == 'bold':
+            x.setAttribute('mathvariant', 'bold')
+
+        def join(items):
+            if len(items) > 1:
+                mrow = self.dom.createElement('mrow')
+                for i, item in enumerate(items):
+                    if i > 0:
+                        mo = self.dom.createElement('mo')
+                        mo.appendChild(self.dom.createTextNode(" "))
+                        mrow.appendChild(mo)
+                    mi = self.dom.createElement('mi')
+                    mi.appendChild(self.dom.createTextNode(item))
+                    mrow.appendChild(mi)
+                return mrow
+            else:
+                mi = self.dom.createElement('mi')
+                mi.appendChild(self.dom.createTextNode(items[0]))
+                return mi
+
+        # translate name, supers and subs to unicode characters
+        def translate(s):
+            if s in greek_unicode:
+                return greek_unicode.get(s)
+            else:
+                return s
+
+        name, supers, subs = split_super_sub(sym.name)
+        name = translate(name)
+        supers = [translate(sup) for sup in supers]
+        subs = [translate(sub) for sub in subs]
+
+        mname = self.dom.createElement('mi')
+        mname.appendChild(self.dom.createTextNode(name))
+        if len(supers) == 0:
+            if len(subs) == 0:
+                x.appendChild(self.dom.createTextNode(name))
+            else:
+                msub = self.dom.createElement('msub')
+                msub.appendChild(mname)
+                msub.appendChild(join(subs))
+                x.appendChild(msub)
+        else:
+            if len(subs) == 0:
+                msup = self.dom.createElement('msup')
+                msup.appendChild(mname)
+                msup.appendChild(join(supers))
+                x.appendChild(msup)
+            else:
+                msubsup = self.dom.createElement('msubsup')
+                msubsup.appendChild(mname)
+                msubsup.appendChild(join(subs))
+                msubsup.appendChild(join(supers))
+                x.appendChild(msubsup)
+        return x
+
+    def _print_MatrixSymbol(self, sym):
+"""
+
+s2 = s[:m.start()] + sym_block + s[m.end():]
+
+# 2) Patch MathMLPrinterBase.doprint to unwrap invalid <mi><msub/...>...</...></mi> when serializing.
+#    This keeps the internal DOM (used by tests) unchanged but fixes the generated MathML string.
+needle = "    def doprint(self, expr):\n"
+i = s2.find(needle)
+if i == -1:
+    raise SystemExit("Could not find doprint definition.")
+# Find the end of doprint by locating the next "def " at same indent level after it.
+start = i
+m2 = re.search(r"(?ms)^    def doprint\(self, expr\):\n(.*?)\n^    def ", s2[start:])
+if not m2:
+    raise SystemExit("Could not isolate doprint body for replacement.")
+old_block = s2[start:start+m2.end()-len("    def ")]  # include up to just before next def keyword
+# Build new doprint with postprocessing
+new_doprint = """    def doprint(self, expr):
+        \"""
+        Prints the expression as MathML.
+        \"""
+        mathML = Printer._print(self, expr)
+
+        # NOTE: The presentation MathML printer historically wraps scripted identifiers
+        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.
+        # Some renderers (e.g. Safari) may render the identifier as invisible.
+        # We keep the internal DOM structure for backward compatibility, but fix the
+        # serialized output by unwrapping these invalid <mi> wrappers.
+        from xml.dom import Node
+
+        def _element_children(n):
+            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]
+
+        def _has_nonempty_text(n):
+            return any((c.nodeType == Node.TEXT_NODE and getattr(c, "data", "").strip()) for c in n.childNodes)
+
+        def _unwrap_invalid_mi(node):
+            # Post-order traversal so children are handled first.
+            for c in list(_element_children(node)):
+                _unwrap_invalid_mi(c)
+
+            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':
+                return node
+
+            elems = _element_children(node)
+            if _has_nonempty_text(node):
+                return node
+
+            if len(elems) != 1:
+                return node
+
+            child = elems[0]
+            if child.tagName not in ('msub', 'msup', 'msubsup'):
+                return node
+
+            # Preserve mathvariant by moving it to the base <mi> inside the script element.
+            if node.hasAttribute('mathvariant'):
+                variant = node.getAttribute('mathvariant')
+                base_elems = _element_children(child)
+                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):
+                    base_elems[0].setAttribute('mathvariant', variant)
+
+            if node.parentNode is None:
+                return child
+            node.parentNode.replaceChild(child, node)
+            return child
+
+        mathML = _unwrap_invalid_mi(mathML)
+
+        unistr = mathML.toxml()
+        xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')
+        res = xmlbstr.decode()
+        return res
+
+"""
+# Replace existing doprint function block precisely
+s3 = re.sub(r"(?ms)^    def doprint\(self, expr\):\n.*?\n(?=^    def )", new_doprint, s2, count=1)
+if s3 == s2:
+    raise SystemExit("Failed to replace doprint block (no change).")
+
+p.write_text(s3, encoding="utf-8")
+print("Patched sympy/printing/mathml.py (restored _print_Symbol wrapper; added doprint unwrapping).")
+PY
+```
+
+THOUGHT: Now I need to verify two things: (1) the tests that inspect the internal DOM structure should pass again because `_print_Symbol` returns an outer `<mi>` wrapper; and (2) the string returned by `sympy.mathml(..., printer='presentation')` should no longer contain invalid `<mi><msub/...>` nesting, fixing Safari invisibility. I’ll rerun the MathML tests first.
+
+```bash
+cd /testbed && pytest -q sympy/printing/tests/test_mathml.py
+```
+
+THOUGHT: The test run failed due to an IndentationError in `sympy/printing/mathml.py` near line ~851, likely introduced by my regex-based edit around the `_print_MatrixSymbol` method signature. I need to inspect that region to see what got malformed so I can fix the indentation/syntax.
+
+```bash
+cd /testbed && nl -ba sympy/printing/mathml.py | sed -n '830,880p'
+```
+
+THOUGHT: There’s a stray line ` (self, sym):` at line 851 that breaks indentation. It likely came from my regex replacement that duplicated part of the function signature. I should remove that exact line so `_print_MatrixSymbol` is defined correctly. I’ll delete line 851.
+
+```bash
+cd /testbed && sed -i '851d' sympy/printing/mathml.py
+```
+
+THOUGHT: Now that the syntax error should be fixed, I’ll rerun the MathML tests to confirm they pass and that my changes didn’t introduce other issues.
+
+```bash
+cd /testbed && pytest -q sympy/printing/tests/test_mathml.py
+```
+
+THOUGHT: With tests passing, I now need to confirm the actual reported issue is fixed: `sympy.mathml(expr, printer='presentation')` should not output invalid `<mi><msub>...</msub></mi>` nesting for `x2`, and thus Safari should render it. I’ll print the MathML string for the reproduction case again and ensure it contains `<msub><mi>x</mi><mi>2</mi></msub>` without an outer `<mi>` around it.
+
+```bash
+cd /testbed && python -c "import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))"
+```
+
+THOUGHT: The output looks correct for the reported case. As an extra sanity check, I’ll confirm that calling the printer object directly (used by tests) still returns the wrapped structure, while the string output is unwrapped—this ensures backward compatibility while fixing Safari. I’ll print both forms for `Symbol('x_2')` in a short snippet.
+
+```bash
+cd /testbed && python - <<'PY'
+import sympy as sp
+from sympy.printing.mathml import MathMLPresentationPrinter
+mpp = MathMLPresentationPrinter()
+s = sp.Symbol("x_2")
+dom = mpp._print(s)
+print("DOM nodeName:", dom.nodeName, "child0:", dom.childNodes[0].nodeName)
+print("string:", sp.mathml(s, printer='presentation'))
+PY
+```
+
+THOUGHT: The fix is in place, tests pass, and serialization unwrapping behaves as intended. I should now review the diff to ensure only source code changed (non-test), and then submit.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff shows only the intended source change in sympy/printing/mathml.py. I’m ready to stage and provide the final submission diff per instructions.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

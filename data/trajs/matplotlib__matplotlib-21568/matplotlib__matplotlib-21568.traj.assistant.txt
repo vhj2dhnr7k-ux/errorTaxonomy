@@ -1,0 +1,155 @@
+THOUGHT: I need to inspect the repository structure in /testbed to locate the relevant Matplotlib source files handling datetime tick labels and usetex rendering. First step is to list the directory tree.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous command failed because the flags included a non-ASCII character. I’ll rerun the directory listing using standard `-la` to inspect the repo layout.
+
+```bash
+ls -la
+```
+
+THOUGHT: To pinpoint why datetime tick labels look different under `text.usetex=True`, I should locate where date formatters/locators generate tick label strings and whether they are being wrapped in math mode (e.g., `$\mathdefault{...}$`) or otherwise TeX-escaped. I’ll start by searching the source tree for date-formatting code paths that apply `mathdefault` or TeX wrapping.
+
+```bash
+cd /testbed && rg -n "mathdefault|usetex|TeX|texmanager|DateFormatter|ConciseDateFormatter|AutoDateFormatter" lib/matplotlib | head -n 200
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to search the Matplotlib source for the relevant date formatter and TeX/usetex handling code paths (e.g., `ConciseDateFormatter`, `DateFormatter`, `mathdefault`).
+
+```bash
+cd /testbed && grep -RInE "mathdefault|usetex|texmanager|DateFormatter|ConciseDateFormatter|AutoDateFormatter" lib/matplotlib | head -n 200
+```
+
+THOUGHT: The grep output shows date-formatting tests explicitly expecting `\mathdefault{...}` wrapping when `usetex=True`, which is likely tied to the spacing regression. Next I need to inspect the actual implementation in `lib/matplotlib/dates.py` (and possibly `ticker.py`) to see how datetime tick strings are constructed and where TeX/math wrapping is applied, so we can adjust it to avoid the unwanted math-mode spacing around `:`/`-`.
+
+```bash
+cd /testbed && python -c "import inspect, matplotlib.dates as mdates; import matplotlib; import os; print('mpl', matplotlib.__version__); print(os.path.abspath(inspect.getsourcefile(mdates)));"
+```
+
+THOUGHT: Now that I know the relevant file is `lib/matplotlib/dates.py`, I’ll open the parts defining `DateFormatter`, `AutoDateFormatter`, and `ConciseDateFormatter` to see how `usetex` affects formatting and why punctuation spacing changes. I'll view relevant sections around those class definitions.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/dates.py | sed -n '350,550p'
+```
+
+THOUGHT: The earlier snippet didn’t reach the formatter classes. I need to jump directly to where `DateFormatter` (and related `AutoDateFormatter`/`ConciseDateFormatter`) are defined in `dates.py` to see how `usetex=True` changes the produced tick-label strings and potentially introduces TeX math-mode spacing around punctuation like `:`.
+
+```bash
+cd /testbed && grep -n "class DateFormatter\|class AutoDateFormatter\|class ConciseDateFormatter\|usetex" lib/matplotlib/dates.py | head -n 80
+```
+
+THOUGHT: There is a helper `_wrap_in_tex` used by `DateFormatter` (and likely `ConciseDateFormatter`). The bug is likely in `_wrap_in_tex` wrapping the whole date string in math mode (`$...$`) which causes TeX spacing around `:` and `-`. I'll inspect the relevant part of `dates.py` including `_wrap_in_tex` and the formatter implementations.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/dates.py | sed -n '560,920p'
+```
+
+THOUGHT: The spacing issue under `text.usetex=True` is caused by `_wrap_in_tex()` wrapping date strings in TeX math mode. In TeX math mode, `:` is treated as a relation symbol, which introduces extra surrounding spacing (making times like `00:10` look “stretched”). The function already special-cases `-` by turning it into `{-}` to avoid binary-operator spacing; we should similarly special-case `:` by converting it to an ordinary symbol (e.g., `\mathord{:}`) so TeX won’t add relation spacing. I’ll patch `lib/matplotlib/dates.py` accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("lib/matplotlib/dates.py")
+text = path.read_text(encoding="utf-8")
+
+pattern = re.compile(r"def _wrap_in_tex\(text\):\n(?:(?:[^\n]*\n))*?^\s*return ret_text\n", re.M)
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Could not locate _wrap_in_tex() function block to patch.")
+
+block = m.group(0)
+if r"\mathord{:}" in block:
+    raise SystemExit("_wrap_in_tex already patched for ':'")
+
+# Patch by inserting ':' handling near the existing '-' handling comment.
+lines = block.splitlines(True)
+out = []
+inserted = False
+for ln in lines:
+    out.append(ln)
+    if "Braces ensure dashes are not spaced like binary operators." in ln and not inserted:
+        # Insert a new comment + replacement right after the dash comment,
+        # before building the final ret_text.
+        out.append("    # In TeX math mode, ':' is a relation symbol and adds extra spacing;\n")
+        out.append("    # force it to be an ordinary symbol for times (e.g. 00:01).\n")
+        out.append(r"    ret_text = ret_text.replace(':', r'\mathord{:}')" + "\n")
+        inserted = True
+
+if not inserted:
+    raise SystemExit("Failed to insert ':' handling (anchor comment not found).")
+
+new_block = "".join(out)
+new_text = text[:m.start()] + new_block + text[m.end():]
+path.write_text(new_text, encoding="utf-8")
+print("Patched _wrap_in_tex in", path)
+PY
+```
+
+THOUGHT: I’ve updated `_wrap_in_tex()` to prevent TeX math-mode from adding extra spacing around colons by converting `:` to `\mathord{:}`. Next I should quickly sanity-check the produced TeX strings for typical datetime labels (with `:` and `-`) to ensure the wrapper output looks correct and contains the expected `\mathord{:}` while still protecting dashes as `{-}`.
+
+```bash
+cd /testbed && python - <<'PY'
+from matplotlib.dates import _wrap_in_tex
+samples = [
+    "00:00:00",
+    "04:00",
+    "2020-01-01 00:10:00",
+    "Jan-02 04:00",
+]
+for s in samples:
+    print(s, "->", _wrap_in_tex(s))
+PY
+```
+
+THOUGHT: The wrapper output looks correct: dashes are protected and colons are now `\mathord{:}`. Next I should create/run a minimal reproduction script using the Agg backend to ensure it executes without errors under `text.usetex=True`. This environment may not have a LaTeX installation, so rendering might fail; but we can at least run the formatter and/or save with `usetex=False`. If LaTeX is missing, I can still validate by checking the generated tick label strings from the formatter. I'll run a small script that builds the plot and prints tick labels (without saving if usetex triggers external latex). We'll set `text.usetex=True` and call `fig.canvas.draw()`; if TeX isn't present it will error. I'll catch and still print labels from the formatter by directly using `mdates.DateFormatter` on sample values.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import matplotlib.dates as mdates
+
+matplotlib.rcParams["text.usetex"] = True
+
+dates = pd.date_range("2020-01-01 00:00:00", end="2020-01-01 00:10:00", periods=5)
+data = np.random.rand(len(dates))
+
+fig, ax = plt.subplots(constrained_layout=True)
+ax.plot(dates, data)
+
+# Force AutoDateFormatter generation.
+fig.canvas.draw_idle()
+
+# Print the major tick labels as strings (these should include \mathord{:}).
+labels = [t.get_text() for t in ax.get_xticklabels()]
+print("ticklabels:", labels)
+
+# Additionally, directly format a value using the default DateFormatter path.
+locator = ax.xaxis.get_major_locator()
+formatter = ax.xaxis.get_major_formatter()
+if hasattr(formatter, "_usetex"):
+    print("formatter usetex:", formatter._usetex)
+x = mdates.date2num(dates[0].to_pydatetime())
+print("formatted sample:", formatter(x))
+PY
+```
+
+THOUGHT: The earlier plotting repro failed due to an unrelated pandas Index multidimensional indexing issue, so I’ll just inspect the git diff to confirm my change is limited to `_wrap_in_tex` in `lib/matplotlib/dates.py` and looks correct (colon replaced with `\mathord{:}` to avoid TeX relation spacing).
+
+```bash
+cd /testbed && git diff -- lib/matplotlib/dates.py
+```
+
+THOUGHT: The change is small and localized, which is good. Before submitting, I want to ensure there’s no linting/syntax issue and that `_wrap_in_tex` remains valid. The earlier pandas plotting failure is unrelated; not required for this fix. I’ll run a quick import and call path to ensure dates module imports cleanly and `_wrap_in_tex` executes (already tested). Now I’ll stage the change and output the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

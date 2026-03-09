@@ -1,0 +1,256 @@
+THOUGHT: I need to inspect the current repository in /testbed to locate where Sphinx/autodoc signature rendering might be customized (e.g., decorators, __signature__ overrides, or docs build hooks). First I’ll list the project structure to find the relevant modules and docs configuration.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous command failed because the flags were malformed (contained a non-ASCII character). I’ll rerun a plain directory listing with standard `-la` to inspect the repository structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This repository is Sphinx itself (it has `sphinx/` package). The bug is in Sphinx’s Python domain signature parser: it likely splits parameters on commas without respecting parentheses, so a tuple default like `(1, 1, 1)` becomes separate “parameters” in HTML. Next I’ll search the Sphinx source for the argument list parsing logic used by the Python domain/autodoc.
+
+```bash
+cd /testbed && rg -n "pseudo_parse_arglist|parse_arglist|_parse_arglist|desc_parameterlist" sphinx/domains/python.py sphinx/domains/python/*.py sphinx/ext/autodoc/*.py
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate the Python domain/autodoc argument list parsing code responsible for rendering signatures.
+
+```bash
+cd /testbed && grep -RInE "pseudo_parse_arglist|parse_arglist|_parse_arglist|desc_parameterlist" sphinx/domains/python.py sphinx/domains/python sphinx/ext/autodoc
+```
+
+THOUGHT: The issue likely comes from `_pseudo_parse_arglist` (used as a fallback when parsing fails). If it naïvely splits on commas, a tuple default like `(1, 1, 1)` becomes separate parameters. I’ll inspect the implementation in `sphinx/domains/python.py` around `_parse_arglist` and `_pseudo_parse_arglist` to confirm.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '140,320p'
+```
+
+Need next command to inspect call site and conditions.
+THOUGHT: To understand why the fallback `_pseudo_parse_arglist` is being used (leading to the bad comma-splitting) instead of the AST-based `_parse_arglist`, I need to inspect the code path in `sphinx/domains/python.py` where these functions are chosen. I’ll view the relevant section around the references seen earlier (~lines 420–470).
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '400,520p'
+```
+
+Need obey one command with thought and bash code block.
+THOUGHT: The bad rendering happens when Sphinx falls back to `_pseudo_parse_arglist`, which currently splits on every comma (even inside tuple defaults). To implement a robust fix, I first need to inspect `signature_from_str()` and related utilities to understand why `_parse_arglist` might raise and when the fallback is used. I’ll locate where `signature_from_str` is defined and view its implementation.
+
+```bash
+cd /testbed && grep -RIn "def signature_from_str" -n sphinx | head -n 20
+```
+
+THOUGHT: To see why AST-based parsing might fail for some signatures (triggering the buggy comma-splitting fallback), I’ll inspect `sphinx/util/inspect.py` around `signature_from_str()`. This will help decide whether to improve `_parse_arglist` usage or to fix `_pseudo_parse_arglist` to correctly split on commas only at top level (outside parentheses/brackets/braces and strings).
+
+```bash
+cd /testbed && nl -ba sphinx/util/inspect.py | sed -n '560,700p'
+```
+
+THOUGHT: I’m going to implement a safer comma-splitting routine for `_pseudo_parse_arglist` in `sphinx/domains/python.py`, since the current `arglist.split(',')` is explicitly documented as broken for commas inside literals/default values (like tuple defaults). First I need to inspect the top of `python.py` to see existing imports/utilities and pick an appropriate location/style for adding a helper function.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '1,140p'
+```
+
+THOUGHT: The broken rendering comes from `_pseudo_parse_arglist()` splitting the argument list with `arglist.split(',')`, which incorrectly splits commas inside tuple/list/dict defaults and type annotations. I’ll fix this by adding a small comma-splitting helper that ignores commas inside string literals and inside nested parentheses/braces, and that also ignores commas inside square brackets when they are part of a default/annotation expression (after `=` or `:`). Then I’ll switch `_pseudo_parse_arglist()` to use that helper.
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+path = Path("sphinx/domains/python.py")
+text = path.read_text(encoding="utf-8")
+
+needle = "def _pseudo_parse_arglist(signode: desc_signature, arglist: str) -> None:"
+if needle not in text:
+    raise SystemExit("Could not find _pseudo_parse_arglist definition marker")
+
+if "def _comma_split_arglist(" not in text:
+    insert_at = text.index(needle)
+    helper = '''def _comma_split_arglist(arglist: str) -> List[str]:
+    """Split *arglist* by commas, but ignore commas in nested expressions.
+
+    This function is used by :func:`_pseudo_parse_arglist` which supports the
+    "optional argument" syntax using square brackets (e.g. ``func(foo[, bar])``).
+
+    In that syntax, square brackets are *not* part of valid Python expressions.
+    Therefore, for the purpose of splitting we treat square brackets as optional
+    argument markers unless they appear in a Python-like expression context
+    (after ``=`` or ``:`` in the current argument).  This preserves the legacy
+    optional argument behavior while avoiding incorrect splitting of defaults
+    like ``color=(1, 1, 1)`` or annotations like ``Tuple[int, int]``.
+    """
+    result: List[str] = []
+    buf: List[str] = []
+
+    parens = 0
+    braces = 0
+    brackets = 0  # only for Python-like expression contexts (defaults/annotations)
+
+    in_single = False
+    in_double = False
+    escaped = False
+
+    # Whether we have encountered ':' or '=' at top level of the current argument.
+    exprctx = False
+
+    for ch in arglist:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+
+        if in_single:
+            buf.append(ch)
+            if ch == '\\\\':
+                escaped = True
+            elif ch == "'":
+                in_single = False
+            continue
+        elif in_double:
+            buf.append(ch)
+            if ch == '\\\\':
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            continue
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+            continue
+
+        # Track nesting. Parentheses/braces always indicate Python expression nesting.
+        if ch == '(':
+            parens += 1
+            buf.append(ch)
+            continue
+        elif ch == ')':
+            if parens > 0:
+                parens -= 1
+            buf.append(ch)
+            continue
+        elif ch == '{':
+            braces += 1
+            buf.append(ch)
+            continue
+        elif ch == '}':
+            if braces > 0:
+                braces -= 1
+            buf.append(ch)
+            continue
+
+        # Track square brackets only in expression context so that the legacy
+        # optional-argument notation "[...]" continues to work.
+        if ch == '[':
+            if exprctx or brackets:
+                brackets += 1
+            buf.append(ch)
+            continue
+        elif ch == ']':
+            if brackets:
+                brackets -= 1
+            buf.append(ch)
+            continue
+
+        if ch in (':', '=') and parens == 0 and braces == 0 and brackets == 0:
+            exprctx = True
+            buf.append(ch)
+            continue
+
+        if ch == ',' and parens == 0 and braces == 0 and brackets == 0:
+            result.append(''.join(buf))
+            buf = []
+            exprctx = False
+            continue
+
+        buf.append(ch)
+
+    result.append(''.join(buf))
+    return result
+
+
+'''
+    text = text[:insert_at] + helper + text[insert_at:]
+
+# Replace the naive split
+text2 = text.replace("for argument in arglist.split(','):", "for argument in _comma_split_arglist(arglist):")
+if text2 == text:
+    raise SystemExit("Did not replace arglist.split(',') call (pattern not found)")
+path.write_text(text2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve applied a code change; now I need to review the modified section to ensure the helper is placed correctly, imports/types are available, and the logic didn’t break indentation or typing. I’ll print the relevant relevant portion around the new helper and `_pseudo_parse_arglist` for a quick sanity check.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '200,320p'
+```
+
+THOUGHT: I’ve confirmed the helper is inserted and looks syntactically correct up to line 320, but I still need to verify its end, and ensure `_pseudo_parse_arglist()` now uses `_comma_split_arglist()` and that the optional-argument bracket logic still works. I’ll print the next chunk of the file covering the end of the helper and the full `_pseudo_parse_arglist()` implementation.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '320,390p'
+```
+
+THOUGHT: The logic change looks correct and preserves the legacy optional-argument bracket handling. Next I’ll quickly validate the behavior with a small Python snippet: ensure `_comma_split_arglist` doesn’t split tuple defaults, and that `_pseudo_parse_arglist` produces the expected number of parameters for the problematic signature.
+
+```bash
+cd /testbed && python - <<'PY'
+from sphinx.domains.python import _comma_split_arglist, _pseudo_parse_arglist
+from sphinx.addnodes import desc_signature
+from docutils import nodes
+
+arglist = "lines, color=(1, 1, 1), width=5, label=None, name=None"
+print(_comma_split_arglist(arglist))
+
+signode = desc_signature()
+_pseudo_parse_arglist(signode, arglist)
+
+# Find parameter nodes added by _pseudo_parse_arglist
+params = list(signode.traverse(lambda n: getattr(n, "tagname", "") == "desc_parameter"))
+print("desc_parameter count:", len(params))
+print("parameters:", [p.astext() for p in params])
+PY
+```
+
+THOUGHT: The fix works in a small runtime check, but `_pseudo_parse_arglist`’s docstring now incorrectly claims it “will split at any comma”. I’ll update that docstring to reflect the new safer splitting behavior, without changing any configuration or tests.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/domains/python.py")
+s = path.read_text(encoding="utf-8")
+
+old = ('    Arguments can have "optional" annotations given by enclosing them in\n'
+       '    brackets.  Currently, this will split at any comma, even if it\'s inside a\n'
+       '    string literal (e.g. default argument value).\n')
+new = ('    Arguments can have "optional" annotations given by enclosing them in\n'
+       '    brackets.  Commas inside nested Python expressions (e.g. tuple defaults)\n'
+       '    and inside string literals are ignored.\n')
+
+if old not in s:
+    raise SystemExit("Target docstring block not found; aborting to avoid unintended edits.")
+
+path.write_text(s.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: I should ensure the file still parses and that there are no formatting/typing issues. I’ll run `python -m py_compile` on the modified module to catch syntax errors.
+
+```bash
+cd /testbed && python -m py_compile sphinx/domains/python.py
+```
+
+THOUGHT: The fix is complete and syntactically validated. Now I’ll stage the changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

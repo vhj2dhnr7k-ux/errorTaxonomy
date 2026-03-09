@@ -1,0 +1,60 @@
+diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py
+index 3a462f1c4c..917c4b32a0 100644
+--- a/django/db/models/deletion.py
++++ b/django/db/models/deletion.py
+@@ -77,6 +77,24 @@ class Collector:
+         # parent.
+         self.dependencies = {}  # {model: {models}}
+ 
++    def _only_pk_and_parent_fields(self, qs):
++        """Return a queryset restricted to fields required for deletion.
++
++        Django's deletion collector only needs primary keys (and parent-link
++        fields for multi-table inheritance) to traverse relations, order objects,
++        and execute DELETE/UPDATE statements.
++
++        Restricting columns prevents fetching/decoding unrelated fields (e.g.
++        large text/blob columns) during cascade collection.
++        """
++        model = qs.model
++        fields = {model._meta.pk.name}
++        for parent_link in model._meta.concrete_model._meta.parents.values():
++            if parent_link:
++                fields.add(parent_link.name)
++        return qs.only(*fields)
++
++
+     def add(self, objs, source=None, nullable=False, reverse_dependency=False):
+         """
+         Add 'objs' to the collection of objects to be deleted.  If the call is
+@@ -185,6 +203,8 @@ class Collector:
+ 
+         If 'keep_parents' is True, data of parent model's will be not deleted.
+         """
++        if hasattr(objs, 'model') and hasattr(objs, '_raw_delete') and hasattr(objs, 'only'):
++            objs = self._only_pk_and_parent_fields(objs)
+         if self.can_fast_delete(objs):
+             self.fast_deletes.append(objs)
+             return
+@@ -201,7 +221,8 @@ class Collector:
+             concrete_model = model._meta.concrete_model
+             for ptr in concrete_model._meta.parents.values():
+                 if ptr:
+-                    parent_objs = [getattr(obj, ptr.name) for obj in new_objs]
++                    parent_model = ptr.remote_field.model
++                    parent_objs = [parent_model(pk=getattr(obj, ptr.attname)) for obj in new_objs]
+                     self.collect(parent_objs, source=model,
+                                  source_attr=ptr.remote_field.related_name,
+                                  collect_related=False,
+@@ -232,9 +253,10 @@ class Collector:
+         """
+         Get a QuerySet of objects related to `objs` via the relation `related`.
+         """
+-        return related.related_model._base_manager.using(self.using).filter(
++        qs = related.related_model._base_manager.using(self.using).filter(
+             **{"%s__in" % related.field.name: objs}
+         )
++        return self._only_pk_and_parent_fields(qs)
+ 
+     def instances_with_model(self):
+         for model, instances in self.data.items():

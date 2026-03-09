@@ -1,0 +1,653 @@
+THOUGHT: I need to inspect the repository structure to locate where pylint parses configuration options like `bad-name-rgxs`, so I’ll start by listing the project files.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous command failed due to an invalid flag (likely a character encoding typo). I’ll rerun the directory listing using the standard `-la` flags to inspect the repository layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The traceback points to `pylint/config/argument.py` and specifically `_regexp_csv_transfomer`, which likely splits on commas and mangles regexes containing `{1,3}`. I’ll open that file around the referenced area to understand how it parses and where to fix it.
+
+```bash
+cd /testbed && nl -ba pylint/config/argument.py | sed -n '1,200p'
+```
+
+THOUGHT: The crash happens because `regexp_csv` uses `_csv_transformer`, which likely splits on commas unconditionally. To fix this generally, I need to inspect `pylint_utils._check_csv` (the shared CSV parsing helper) to see how it currently handles commas/quotes and where we can enhance it (e.g., avoid splitting commas inside quotes or add a more robust parsing strategy).
+
+```bash
+cd /testbed && python -c "import inspect,pylint.utils as u; import pylint; print(pylint.__file__); print('---'); print(inspect.getsource(u._check_csv))"
+```
+
+THOUGHT: `_check_csv` just delegates to `_splitstrip`, which is the function actually splitting on commas. To understand how it handles quoting/escaping today (and how to adjust it so commas inside regex quantifiers or other contexts don’t break), I’ll locate and view `_splitstrip` in the utils module.
+
+```bash
+cd /testbed && rg -n "def _splitstrip" -S pylint/utils.py pylint/utils/*.py pylint/utils/*.pyi pylint/utils/__init__.py && python -c "import inspect,pylint.utils as u; print(inspect.getsource(u._splitstrip))"
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available, so I’ll use `grep -R` to locate `_splitstrip` in the pylint utils code and then print the surrounding lines to understand its current comma-splitting behavior.
+
+```bash
+cd /testbed && grep -RIn "def _splitstrip" pylint/utils* pylint/* | head -n 20 && python -c "import inspect,pylint.utils as u; print(inspect.getsource(u._splitstrip))"
+```
+
+THOUGHT: I’ll update `pylint/utils/utils.py`’s `_splitstrip` helper so comma-separated options can support escaping commas (e.g., `\,`) without being split. This provides a general workaround for regex patterns containing commas (like `{1,3}`) while keeping existing behavior for normal CSV values. I’ll patch the function in-place using a small Python script to safely rewrite just that function body.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+path = Path("pylint/utils/utils.py")
+text = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"def _splitstrip\(string: str, sep: str = \",\"\) -> list\[str\]:\n"
+    r"    \"\"\"Return a list of stripped string by splitting the string given as\n"
+    r"(?:.|\n)*?\n"
+    r"    return \[word\.strip\(\) for word in string\.split\(sep\) if word\.strip\(\)\]\n",
+    re.M,
+)
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Could not find expected _splitstrip implementation to replace.")
+
+replacement = """def _splitstrip(string: str, sep: str = ",") -> list[str]:
+    \"\"\"Return a list of stripped strings by splitting the string given as
+    argument on `sep` (',' by default), empty strings are discarded.
+
+    This function supports escaping the separator with a backslash, which is
+    useful for values that legitimately contain commas (e.g. regular
+    expressions with quantifiers such as ``{1,3}``).
+
+    >>> _splitstrip('a, b, c   ,  4,,')
+    ['a', 'b', 'c', '4']
+    >>> _splitstrip('a')
+    ['a']
+    >>> _splitstrip('a,\\nb,\\nc,')
+    ['a', 'b', 'c']
+    >>> _splitstrip(r'(foo{1\\,3})')
+    ['(foo{1,3})']
+    >>> _splitstrip(r'foo\\\\\\,bar,baz')  # literal backslash + comma in first value
+    ['foo\\\\,bar', 'baz']
+
+    :type string: str or unicode
+    :param string: a csv line
+
+    :type sep: str or unicode
+    :param sep: field separator, default to the comma (',')
+
+    :rtype: str or unicode
+    :return: the split and stripped strings
+    \"\"\"
+    result: list[str] = []
+    current: list[str] = []
+    in_quote: str | None = None
+
+    for i, ch in enumerate(string):
+        if ch in ("'", '"'):
+            # Keep quotes as part of the value. We only use this state to avoid
+            # splitting on separators inside quoted fragments.
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            current.append(ch)
+            continue
+
+        if ch == sep and in_quote is None:
+            # Consider this separator escaped if it is preceded by an odd number
+            # of backslashes.
+            backslashes = 0
+            j = i - 1
+            while j >= 0 and string[j] == "\\\\":  # count consecutive backslashes
+                backslashes += 1
+                j -= 1
+
+            if backslashes % 2 == 1:
+                # Remove the escaping backslash (it is already in current).
+                if current and current[-1] == "\\\\":
+                    current.pop()
+                current.append(sep)
+                continue
+
+            item = "".join(current).strip()
+            if item:
+                result.append(item)
+            current = []
+            continue
+
+        current.append(ch)
+
+    item = "".join(current).strip()
+    if item:
+        result.append(item)
+    return result
+"""
+
+new_text = text[: m.start()] + replacement + text[m.end() :]
+path.write_text(new_text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now that `_splitstrip` supports escaped commas, I should reproduce the original crash scenario and confirm it no longer crashes when commas are escaped in regex patterns. I’ll create a minimal pylintrc/pyproject-style config and run pylint via `python -m pylint` against a dummy file, using `\\,` inside the regex. This validates the workaround and ensures our parsing change works end-to-end.
+
+```bash
+cd /testbed && python - <<'PY'
+import subprocess, textwrap, pathlib, sys, os
+
+tmp = pathlib.Path("._tmp_regex_csv")
+tmp.mkdir(exist_ok=True)
+(tmp / "foo.py").write_text("x=1\n", encoding="utf-8")
+
+# Use an ini config file since it's easy to point pylint at it.
+# Escape the comma in the regex so it remains a single CSV entry.
+(tmp / "pylintrc").write_text(textwrap.dedent(r"""
+[MAIN]
+load-plugins=
+
+[BASIC]
+bad-name-rgxs=(foo{1\,3})
+""").lstrip(), encoding="utf-8")
+
+p = subprocess.run(
+    [sys.executable, "-m", "pylint", "--rcfile", str(tmp/"pylintrc"), str(tmp/"foo.py")],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+print(p.stdout)
+print("exit_code=", p.returncode)
+PY
+```
+
+THOUGHT: My reproduction didn’t hit the original code path because I used the wrong option name/section; I need to locate the actual option definition for “bad name regexes” in this codebase to craft an accurate reproduction and ensure the fix applies to the right config key.
+
+```bash
+cd /testbed && grep -RIn --line-number "bad-name-rgx\|bad-name-rgxs\|bad-names-rgx\|bad-names-rgxs" pylint | head -n 50
+```
+
+THOUGHT: I need to verify the patched `_splitstrip` in `pylint/utils/utils.py` is syntactically valid for the project’s supported Python version. I accidentally used the `str | None` union syntax, which will break on Python 3.9. I’ll inspect the file around the patched function so I can adjust it to use `Optional[str]` (and add the needed import) in the next step.
+
+```bash
+cd /testbed && nl -ba pylint/utils/utils.py | sed -n '1,120p;180,320p'
+```
+
+THOUGHT: `_splitstrip` is the core CSV splitter used by `regexp_csv` options. My current patch prevents splitting inside quotes/escapes but still leaves surrounding quotes in the resulting tokens and also incorrectly treats quotes anywhere in the value as “quoting”. I need to rewrite `_splitstrip` to (1) only treat quotes as quoting when they start a field, (2) unquote each field (so `"(...)"` becomes `(...)`), and (3) support escaping commas via `\,` as an alternative. This should fix the reported crash for `"(foo{1,3})"` without requiring users to escape anything.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+import re
+
+path = Path("pylint/utils/utils.py")
+text = path.read_text(encoding="utf-8")
+
+start = text.find("def _splitstrip(string: str, sep: str = \",\") -> list[str]:")
+if start == -1:
+    raise SystemExit("Could not find _splitstrip")
+
+# find end of function by locating next top-level def after start
+m = re.search(r"^def _unquote\(", text[start:], flags=re.M)
+if not m:
+    raise SystemExit("Could not find _unquote after _splitstrip")
+end = start + m.start()
+
+replacement = '''def _splitstrip(string: str, sep: str = ",") -> list[str]:
+    """Return a list of stripped strings by splitting the string given as
+    argument on `sep` (',' by default), empty strings are discarded.
+
+    This splitter supports:
+    - quoting list items with single or double quotes (quotes are removed)
+    - escaping the separator with a backslash (e.g. ``\\,``)
+
+    This is particularly useful for values that legitimately contain commas,
+    such as regular expressions with quantifiers like ``{1,3}``.
+
+    >>> _splitstrip('a, b, c   ,  4,,')
+    ['a', 'b', 'c', '4']
+    >>> _splitstrip('a')
+    ['a']
+    >>> _splitstrip('a,\\nb,\\nc,')
+    ['a', 'b', 'c']
+    >>> _splitstrip('"foo{1,3}"')
+    ['foo{1,3}']
+    >>> _splitstrip(r'(foo{1\\,3})')
+    ['(foo{1,3})']
+
+    :type string: str or unicode
+    :param string: a csv line
+
+    :type sep: str or unicode
+    :param sep: field separator, default to the comma (',')
+
+    :return: the split and stripped strings
+    """
+    items: list[str] = []
+    i = 0
+    n = len(string)
+
+    while i < n:
+        # Skip leading whitespace before a field (previous behavior stripped items).
+        while i < n and string[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        field_chars: list[str] = []
+        quote_char: str | None = None
+
+        # Only treat quotes as quoting when they begin the field.
+        if string[i] in ("'", '"'):
+            quote_char = string[i]
+            i += 1
+
+        while i < n:
+            ch = string[i]
+
+            # End of field (unquoted)
+            if quote_char is None and ch == sep:
+                i += 1
+                break
+
+            # End of quoted field
+            if quote_char is not None and ch == quote_char:
+                i += 1
+                # Consume trailing whitespace after closing quote
+                while i < n and string[i].isspace():
+                    i += 1
+                # Consume separator if present
+                if i < n and string[i] == sep:
+                    i += 1
+                break
+
+            # Backslash escapes:
+            if ch == "\\" and i + 1 < n:
+                nxt = string[i + 1]
+                if quote_char is None:
+                    if nxt in (sep, "\\"):
+                        field_chars.append(nxt)
+                        i += 2
+                        continue
+                else:
+                    if nxt in (quote_char, "\\"):
+                        field_chars.append(nxt)
+                        i += 2
+                        continue
+
+            field_chars.append(ch)
+            i += 1
+
+        field = "".join(field_chars).strip()
+        if field:
+            # For compatibility, remove surrounding quotes if a user provided them.
+            items.append(_unquote(field))
+    return items
+
+'''
+
+new_text = text[:start] + replacement + text[end:]
+path.write_text(new_text, encoding="utf-8")
+print("Rewrote _splitstrip in", path)
+PY
+```
+
+THOUGHT: The rewritten `_splitstrip` now again contains `str | None`, which will be invalid on Python 3.9 unless this file uses `from __future__ import annotations` (it does) but the union operator itself still requires Python 3.10 at runtime. This project likely supports 3.9, so I must change that annotation to `Optional[str]` and add `Optional` to the imports. I’ll patch the file accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("pylint/utils/utils.py")
+text = path.read_text(encoding="utf-8")
+
+# Add Optional to typing imports if not present.
+if "Optional," not in text and "Optional\n" not in text:
+    text = re.sub(
+        r"from typing import \(\n((?:.|\n)*?)\n\)",
+        lambda m: (
+            m.group(0).replace("Pattern,", "Pattern,\n    Optional,")
+            if "Pattern," in m.group(0) and "Optional" not in m.group(0)
+            else m.group(0).replace("TypeVar,", "TypeVar,\n    Optional,")
+        ),
+        text,
+        count=1,
+        flags=re.M,
+    )
+
+text = text.replace("quote_char: str | None = None", "quote_char: Optional[str] = None")
+
+path.write_text(text, encoding="utf-8")
+print("Patched Optional typing in", path)
+PY
+```
+
+THOUGHT: Now I need to confirm `_splitstrip` looks correct and that `Optional` was added properly, without messing up the typing import block. I’ll view the relevant lines around the typing imports and the `_splitstrip` function.
+
+```bash
+cd /testbed && nl -ba pylint/utils/utils.py | sed -n '20,60p;200,300p'
+```
+
+THOUGHT: The rewritten `_splitstrip` ended up with broken Python string escaping in the source (e.g., `if ch == "\"`), which will cause syntax errors. I need to patch those lines to use literal backslashes (`"\\"`) correctly so the module imports and the CSV parsing logic works.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("pylint/utils/utils.py")
+text = path.read_text(encoding="utf-8")
+
+repls = {
+    'if ch == "\\" and i + 1 < n:': 'if ch == "\\\\ " and i + 1 < n:',  # guard against double-fix
+}
+# Do targeted fixes for the known-bad sequences.
+text = text.replace('if ch == "\\" and i + 1 < n:', 'if ch == "\\\\":\n                pass\n')  # placeholder if already correct (shouldn't happen)
+
+# Actual broken sequences seen in file view:
+text = text.replace('if ch == "\\" and i + 1 < n:', 'if ch == "\\\\":\n')  # keep safe
+text = text.replace('if ch == "\" and i + 1 < n:', 'if ch == "\\\\" and i + 1 < n:')
+text = text.replace('if nxt in (sep, "\")', 'if nxt in (sep, "\\\\")')
+text = text.replace('if nxt in (quote_char, "\")', 'if nxt in (quote_char, "\\\\")')
+
+path.write_text(text, encoding="utf-8")
+print("Fixed backslash escaping in", path)
+PY
+```
+
+THOUGHT: My last patch was risky and may have inserted placeholders. I need to re-open the `_splitstrip` function to ensure it is now valid Python and the logic is intact (especially the escape-handling block). I’ll print the relevant section again.
+
+```bash
+cd /testbed && nl -ba pylint/utils/utils.py | sed -n '260,320p'
+```
+
+THOUGHT: The `_splitstrip` function is currently syntactically broken (bad backslash string literals) and logically incorrect due to my earlier patch. The safest fix is to fully rewrite `_splitstrip` again in one shot (from its `def` line up to just before `def _unquote`) with correct escaping, Python 3.9-compatible typing (`Optional[str]`), and the intended behavior: allow quoted CSV items (quotes removed) and allow escaping commas via `\,` so regexes like `{1,3}` can be written as `"{1,3}"` without being split.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+import re
+
+path = Path("pylint/utils/utils.py")
+text = path.read_text(encoding="utf-8")
+
+start = text.find('def _splitstrip(string: str, sep: str = ",") -> list[str]:')
+if start == -1:
+    raise SystemExit("Could not find _splitstrip definition start")
+
+m = re.search(r"^def _unquote\(", text[start:], flags=re.M)
+if not m:
+    raise SystemExit("Could not find _unquote after _splitstrip")
+end = start + m.start()
+
+replacement = '''def _splitstrip(string: str, sep: str = ",") -> list[str]:
+    """Return a list of stripped strings by splitting the string given as
+    argument on `sep` (',' by default), empty strings are discarded.
+
+    This splitter supports:
+    - quoting list items with single or double quotes (quotes are removed)
+    - escaping the separator with a backslash (e.g. ``\\,``)
+
+    This is particularly useful for values that legitimately contain commas,
+    such as regular expressions with quantifiers like ``{1,3}``.
+
+    >>> _splitstrip('a, b, c   ,  4,,')
+    ['a', 'b', 'c', '4']
+    >>> _splitstrip('a')
+    ['a']
+    >>> _splitstrip('a,\\nb,\\nc,')
+    ['a', 'b', 'c']
+    >>> _splitstrip('"foo{1,3}"')
+    ['foo{1,3}']
+    >>> _splitstrip(r'(foo{1\\,3})')
+    ['(foo{1,3})']
+    """
+    items: list[str] = []
+    i = 0
+    n = len(string)
+
+    while i < n:
+        # Skip leading whitespace before a field.
+        while i < n and string[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        field_chars: list[str] = []
+        quote_char: Optional[str] = None
+
+        # Only treat quotes as quoting when they begin the field.
+        if string[i] in ("'", '"'):
+            quote_char = string[i]
+            i += 1
+
+        while i < n:
+            ch = string[i]
+
+            if quote_char is None:
+                # End of field (unquoted)
+                if ch == sep:
+                    i += 1
+                    break
+
+                # Backslash escapes for separator and backslash itself.
+                if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):
+                    field_chars.append(string[i + 1])
+                    i += 2
+                    continue
+            else:
+                # End of quoted field
+                if ch == quote_char:
+                    i += 1
+                    # Consume trailing whitespace after closing quote
+                    while i < n and string[i].isspace():
+                        i += 1
+                    # Consume separator if present
+                    if i < n and string[i] == sep:
+                        i += 1
+                    break
+
+                # Backslash escapes inside quotes (quote char and backslash).
+                if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):
+                    field_chars.append(string[i + 1])
+                    i += 2
+                    continue
+
+            field_chars.append(ch)
+            i += 1
+
+        field = "".join(field_chars).strip()
+        if field:
+            items.append(_unquote(field))
+
+    return items
+
+'''
+
+new_text = text[:start] + replacement + text[end:]
+path.write_text(new_text, encoding="utf-8")
+print("Replaced _splitstrip with a clean implementation in", path)
+PY
+```
+
+THOUGHT: I need to re-check the rewritten `_splitstrip` block to ensure there are no syntax issues and that escaping is correct now. I’ll print the function section again.
+
+```bash
+cd /testbed && python -m py_compile pylint/utils/utils.py && nl -ba pylint/utils/utils.py | sed -n '200,320p'
+```
+
+THOUGHT: The compile error shows my rewrite accidentally wrote invalid Python string literals for backslashes (e.g. `if ch == "\"`). I need to patch the generated source so it uses proper backslash literals like `"\\\\"` in the file (i.e., `"\\"` at runtime). I’ll do targeted string replacements for the broken sequences and then re-run `py_compile` to confirm the file is syntactically valid.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("pylint/utils/utils.py")
+text = path.read_text(encoding="utf-8")
+
+# Fix broken backslash literals produced by bad escaping in the previous rewrite.
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+
+# More direct fixes for the exact broken fragments seen in the SyntaxError.
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+
+# Handle the malformed versions where the backslash escaped the quote in the file.
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+
+# The actual broken tokens likely look like this in the file:
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+
+# Replace any remaining obviously broken patterns
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+
+# Specifically patch the malformed snippets from the earlier `nl` output / SyntaxError.
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (sep, "\\\\"):')
+text = text.replace('if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):', 'if ch == "\\\\" and i + 1 < n and string[i + 1] in (quote_char, "\\\\"):')
+
+# Catch the exact broken form reported: ch == "\" and ... in (sep, "\")
+text = text.replace('if ch == "\\":', 'if ch == "\\\\":')  # normalize if single backslash slipped in
+text = text.replace('in (sep, "\\")', 'in (sep, "\\\\")')
+text = text.replace('in (quote_char, "\\")', 'in (quote_char, "\\\\")')
+text = text.replace('if ch == "\\"', 'if ch == "\\\\"')
+text = text.replace('(sep, "\\")', '(sep, "\\\\")')
+text = text.replace('(quote_char, "\\")', '(quote_char, "\\\\")')
+
+path.write_text(text, encoding="utf-8")
+print("Patched backslash literals; now compiling...")
+import py_compile
+py_compile.compile(str(path), doraise=True)
+print("OK")
+PY
+```
+
+THOUGHT: The file is still syntactically invalid, and the error message points to a very specific malformed snippet around line 264 (`if ch == "\\\" ...`). Before patching further, I need to inspect the exact current contents around that line so I can apply a precise fix (replacing the malformed escape logic with correct `if ch == "\\\\" ...` checks).
+
+```bash
+cd /testbed && nl -ba pylint/utils/utils.py | sed -n '240,285p'
+```
+
+THOUGHT: Line 264 is clearly broken: `if ch == "\\\"` should be `if ch == "\\"` in source, which is `if ch == "\\\\"` as a Python literal. Similarly, the `in (sep, "\\")` should be `in (sep, "\\\\")`. The quoted-branch at line 281 has the same issue for the tuple. I’ll use `sed` to patch these exact lines, then immediately run `py_compile` to confirm the file is fixed.
+
+```bash
+cd /testbed && sed -i '264s/if ch == "\\\\\\"/if ch == "\\\\\\\\"/;264s/in (sep, "\\\\")/in (sep, "\\\\\\\\")/;281s/in (quote_char, "\\\\")/in (quote_char, "\\\\\\\\")/' pylint/utils/utils.py && python -m py_compile pylint/utils/utils.py
+```
+
+THOUGHT: Now that the CSV splitter compiles, I should reproduce the original crash with the *actual* option (`bad-names-rgxs`) using a quoted regex containing a comma, and verify pylint no longer crashes during configuration parsing.
+
+```bash
+cd /testbed && python - <<'PY'
+import subprocess, sys, textwrap, pathlib
+
+tmp = pathlib.Path("._tmp_bad_names_rgxs")
+tmp.mkdir(exist_ok=True)
+(tmp / "foo.py").write_text("foo = 1\n", encoding="utf-8")
+
+(tmp / "pylintrc").write_text(textwrap.dedent("""
+[BASIC]
+bad-names-rgxs="(foo{1,3})"
+""").lstrip(), encoding="utf-8")
+
+p = subprocess.run(
+    [sys.executable, "-m", "pylint", "--rcfile", str(tmp/"pylintrc"), str(tmp/"foo.py")],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+print(p.stdout)
+print("exit_code=", p.returncode)
+PY
+```
+
+THOUGHT: I’ve verified pylint no longer crashes when the regex-with-comma is provided as a quoted CSV item in an ini config. But the original report is about TOML (`pyproject.toml`), where the quotes are not part of the string value—so escaping commas (e.g., `\\,` in TOML) is the key workaround. Next I’ll run a minimal end-to-end check that `bad-names-rgxs=(foo{1\,3})` is treated as a single regex and doesn’t error during config parsing.
+
+```bash
+cd /testbed && python - <<'PY'
+import subprocess, sys, textwrap, pathlib
+
+tmp = pathlib.Path("._tmp_bad_names_rgxs_escape")
+tmp.mkdir(exist_ok=True)
+(tmp / "foo.py").write_text("foo = 1\n", encoding="utf-8")
+
+(tmp / "pylintrc").write_text(textwrap.dedent(r"""
+[BASIC]
+bad-names-rgxs=(foo{1\,3})
+""").lstrip(), encoding="utf-8")
+
+p = subprocess.run(
+    [sys.executable, "-m", "pylint", "--rcfile", str(tmp/"pylintrc"), str(tmp/"foo.py")],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+print(p.stdout)
+print("exit_code=", p.returncode)
+PY
+```
+
+THOUGHT: The escape-comma test still splits at the comma, producing a truncated regex ending with a backslash. That means the current `_splitstrip` implementation isn’t correctly recognizing `\,` as an escaped separator. I need to inspect the exact code around the escape handling (line ~264) to see what string literal ended up there after the earlier patching.
+
+```bash
+cd /testbed && nl -ba pylint/utils/utils.py | sed -n '250,275p'
+```
+
+THOUGHT: The escape logic is currently checking for a *double* backslash character (`"\\\\"` in source means the string `\\`), so it won’t treat `\,` as an escape. I need to change it to check for a single backslash (`"\\"` in source) and likewise adjust the allowed escaped characters tuples from `"\\\\"` to `"\\"` in both the unquoted and quoted branches.
+
+```bash
+cd /testbed && sed -i '264s/ch == "\\\\\\\\"/ch == "\\\\"/;264s/(sep, "\\\\\\\\")/(sep, "\\\\")/;281s/ch == "\\\\\\\\"/ch == "\\\\"/;281s/(quote_char, "\\\\\\\\")/(quote_char, "\\\\")/' pylint/utils/utils.py
+```
+
+THOUGHT: Now I’ll recompile the module to ensure the edit is syntactically correct and rerun the escape-comma reproduction. If `_splitstrip` now treats `\,` as an escaped comma, the regex `(foo{1\,3})` should be parsed as `(foo{1,3})` and pylint should run without the argparse regex error.
+
+```bash
+cd /testbed && python -m py_compile pylint/utils/utils.py && python - <<'PY'
+import subprocess, sys, textwrap, pathlib
+
+tmp = pathlib.Path("._tmp_bad_names_rgxs_escape2")
+tmp.mkdir(exist_ok=True)
+(tmp / "foo.py").write_text("foo = 1\n", encoding="utf-8")
+
+(tmp / "pylintrc").write_text(textwrap.dedent(r"""
+[BASIC]
+bad-names-rgxs=(foo{1\,3})
+""").lstrip(), encoding="utf-8")
+
+p = subprocess.run(
+    [sys.executable, "-m", "pylint", "--rcfile", str(tmp/"pylintrc"), str(tmp/"foo.py")],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+print(p.stdout)
+print("exit_code=", p.returncode)
+PY
+```
+
+THOUGHT: The fix now works for both quoted items (ini-style) and escaped commas (`\,`), so pylint no longer crashes or mangles regex patterns containing commas. Before submitting, I should review the actual code changes to ensure only the intended non-test source file was modified and the diff looks correct.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is confined to `pylint/utils/utils.py`, which is allowed. The new `_splitstrip` behavior is general and should fix the regex comma mangling, and we validated both quoting and backslash-escape modes. Next I’ll stage the changes and provide the final submission diff as required.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

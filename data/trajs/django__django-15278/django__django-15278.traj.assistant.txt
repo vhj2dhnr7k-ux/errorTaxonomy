@@ -1,0 +1,426 @@
+THOUGHT: I need to inspect the repository to find where SQLite schema alteration for adding OneToOneField/UNIQUE columns is implemented. First, I’ll list the project structure so I can locate the relevant backend/migration code.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The crash happens during SQLite `ALTER TABLE ... ADD COLUMN ... UNIQUE ...` for a nullable OneToOneField. SQLite forbids adding a column with a UNIQUE constraint inline, so Django’s SQLite schema editor likely started emitting `UNIQUE` in the column definition for `AddField`. I need to locate the SQLite schema editor implementation and the code path for `add_field()` / column SQL generation to adjust behavior (e.g., drop inline UNIQUE on ADD COLUMN and create a separate unique index instead, or force table remake). First I’ll open the SQLite schema editor code.
+
+```bash
+cd /testbed && python -c "import pathlib; p=pathlib.Path('django/db/backends/sqlite3/schema.py'); print(p); print(p.read_text()[:4000])"
+```
+
+THOUGHT: I need to find how SQLite’s schema editor handles `AddField` and specifically whether it tries to use `ALTER TABLE ... ADD COLUMN` with an inline `UNIQUE`. I’ll search within the SQLite schema editor for `add_field` and related column SQL generation to locate the exact logic that needs adjustment.
+
+```bash
+cd /testbed && python -c "import re, pathlib; t=pathlib.Path('django/db/backends/sqlite3/schema.py').read_text().splitlines();\nfor i,l in enumerate(t,1):\n    if re.search(r'\\badd_field\\b|ALTER TABLE|_remake_table|unique', l):\n        if 'def add_field' in l or 'def _remake_table' in l or 'ALTER TABLE' in l:\n            pass\nprint('add_field defs:', [i for i,l in enumerate(t,1) if 'def add_field' in l]); print('_remake_table defs:', [i for i,l in enumerate(t,1) if 'def _remake_table' in l]);\n"
+```
+
+THOUGHT: My previous attempt to scan the file with embedded newlines in a one-liner failed due to quoting. Next, I’ll use `grep` to locate where `add_field()` and `_remake_table()` are defined in the SQLite schema editor so I can inspect the logic around adding fields/unique constraints.
+
+```bash
+cd /testbed && grep -nE "def (add_field|_remake_table)\b|ALTER TABLE" django/db/backends/sqlite3/schema.py | head -n 50
+```
+
+THOUGHT: Now that I know where `add_field()` and `_remake_table()` live, I need to read the `add_field()` implementation to see under what conditions Django uses `ALTER TABLE ... ADD COLUMN` vs remaking the table, and how it generates the column definition (especially whether it includes `UNIQUE` for OneToOneField). I’ll print the relevant section around `add_field()`.
+
+```bash
+cd /testbed && nl -ba django/db/backends/sqlite3/schema.py | sed -n '300,420p'
+```
+
+Need single command. We'll view relevant base schema function.
+THOUGHT: The SQLite backend’s `add_field()` currently only remakes the table when a non-null field or a default is involved; nullable OneToOneField slips through to `BaseDatabaseSchemaEditor.add_field()`, which generates `ALTER TABLE ... ADD COLUMN ... UNIQUE`, triggering SQLite’s “Cannot add a UNIQUE column”. To fix this generally, I need to inspect how the base schema editor builds column SQL and handles unique constraints/indexes so we can adjust SQLite’s `add_field()` appropriately (likely adding a separate unique index or forcing a table remake for unique fields). I’ll open the base implementation of `add_field()`.
+
+```bash
+cd /testbed && python -c "import inspect; import django.db.backends.base.schema as s; import textwrap; print(textwrap.dedent(inspect.getsource(s.BaseDatabaseSchemaEditor.add_field)))"
+```
+
+THOUGHT: To avoid SQLite’s restriction, we need to understand where the `UNIQUE` keyword is appended to a column definition (likely in `BaseDatabaseSchemaEditor.column_sql()` or its helpers). If `UNIQUE` is added there, SQLite’s `add_field()` should either (a) rebuild the table for unique columns, or (b) add the column without inline UNIQUE then create a unique index afterward. I’ll inspect the base `column_sql()` implementation to see how it constructs the definition.
+
+```bash
+cd /testbed && python -c "import inspect, textwrap; from django.db.backends.base.schema import BaseDatabaseSchemaEditor as B; import django.db.backends.base.schema as s; print(textwrap.dedent(inspect.getsource(B.column_sql)))"
+```
+
+THOUGHT: `column_sql()` delegates the actual definition building to `_iter_column_sql()`, which is where `UNIQUE`, `NULL`, etc. are likely appended. To decide whether SQLite should suppress inline `UNIQUE` on `ADD COLUMN` (and instead create a unique index) or force a table remake, I need to see exactly how `_iter_column_sql()` emits `UNIQUE` and how indexes/unique constraints are handled via `_field_indexes_sql()`.
+
+```bash
+cd /testbed && python -c "import inspect, textwrap; from django.db.backends.base.schema import BaseDatabaseSchemaEditor as B; print('--- _iter_column_sql ---'); print(textwrap.dedent(inspect.getsource(B._iter_column_sql))); print('--- _field_indexes_sql ---'); print(textwrap.dedent(inspect.getsource(B._field_indexes_sql)))"
+```
+
+THOUGHT: `_iter_column_sql()` appends `UNIQUE` directly when `field.unique` is True, which is exactly what breaks SQLite on `ALTER TABLE ... ADD COLUMN`. A robust fix is likely in SQLite’s `DatabaseSchemaEditor.add_field()` to special-case adding nullable unique columns (e.g., OneToOneField with null=True): add the column without inline UNIQUE, then create the unique index separately. Before implementing, I need to see how `_field_should_be_indexed()` treats `unique=True` fields and whether unique constraints are created via indexes elsewhere, so I can avoid double-creating or missing the unique index.
+
+```bash
+cd /testbed && python -c "import inspect, textwrap; from django.db.backends.base.schema import BaseDatabaseSchemaEditor as B; print(textwrap.dedent(inspect.getsource(B._field_should_be_indexed)))"
+```
+
+THOUGHT: Since `UNIQUE` is emitted inline from `_iter_column_sql()`, SQLite needs a workaround when adding a nullable unique column via `ALTER TABLE ADD COLUMN`. The safest approach is: add the column without `UNIQUE`, then create a separate unique index/constraint using Django’s existing helpers (so naming and deferrability are consistent). To do that correctly, I need to inspect the base schema editor’s unique creation helpers (e.g., `_create_unique_sql()`), which SQLite overrides via `sql_create_unique`. I’ll pull that source next.
+
+```bash
+cd /testbed && python -c "import inspect, textwrap; from django.db.backends.base.schema import BaseDatabaseSchemaEditor as B; print(textwrap.dedent(inspect.getsource(B._create_unique_sql)))"
+```
+
+THOUGHT: Before changing SQLite’s `add_field()`, I need to ensure how/when `deferred_sql` is executed so that if we add a separate unique index statement it will actually run at the right time (and not get lost). I’ll inspect `BaseDatabaseSchemaEditor.__exit__()` to confirm deferred statements are executed on context exit.
+
+```bash
+cd /testbed && python -c "import inspect, textwrap; from django.db.backends.base.schema import BaseDatabaseSchemaEditor as B; print(textwrap.dedent(inspect.getsource(B.__exit__)))"
+```
+
+THOUGHT: SQLite cannot execute `ALTER TABLE ... ADD COLUMN ... UNIQUE`, which is now produced for nullable `OneToOneField` (i.e., `unique=True, null=True`). The current SQLite `add_field()` only remakes the table for non-null fields or defaults, so nullable unique fields hit the base implementation and crash. I’ll modify SQLite’s `DatabaseSchemaEditor.add_field()` to special-case nullable unique fields: add the column without the inline UNIQUE constraint, then create a separate unique index via `_create_unique_sql()` (deferred), avoiding SQLite’s limitation while preserving uniqueness semantics.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/backends/sqlite3/schema.py")
+text = path.read_text()
+
+pattern = re.compile(
+    r"def add_field\(self, model, field\):\n"
+    r"(?:[ \t].*\n)+?"
+    r"[ \t]*def remove_field",
+    re.M,
+)
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Couldn't locate add_field() block to patch.")
+
+old_block = m.group(0)
+# Keep the final "def remove_field" line to reattach after replacement.
+# Split at the last occurrence of "def remove_field".
+split_idx = old_block.rfind("def remove_field")
+add_field_block = old_block[:split_idx]
+remove_field_header = old_block[split_idx:]
+
+new_add_field_block = """def add_field(self, model, field):
+        \"\"\"Create a field on a model.\"\"\"
+        # Fields with default values cannot by handled by ALTER TABLE ADD
+        # COLUMN statement because DROP DEFAULT is not supported in
+        # ALTER TABLE.
+        default = self.effective_default(field)
+        if (
+            field.unique and field.null and not field.primary_key and default is None
+        ):
+            # SQLite doesn't support adding a column with a UNIQUE constraint
+            # using "ALTER TABLE ... ADD COLUMN". Add the column without the
+            # UNIQUE clause and create the unique constraint separately.
+            field = copy.copy(field)
+            field.unique = False
+            # Field.unique is stored as _unique on most fields.
+            if hasattr(field, "_unique"):
+                field._unique = False
+            super().add_field(model, field)
+            unique_sql = self._create_unique_sql(model, fields=[model._meta.get_field(field.name)])
+            if unique_sql is not None:
+                self.deferred_sql.append(unique_sql)
+        elif not field.null or default is not None:
+            self._remake_table(model, create_field=field)
+        else:
+            super().add_field(model, field)
+
+    """
+
+# Note: we used model._meta.get_field(field.name) for the index to ensure we
+# reference the actual field object bound to the model (after the copy).
+new_block = new_add_field_block + remove_field_header
+
+text2 = text[:m.start()] + new_block + text[m.end():]
+path.write_text(text2)
+print("Patched", path)
+PY
+```
+
+THOUGHT: My regex patch failed because the `add_field()`/`remove_field()` region didn’t match the exact multiline pattern. I’ll patch more robustly by locating the line indices for `def add_field(` and the next `def remove_field(` and replacing the slice in-between with an updated `add_field()` implementation that: (1) detects nullable unique fields without defaults, (2) temporarily disables `unique` on a copy to allow `ALTER TABLE ADD COLUMN`, and (3) defers creation of a unique index using `_create_unique_sql()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/sqlite3/schema.py")
+lines = path.read_text().splitlines(True)
+
+def find_line(prefix):
+    for i, l in enumerate(lines):
+        if l.startswith(prefix):
+            return i
+    return None
+
+start = find_line("    def add_field(self, model, field):\n")
+end = find_line("    def remove_field(self, model, field):\n")
+
+if start is None or end is None or end <= start:
+    raise SystemExit(f"Couldn't locate add_field/remove_field boundaries: start={start}, end={end}")
+
+new_add_field = [
+"    def add_field(self, model, field):\n",
+"        \"\"\"Create a field on a model.\"\"\"\n",
+"        # Fields with default values cannot by handled by ALTER TABLE ADD\n",
+"        # COLUMN statement because DROP DEFAULT is not supported in\n",
+"        # ALTER TABLE.\n",
+"        default = self.effective_default(field)\n",
+"        if field.unique and field.null and not field.primary_key and default is None:\n",
+"            # SQLite doesn't support adding a UNIQUE column using\n",
+"            # \"ALTER TABLE ... ADD COLUMN\". Add the column without the UNIQUE\n",
+"            # clause and create the unique constraint separately.\n",
+"            field = copy.copy(field)\n",
+"            field.unique = False\n",
+"            # Field.unique is stored as _unique on most fields.\n",
+"            if hasattr(field, \"_unique\"):\n",
+"                field._unique = False\n",
+"            super().add_field(model, field)\n",
+"            model_field = model._meta.get_field(field.name)\n",
+"            unique_sql = self._create_unique_sql(model, fields=[model_field])\n",
+"            if unique_sql is not None:\n",
+"                self.deferred_sql.append(unique_sql)\n",
+"        elif not field.null or default is not None:\n",
+"            self._remake_table(model, create_field=field)\n",
+"        else:\n",
+"            super().add_field(model, field)\n",
+"\n",
+]
+
+out = lines[:start] + new_add_field + lines[end:]
+path.write_text("".join(out))
+print("Updated add_field() in", path)
+PY
+```
+
+THOUGHT: I’ve implemented the SQLite schema editor change, but I need to reproduce the original failure and confirm it’s fixed. I’ll run a small in-memory Django/SQLite script that creates two models, creates the initial tables, then dynamically adds a nullable OneToOneField (unique=True) via `schema_editor.add_field()`. Previously this would raise “Cannot add a UNIQUE column”; with the patch it should succeed.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+)
+import django
+django.setup()
+
+from django.db import models, connection
+
+class RefreshToken(models.Model):
+    class Meta:
+        app_label = "myapp"
+
+class AccessToken(models.Model):
+    class Meta:
+        app_label = "myapp"
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.create_model(RefreshToken)
+    schema_editor.create_model(AccessToken)
+
+# Add nullable OneToOneField after table exists (simulates migrations.AddField)
+field = models.OneToOneField(
+    RefreshToken,
+    null=True,
+    blank=True,
+    on_delete=models.deletion.SET_NULL,
+    related_name="refreshed_access_token",
+)
+field.contribute_to_class(AccessToken, "source_refresh_token")
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.add_field(AccessToken, field)
+
+# Verify schema: column exists and unique index exists.
+with connection.cursor() as cursor:
+    cursor.execute("PRAGMA table_info(myapp_accesstoken)")
+    cols = [r[1] for r in cursor.fetchall()]
+    cursor.execute("PRAGMA index_list(myapp_accesstoken)")
+    indexes = cursor.fetchall()
+
+print("column_present", "source_refresh_token_id" in cols)
+print("indexes", indexes)
+PY
+```
+
+THOUGHT: The patch attempted to set `field.unique = False`, but for relation fields (like `OneToOneField`) `unique` can be a read-only property, causing `AttributeError: can't set attribute`. The right approach is to only adjust the internal storage (commonly `_unique`) and avoid assigning to the property. Next I’ll locate how `OneToOneField` implements `unique` in Django’s codebase so I can update the SQLite workaround accordingly.
+
+```bash
+cd /testbed && python -c "import inspect, textwrap; from django.db.models import OneToOneField; import django.db.models.fields.related as r; print('OneToOneField.unique attr:', OneToOneField.unique); print('--- OneToOneField source ---'); print(textwrap.dedent(inspect.getsource(OneToOneField)))"
+```
+
+THOUGHT: `OneToOneField.unique` is a read-only property, so my approach of temporarily setting `field.unique = False` won’t work. I need to see how the `unique` property is computed for related fields and whether changing an internal attribute like `_unique` would affect it; if not, I’ll need a different strategy (e.g., bypass `column_sql()` and manually craft an `ALTER TABLE ... ADD COLUMN` without UNIQUE for this one operation). Next I’ll locate the `unique` property implementation in Django’s related field base classes.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, textwrap
+from django.db.models import OneToOneField, ForeignKey
+import django.db.models.fields.related as related
+
+prop = OneToOneField.unique
+print("OneToOneField.unique fget:", prop.fget)
+print("--- unique fget source ---")
+print(textwrap.dedent(inspect.getsource(prop.fget)))
+print("--- ForeignKey class header (for context) ---")
+print(textwrap.dedent(inspect.getsource(ForeignKey))[:1200])
+PY
+```
+
+THOUGHT: The failure is because `Field.unique` is a read-only property (backed by `_unique`), so assigning `field.unique = False` raises `AttributeError`. The fix is to only flip the internal `_unique` flag on a copied field, which will make `field.unique` evaluate False during `column_sql()` generation. I’ll patch `django/db/backends/sqlite3/schema.py` to remove the assignment to `field.unique` and keep the `_unique` adjustment.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/sqlite3/schema.py")
+lines = path.read_text().splitlines(True)
+
+# Remove the line that tries to set field.unique = False within add_field()
+out = []
+removed = 0
+for l in lines:
+    if l.strip() == "field.unique = False":
+        removed += 1
+        continue
+    out.append(l)
+
+if removed != 1:
+    raise SystemExit(f"Expected to remove exactly 1 'field.unique = False' line, removed={removed}")
+
+path.write_text("".join(out))
+print("Patched", path, "- removed", removed, "line")
+PY
+```
+
+THOUGHT: Now that we no longer assign to the read-only `unique` property, the workaround should function. I’ll rerun the reproduction script to ensure `schema_editor.add_field()` completes successfully on SQLite and that a unique index gets created for the new OneToOneField column.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+)
+import django
+django.setup()
+
+from django.db import models, connection
+
+class RefreshToken(models.Model):
+    class Meta:
+        app_label = "myapp"
+
+class AccessToken(models.Model):
+    class Meta:
+        app_label = "myapp"
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.create_model(RefreshToken)
+    schema_editor.create_model(AccessToken)
+
+field = models.OneToOneField(
+    RefreshToken,
+    null=True,
+    blank=True,
+    on_delete=models.deletion.SET_NULL,
+    related_name="refreshed_access_token",
+)
+field.contribute_to_class(AccessToken, "source_refresh_token")
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.add_field(AccessToken, field)
+
+with connection.cursor() as cursor:
+    cursor.execute("PRAGMA table_info(myapp_accesstoken)")
+    cols = [r[1] for r in cursor.fetchall()]
+    cursor.execute("PRAGMA index_list(myapp_accesstoken)")
+    indexes = cursor.fetchall()
+
+print("column_present", "source_refresh_token_id" in cols)
+print("index_list", indexes)
+PY
+```
+
+THOUGHT: The workaround now succeeds, but it creates an extra non-unique index because we temporarily disable `unique` on the copied field, causing the base `add_field()` to treat it like a normal FK and add its usual `db_index` index. Normally unique fields don’t get an additional `db_index` index, so I’ll adjust the copied field to also set `db_index=False` (and its internal storage if present) to avoid creating a redundant index, relying on the deferred unique index we add.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/sqlite3/schema.py")
+text = path.read_text().splitlines(True)
+
+# Insert "field.db_index = False" right after we force _unique False.
+out = []
+inserted = 0
+for line in text:
+    out.append(line)
+    if line.strip() == "field._unique = False":
+        out.append("            field.db_index = False\n")
+        out.append("            if hasattr(field, \"_db_index\"):\n")
+        out.append("                field._db_index = False\n")
+        inserted += 1
+
+if inserted != 1:
+    raise SystemExit(f"Expected to insert after exactly one 'field._unique = False', inserted={inserted}")
+
+path.write_text("".join(out))
+print("Updated", path, "to disable db_index on copied unique field.")
+PY
+```
+
+THOUGHT: I need to rerun the reproduction script to confirm only the unique index exists (no redundant normal index) and that the operation still succeeds. If it still creates two indexes, I’ll investigate other index creation paths (e.g., FK constraint/index behavior) specific to SQLite.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+)
+import django
+django.setup()
+
+from django.db import models, connection
+
+class RefreshToken(models.Model):
+    class Meta:
+        app_label = "myapp"
+
+class AccessToken(models.Model):
+    class Meta:
+        app_label = "myapp"
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.create_model(RefreshToken)
+    schema_editor.create_model(AccessToken)
+
+field = models.OneToOneField(
+    RefreshToken,
+    null=True,
+    blank=True,
+    on_delete=models.deletion.SET_NULL,
+    related_name="refreshed_access_token",
+)
+field.contribute_to_class(AccessToken, "source_refresh_token")
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.add_field(AccessToken, field)
+
+with connection.cursor() as cursor:
+    cursor.execute("PRAGMA index_list(myapp_accesstoken)")
+    indexes = cursor.fetchall()
+print("index_list", indexes)
+PY
+```
+
+THOUGHT: I should inspect the final changes to ensure the new SQLite `add_field()` logic is correctly indented, readable, and only affects the intended behavior (nullable unique columns). I’ll display the relevant section and then prepare the final staged diff for submission.
+
+```bash
+cd /testbed && git diff && nl -ba django/db/backends/sqlite3/schema.py | sed -n '315,365p'
+```
+
+THOUGHT: The change looks correct and limited to SQLite’s schema editor. I’ll now stage the modifications and output the final diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

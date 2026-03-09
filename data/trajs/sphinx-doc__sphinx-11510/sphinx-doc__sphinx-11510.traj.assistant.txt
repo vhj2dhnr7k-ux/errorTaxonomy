@@ -1,0 +1,453 @@
+THOUGHT: I need to locate where Sphinx handles the ``.. include::`` directive and how it reads included files. The bug suggests that ``source-read`` substitutions are applied when Sphinx reads standalone documents, but not when docutils pulls in included files from disk during parsing. First step is to inspect the repository to find the include directive implementation and any related events/hooks.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Now that I see this is the Sphinx codebase, the fix should likely be in Sphinx’s reST parsing layer. I’ll search for Sphinx’s implementation/override of the ``include`` directive and any handling around reading included file contents, since that’s where the ``source-read`` event is currently bypassed.
+
+```bash
+cd /testbed && rg -n "class\s+Include\b|directives\.register_directive\(\s*['\"]include['\"]|include::" sphinx | head -n 50
+```
+
+THOUGHT: ripgrep isn’t available in this environment, so I’ll use recursive grep to find where Sphinx defines or patches the reST ``include`` directive (or registers it). That should lead to the code path that reads included files without applying the ``source-read`` transformation.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "register_directive\(['\"]include['\"]|class[[:space:]]+Include\b|directives\.[A-Za-z_]*include|include::" sphinx | head -n 80
+```
+
+THOUGHT: The include directive is implemented in `sphinx/directives/other.py`. I need to inspect how it reads the included file and how it integrates with Sphinx’s source processing pipeline. If it reads directly from disk via docutils mechanisms, that would explain why `source-read` changes don’t propagate. Next step: open the relevant section of that file.
+
+```bash
+cd /testbed && nl -ba sphinx/directives/other.py | sed -n '330,470p'
+```
+
+Need to inspect file imports and classes. We'll open top portion.
+THOUGHT: The `Include` directive here is just a thin wrapper around docutils’ standard include directive (`BaseInclude`). To make `source-read` substitutions affect included files, we likely need to override the part of the directive that reads the included file contents (docutils reads directly from disk, bypassing Sphinx’s event pipeline). Next I’ll inspect the imports and surrounding code in `sphinx/directives/other.py` to see what `BaseInclude` is and how Sphinx currently integrates with docutils for includes.
+
+```bash
+cd /testbed && nl -ba sphinx/directives/other.py | sed -n '1,140p'
+```
+
+Need single command. We'll run python to print docutils include directive source location and methods.
+THOUGHT: To fix this properly, I need to know exactly how docutils’ built-in `Include` directive reads file contents (method names like `read_file`, `run`, etc.). Then I can subclass/override just the file-reading part to pass included content through Sphinx’s `source-read` event (or an equivalent helper) before docutils inserts it into the state machine. I’ll introspect the installed docutils Include directive to find its implementation file and key methods.
+
+```bash
+cd /testbed && python -c "import inspect, docutils.parsers.rst.directives.misc as m; C=m.Include; print('docutils Include:', C, 'file:', inspect.getsourcefile(C)); print('methods:', [n for n in dir(C) if n in ('run','read_file','get_text','insert_input','open','parse')]); print('---source---'); print(inspect.getsource(C))"
+```
+
+THOUGHT: Docutils’ `Include.run()` reads the included file directly via `io.FileInput` and inserts lines into the state machine, which bypasses Sphinx’s source-loading pipeline. To fix this generally, Sphinx’s overridden `Include` directive should read the file using Sphinx’s environment/source loader (or at least apply Sphinx’s `source-read` event to the raw text) before inserting it. Next I’ll locate `BuildEnvironment.note_included()` and any helper used to read sources (e.g., something that emits `source-read`) so we can reuse it.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "def note_included|source-read|emit\\(['\"]source-read|FileInput\\(" sphinx | head -n 120
+```
+
+THOUGHT: `sphinx/io.py` appears to implement Sphinx’s file reading and explicitly emits the `source-read` event. If docutils Include uses `docutils.io.FileInput`, then included files won’t go through `SphinxFileInput`. The right fix is likely to make Sphinx’s Include directive use `SphinxFileInput` (or the same logic) when reading included content, so any `source-read` handlers apply. I’ll open `sphinx/io.py` around `SphinxFileInput` to understand what it does and how to call it.
+
+```bash
+cd /testbed && nl -ba sphinx/io.py | sed -n '1,240p'
+```
+
+Need next command to inspect env.path2doc.
+THOUGHT: Before changing the Include directive, I need a reliable way to map an included filename/path to a Sphinx `docname` so we can emit `source-read` with the correct identifier (and not the including document). The environment likely provides a helper like `path2doc()` or similar. I’ll search the Sphinx environment implementation for that mapping and any existing helpers used for dependencies/includes.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "def path2doc\\b|def doc2path\\b|relfn2path\\b" sphinx/environment | head -n 80
+```
+
+THOUGHT: I’ll inspect `BuildEnvironment.path2doc`, `doc2path`, and `relfn2path` to understand how to compute the docname for an included file (if it is part of the source tree). This will inform how we emit `source-read` and avoid incorrectly tagging the content with the main document’s docname.
+
+```bash
+cd /testbed && nl -ba sphinx/environment/__init__.py | sed -n '360,460p'
+```
+
+THOUGHT: Before changing the include directive, I need to understand how `docutils.utils.relative_path(None, path)` behaves with absolute paths, because the docutils Include directive uses it for `path` and for circular-include detection. If it turns absolute paths into relative-to-cwd paths, we should avoid using it for actually opening files (to prevent cwd-related failures). I’ll quickly check its output on an absolute path.
+
+```bash
+cd /testbed && python -c "from docutils import utils; import os; p=os.path.abspath('sphinx/io.py'); print('abs:',p); print('relative_path(None, abs):', utils.relative_path(None,p))"
+```
+
+Need to inspect note_included.
+THOUGHT: To ensure any changes to the Include directive still properly track dependencies (so rebuilds happen when included files change), I need to understand what `env.note_included()` records and how Sphinx uses it. I’ll inspect its implementation in `sphinx/environment/__init__.py` and any related structures.
+
+```bash
+cd /testbed && nl -ba sphinx/environment/__init__.py | sed -n '540,620p'
+```
+
+Need command search. We'll follow interactive.
+THOUGHT: To ensure included files trigger rebuilds correctly after we modify how the include directive reads content, I need to understand how Sphinx tracks dependencies for include’d files today (docutils uses `settings.record_dependencies`). I’ll search the Sphinx codebase for `record_dependencies` usage to see if Sphinx bridges it into `env.dependencies` or relies on docutils’ set, so we can preserve the same behavior in our custom include reading.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "record_dependencies|settings\.record_dependencies" sphinx | head -n 120
+```
+
+THOUGHT: The `dependencies` environment collector likely reads `doctree.settings.record_dependencies` after parsing and stores them in `env.dependencies`. Since docutils Include adds included file paths to `record_dependencies`, our modified include directive must continue adding to that set. I’ll inspect `sphinx/environment/collectors/dependencies.py` to see exactly what it expects (absolute vs relative paths, etc.).
+
+```bash
+cd /testbed && nl -ba sphinx/environment/collectors/dependencies.py | sed -n '1,120p'
+```
+
+Need follow format exactly: THOUGHT and one bash block. Let's patch.
+THOUGHT: The bug occurs because docutils’ standard `Include` directive reads included files directly from disk during parsing, bypassing Sphinx’s `SphinxStandaloneReader.read_source()` where the `source-read` event is emitted and transformations are applied. So, even if `source-read` runs for the included file as a standalone “doc”, the include directive later re-reads the original file and inserts unmodified text. To fix this generally inside Sphinx, I will override Sphinx’s `Include` directive implementation to (1) resolve paths via Sphinx (`env.relfn2path`), (2) read the included file, (3) emit/apply `source-read` to the included file’s text, and only then (4) proceed with the normal include processing (literal/code/parser/include-as-source), while preserving dependency tracking and circular-include detection.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+path = Path("sphinx/directives/other.py")
+text = path.read_text(encoding="utf-8")
+
+# 1) Add needed imports
+if "from docutils import io, statemachine, utils" not in text:
+    text = text.replace(
+        "from docutils import nodes\n",
+        "from docutils import nodes\nfrom docutils import io, statemachine, utils\n",
+    )
+
+if "from docutils.parsers.rst.directives.misc import CodeBlock" not in text:
+    text = text.replace(
+        "from docutils.parsers.rst.directives.misc import Class\n",
+        "from docutils.parsers.rst.directives.misc import Class\n"
+        "from docutils.parsers.rst.directives.misc import CodeBlock\n",
+    )
+
+if "from docutils.parsers.rst.directives.misc import NumberLines" not in text:
+    text = text.replace(
+        "from docutils.parsers.rst.directives.misc import Include as BaseInclude\n",
+        "from docutils.parsers.rst.directives.misc import Include as BaseInclude\n"
+        "from docutils.parsers.rst.directives.misc import NumberLines\n",
+    )
+
+# 2) Replace the Include directive implementation
+pattern = re.compile(
+    r"\nclass Include\(BaseInclude, SphinxDirective\):\n"
+    r"(?:.*\n)*?"
+    r"\n\s*def setup\(app: Sphinx\) -> dict\[str, Any\]:\n",
+    re.M,
+)
+
+replacement = """
+class Include(BaseInclude, SphinxDirective):
+    \"""
+    Like the standard "Include" directive, but interprets absolute paths
+    "correctly", i.e. relative to source directory.
+
+    In addition, this applies Sphinx's ``source-read`` event to included files.
+    This makes text substitutions performed by extensions consistent between
+    standalone documents and included source fragments.
+    \"""
+
+    def run(self) -> list[Node]:
+        if self.arguments[0].startswith('<') and self.arguments[0].endswith('>'):
+            # docutils "standard" includes, do not do path processing
+            return super().run()
+
+        if not self.state.document.settings.file_insertion_enabled:
+            raise self.warning(f'"{self.name}" directive disabled.')
+
+        # Resolve filenames the same way as Sphinx does for other referenced files:
+        rel_filename, abs_filename = self.env.relfn2path(self.arguments[0])
+        self.env.note_included(abs_filename)
+
+        # docutils expects dependency paths to be relative to the current working dir
+        # (they are later normalised by Sphinx's DependenciesCollector).
+        dep_path = utils.relative_path(None, abs_filename)
+
+        encoding = self.options.get('encoding', self.state.document.settings.input_encoding)
+        e_handler = self.state.document.settings.input_encoding_error_handler
+        tab_width = self.options.get('tab-width', self.state.document.settings.tab_width)
+
+        try:
+            include_file = io.FileInput(
+                source_path=abs_filename,
+                encoding=encoding,
+                error_handler=e_handler,
+            )
+        except UnicodeEncodeError:
+            raise self.severe(
+                f'Problems with "{self.name}" directive path:\\n'
+                f'Cannot encode input file path "{dep_path}" (wrong locale?).'
+            )
+        except OSError as exc:
+            raise self.severe(
+                f'Problems with "{self.name}" directive path:\\n'
+                f'{io.error_string(exc)}.'
+            )
+        else:
+            self.state.document.settings.record_dependencies.add(dep_path)
+
+        # Get to-be-included content.
+        startline = self.options.get('start-line', None)
+        endline = self.options.get('end-line', None)
+        try:
+            if startline or (endline is not None):
+                lines = include_file.readlines()
+                rawtext = ''.join(lines[startline:endline])
+            else:
+                rawtext = include_file.read()
+        except UnicodeError as exc:
+            raise self.severe(
+                f'Problem with "{self.name}" directive:\\n' + io.error_string(exc)
+            )
+
+        # Apply Sphinx's source-read processing to the included file contents.
+        # This is normally done when Sphinx reads a document source, but docutils'
+        # include directive reads included files directly from disk.
+        docname = self.env.path2doc(abs_filename) or self.env.docname
+        arg = [rawtext]
+        orig_docname = self.env.temp_data.get('docname')
+        try:
+            self.env.temp_data['docname'] = docname
+            self.env.events.emit('source-read', docname, arg)
+        finally:
+            if orig_docname is not None:
+                self.env.temp_data['docname'] = orig_docname
+        rawtext = arg[0]
+
+        # start-after/end-before: no restrictions on newlines in match-text,
+        # and no restrictions on matching inside lines vs. line boundaries
+        after_text = self.options.get('start-after', None)
+        if after_text:
+            after_index = rawtext.find(after_text)
+            if after_index < 0:
+                raise self.severe(
+                    f'Problem with "start-after" option of "{self.name}" directive:\\n'
+                    'Text not found.'
+                )
+            rawtext = rawtext[after_index + len(after_text):]
+        before_text = self.options.get('end-before', None)
+        if before_text:
+            before_index = rawtext.find(before_text)
+            if before_index < 0:
+                raise self.severe(
+                    f'Problem with "end-before" option of "{self.name}" directive:\\n'
+                    'Text not found.'
+                )
+            rawtext = rawtext[:before_index]
+
+        include_lines = statemachine.string2lines(
+            rawtext, tab_width, convert_whitespace=True
+        )
+        for i, line in enumerate(include_lines):
+            if len(line) > self.state.document.settings.line_length_limit:
+                raise self.warning(
+                    f'"{dep_path}": line {i + 1} exceeds the line-length-limit.'
+                )
+
+        if 'literal' in self.options:
+            # Don't convert tabs to spaces, if `tab_width` is negative.
+            if tab_width >= 0:
+                text = rawtext.expandtabs(tab_width)
+            else:
+                text = rawtext
+            literal_block = nodes.literal_block(
+                rawtext, source=dep_path, classes=self.options.get('class', [])
+            )
+            literal_block.line = 1
+            self.add_name(literal_block)
+            if 'number-lines' in self.options:
+                try:
+                    start = int(self.options['number-lines'] or 1)
+                except ValueError:
+                    raise self.error(':number-lines: with non-integer start value')
+                end = start + len(include_lines)
+                if text.endswith('\\n'):
+                    text = text[:-1]
+                tokens = NumberLines([([], text)], start, end)
+                for classes, value in tokens:
+                    if classes:
+                        literal_block += nodes.inline(value, value, classes=classes)
+                    else:
+                        literal_block += nodes.Text(value)
+            else:
+                literal_block += nodes.Text(text)
+            return [literal_block]
+
+        if 'code' in self.options:
+            self.options['source'] = dep_path
+            # Don't convert tabs to spaces, if `tab_width` is negative:
+            if tab_width < 0:
+                include_lines = rawtext.splitlines()
+            codeblock = CodeBlock(
+                self.name,
+                [self.options.pop('code')],  # arguments
+                self.options,
+                include_lines,  # content
+                self.lineno,
+                self.content_offset,
+                self.block_text,
+                self.state,
+                self.state_machine,
+            )
+            return codeblock.run()
+
+        # Prevent circular inclusion:
+        clip_options = (startline, endline, before_text, after_text)
+        include_log = self.state.document.include_log
+        # log entries are tuples (<source>, <clip-options>)
+        if not include_log:  # new document, initialize with document source
+            current_source = self.state.document.current_source
+            include_log.append(
+                (utils.relative_path(None, current_source), (None, None, None, None))
+            )
+        if (dep_path, clip_options) in include_log:
+            master_paths = (pth for (pth, opt) in reversed(include_log))
+            inclusion_chain = '\\n> '.join((dep_path, *master_paths))
+            raise self.warning(
+                f'circular inclusion in "{self.name}" directive:\\n{inclusion_chain}'
+            )
+
+        if 'parser' in self.options:
+            # parse into a dummy document and return created nodes
+            document = utils.new_document(dep_path, self.state.document.settings)
+            document.include_log = include_log + [(dep_path, clip_options)]
+            parser = self.options['parser']()
+            parser.parse('\\n'.join(include_lines), document)
+            # clean up doctree and complete parsing
+            document.transformer.populate_from_components((parser,))
+            document.transformer.apply_transforms()
+            return document.children
+
+        # Include as rST source:
+        #
+        # mark end (cf. parsers.rst.states.Body.comment())
+        include_lines += ['', f'.. end of inclusion from "{dep_path}"']
+        self.state_machine.insert_input(include_lines, dep_path)
+        # update include-log
+        include_log.append((dep_path, clip_options))
+        return []
+
+
+def setup(app: Sphinx) -> dict[str, Any]:
+"""
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Failed to locate Include class block for replacement")
+
+text = text[:m.start()] + replacement + text[m.end():]
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve implemented a custom `Include.run()` that reads included files, emits Sphinx’s `source-read` for the included file content, and then performs the normal include behaviors while preserving dependency and circular-include tracking. Now I need to review the patch to ensure it integrated cleanly (imports, class definition, no syntax errors, setup function intact).
+
+```bash
+cd /testbed && git diff -- sphinx/directives/other.py | sed -n '1,220p'
+```
+
+THOUGHT: The core change is in place, but I want to tighten up two details: (1) avoid an unused `rel_filename` local (can trip linters), and (2) always restore `env.temp_data['docname']` after emitting `source-read` (if it somehow wasn’t set, delete it to avoid leaving the environment in a wrong state). I’ll apply a small targeted edit to `sphinx/directives/other.py`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+p = Path("sphinx/directives/other.py")
+s = p.read_text(encoding="utf-8")
+
+s = s.replace(
+    "        rel_filename, abs_filename = self.env.relfn2path(self.arguments[0])\n",
+    "        _rel_filename, abs_filename = self.env.relfn2path(self.arguments[0])\n",
+)
+
+# Make docname restoration robust (restore or delete if missing originally)
+old = """        orig_docname = self.env.temp_data.get('docname')
+        try:
+            self.env.temp_data['docname'] = docname
+            self.env.events.emit('source-read', docname, arg)
+        finally:
+            if orig_docname is not None:
+                self.env.temp_data['docname'] = orig_docname
+        rawtext = arg[0]
+"""
+new = """        _orig_docname = self.env.temp_data.get('docname')
+        try:
+            self.env.temp_data['docname'] = docname
+            self.env.events.emit('source-read', docname, arg)
+        finally:
+            if _orig_docname is None:
+                self.env.temp_data.pop('docname', None)
+            else:
+                self.env.temp_data['docname'] = _orig_docname
+        rawtext = arg[0]
+"""
+if old not in s:
+    raise SystemExit("Expected restoration block not found (file changed?)")
+s = s.replace(old, new)
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to reproduce the reported bug in a minimal Sphinx project, but using this local Sphinx checkout (the code we’re modifying). I’ll create a temporary project under /tmp, run `python -m sphinx.cmd.build` with `PYTHONPATH=/testbed` so it imports our modified Sphinx, and verify that `&REPLACE_ME;` is replaced both in the main file and in the included file content in the generated HTML.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+tmp = Path(tempfile.mkdtemp(prefix="sphinx-include-sourceread-"))
+(src, out) = (tmp/"src", tmp/"_build")
+src.mkdir()
+
+(src/"conf.py").write_text(
+    "import os, sys\n"
+    "sys.path.insert(0, os.path.abspath('.'))\n"
+    "extensions = ['my_extension']\n"
+    "master_doc = 'index'\n",
+    encoding="utf-8"
+)
+(src/"index.rst").write_text(
+    "This is a test\n"
+    "==============\n\n"
+    ".. include:: something-to-include.rst\n\n"
+    "&REPLACE_ME;\n",
+    encoding="utf-8"
+)
+(src/"something-to-include.rst").write_text(
+    "Testing\n"
+    "=======\n\n"
+    "&REPLACE_ME;\n",
+    encoding="utf-8"
+)
+(src/"my_extension.py").write_text(
+    "from sphinx.application import Sphinx\n"
+    "__version__ = '1.0'\n"
+    "def subst_vars_replace(app: Sphinx, docname, source):\n"
+    "    source[0] = source[0].replace('&REPLACE_ME;', 'REPLACED')\n"
+    "def setup(app: Sphinx):\n"
+    "    app.connect('source-read', subst_vars_replace)\n"
+    "    return dict(version=__version__, parallel_read_safe=True, parallel_write_safe=True)\n",
+    encoding="utf-8"
+)
+
+env = os.environ.copy()
+env["PYTHONPATH"] = "/testbed" + (os.pathsep + env["PYTHONPATH"] if "PYTHONPATH" in env else "")
+cmd = [sys.executable, "-m", "sphinx.cmd.build", "-b", "html", str(src), str(out)]
+p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+print(p.stdout)
+if p.returncode != 0:
+    raise SystemExit(p.returncode)
+
+html = (out/"index.html").read_text(encoding="utf-8")
+print("HAS_REPLACE_ME:", "REPLACE_ME" in html)
+print("REPLACED_COUNT:", html.count("REPLACED"))
+# Keep tmp for debugging if needed
+shutil.rmtree(tmp)
+PY
+```
+
+THOUGHT: The minimal reproduction now works (no `REPLACE_ME` left and both replacements applied). Before submitting, I should ensure the modified file is syntactically valid and doesn’t introduce import/name errors across the package. Running `compileall` over the `sphinx/` package is a quick sanity check without touching tests/config.
+
+```bash
+cd /testbed && python -m compileall -q sphinx
+```
+
+THOUGHT: With the fix validated and the code compiling, I’ll stage all changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

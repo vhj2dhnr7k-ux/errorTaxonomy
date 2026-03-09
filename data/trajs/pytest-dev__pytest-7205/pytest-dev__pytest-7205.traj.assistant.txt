@@ -1,0 +1,130 @@
+THOUGHT: I need to locate where `--setup-show` prints fixture parameters and see how it currently formats `cached_param`. The traceback points to `src/_pytest/setuponly.py`, so I’ll inspect that file in the repository to decide the minimal, codebase-consistent change (likely using `saferepr` instead of implicit `str()`).
+
+```bash
+cd /testbed && sed -n '1,120p' src/_pytest/setuponly.py
+```
+
+THOUGHT: The failure comes from `"[{}]".format(fixturedef.cached_param)` which implicitly calls `str()` on the cached param; with `-bb` this raises for `bytes`. The codebase likely already has a safe representation helper (`saferepr`) used for outputting arbitrary objects (including bytes) without triggering `BytesWarning`. I’ll search for existing `saferepr` usage/import paths in the repo to apply the consistent fix here.
+
+```bash
+cd /testbed && rg -n "saferepr|_pytest\._io\.saferepr|from .*saferepr import|safe_repr" src/_pytest | head -n 50
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find how pytest code imports/uses `saferepr` (or equivalent) to represent parameters safely, then mirror that approach in `setuponly.py`.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "saferepr|_pytest\._io\.saferepr|safe_repr" src/_pytest | head -n 50
+```
+
+THOUGHT: The codebase already uses `_pytest._io.saferepr.saferepr` to safely render arbitrary objects (including `bytes`) without triggering `BytesWarning`. I’ll inspect `saferepr`/`safeformat` to choose the best function for `--setup-show` output (ideally preserving existing formatting as much as possible while avoiding implicit `str()`).
+
+```bash
+cd /testbed && sed -n '1,220p' src/_pytest/_io/saferepr.py
+```
+
+THOUGHT: I need to see if there are existing conventions for displaying fixture parameters (especially in `--setup-show`) and whether `cached_param` is used elsewhere. This will guide whether to apply `saferepr` broadly or only for `bytes` to preserve existing output formatting.
+
+```bash
+cd /testbed && grep -RIn --line-number "cached_param" src/_pytest | head -n 50
+```
+
+THOUGHT: The bug is triggered because `format()` implicitly calls `str()` on `fixturedef.cached_param`, and `str(bytes)` emits a `BytesWarning` under `-bb`. A naive switch to `saferepr` everywhere would change output for string params by adding quotes. To keep existing output stable while fixing bytes, I’ll add a small formatting helper: pass through `str` for normal cases, but use `saferepr` for `bytes` and as a fallback if `__str__` raises.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+p = Path("src/_pytest/setuponly.py")
+s = p.read_text(encoding="utf-8")
+
+if "from _pytest._io.saferepr import saferepr" not in s:
+    s = s.replace(
+        "import pytest\n",
+        "import pytest\n\nfrom _pytest._io.saferepr import saferepr\n",
+        1,
+    )
+
+helper = """
+def _format_fixture_param(param) -> str:
+    # Avoid BytesWarning under -bb (str(bytes) emits BytesWarning).
+    # Keep output stable for strings (no surrounding quotes).
+    if isinstance(param, str):
+        return param
+    if isinstance(param, (bytes, bytearray, memoryview)):
+        return saferepr(param)
+    try:
+        return str(param)
+    except BaseException:
+        return saferepr(param)
+"""
+
+if "def _format_fixture_param" not in s:
+    # Insert helper right before _show_fixture_action for local use.
+    marker = "\n\ndef _show_fixture_action"
+    s = s.replace(marker, helper + marker, 1)
+
+s = s.replace(
+    '        tw.write("[{}]".format(fixturedef.cached_param))\n',
+    '        tw.write("[{}]".format(_format_fixture_param(fixturedef.cached_param)))\n',
+)
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I should review the modified file to ensure imports are correct, helper is placed sensibly, and there are no style/syntax issues. Then I’ll reproduce the original failure by running pytest with `-bb` and `--setup-show` using a minimal test file.
+
+```bash
+cd /testbed && sed -n '1,130p' src/_pytest/setuponly.py
+```
+
+THOUGHT: The fix is in place, but the helper function was inserted without the usual blank line separation after `pytest_fixture_post_finalizer`, which could violate style checks in the project. I’ll patch `setuponly.py` to ensure there’s a blank line before `def _format_fixture_param`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("src/_pytest/setuponly.py")
+s = p.read_text(encoding="utf-8")
+s = s.replace("                del fixturedef.cached_param\n\ndef _format_fixture_param",
+              "                del fixturedef.cached_param\n\n\ndef _format_fixture_param")
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I’ll reproduce the scenario from the PR description using the local pytest package (`python -m pytest` should pick up src) and enable `-bb` with `--setup-show`. If this passes and prints something sensible for bytes params, the bug is fixed.
+
+```bash
+cd /testbed && cat > /tmp/test_bytes_param.py <<'PY'
+import pytest
+
+@pytest.mark.parametrize('data', [b'Hello World'])
+def test_data(data):
+    pass
+PY
+PYTHONWARNINGS=default python -bb -m pytest -q --setup-show /tmp/test_bytes_param.py
+```
+
+THOUGHT: The bytes case now succeeds under `-bb`. To ensure the change is minimally disruptive, I’ll also sanity-check that a normal `str` parameter still shows without quotes in `--setup-show` output (maintaining prior behavior), by running a second tiny test.
+
+```bash
+cd /testbed && cat > /tmp/test_str_param.py <<'PY'
+import pytest
+
+@pytest.mark.parametrize('data', ['Hello World'])
+def test_data(data):
+    pass
+PY
+PYTHONWARNINGS=default python -bb -m pytest -q --setup-show /tmp/test_str_param.py
+```
+
+THOUGHT: The fix works for both bytes and string parameters. Next I’ll inspect the git diff to ensure only the intended source file changed and the patch is clean.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff looks correct and limited to `setuponly.py`. I’m ready to stage changes and provide the final output as requested by the workflow.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

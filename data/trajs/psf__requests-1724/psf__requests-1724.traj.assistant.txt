@@ -1,0 +1,192 @@
+THOUGHT: I need to inspect the repository structure to find where the Requests-like HTTP client code lives (e.g., sessions.py) so I can locate the `.upper()` usage and implement a fix that safely handles unicode method names on Python 2 without breaking other paths.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The error is likely triggered by a unicode `method` propagating into urllib3/httplib on Python 2, so I first need to locate where `req.method` is set (mentioned as sessions.py) and see how method is normalized today. I’ll search the source tree for `req.method` and `.upper()` usage around it.
+
+```bash
+cd /testbed && grep -RIn --line-number "req\.method\s*=|method\.upper\(\)" requests | head -n 50
+```
+
+THOUGHT: The exact snippet referenced in the PR (sessions.py:313) isn’t found, so this repo’s layout or variable names differ. I’ll locate the session request implementation by searching for the `class Session` definition and/or `def request(` inside `requests/`, then inspect where HTTP method normalization happens.
+
+```bash
+cd /testbed && grep -RIn --line-number "class Session|def request\(" requests | head -n 80
+```
+
+THOUGHT: My grep pattern included an unescaped `(` which grep treated as a regex token; I’ll rerun with simpler literal searches to find the Session class and the `request` method implementation.
+
+```bash
+cd /testbed && grep -RIn --line-number "class Session" requests && grep -RIn --line-number "def request" requests | head -n 120
+```
+
+THOUGHT: I’ve found `requests/sessions.py` contains `Session.request`. Next I need to inspect that function to see how it normalizes/stores the HTTP method and where a unicode `method` could leak into headers/body building on Python 2. I’ll print the relevant section of the file with line numbers.
+
+```bash
+cd /testbed && nl -ba requests/sessions.py | sed -n '240,360p'
+```
+
+THOUGHT: The bug is reproduced in this codebase: `method.upper()` preserves `unicode` on Python 2, and that unicode method later “infects” request-line construction in `httplib` (mixing unicode with a byte body), causing implicit ASCII decoding failures. Next I need to find where the Request/PreparedRequest stores/normalizes `method` so we can coerce it to a native byte string early in a single central place (ideally in `PreparedRequest.prepare` / method preparation). I’ll locate the `PreparedRequest` implementation.
+
+```bash
+cd /testbed && grep -RIn --line-number "class PreparedRequest" -n requests | head -n 50
+```
+
+THOUGHT: I should inspect `requests/models.py` around `PreparedRequest.prepare` and any `prepare_method` helper. The goal is to ensure method is always a native `str` on Py2 (and `str` on Py3) while still accepting unicode inputs. I’ll view that section.
+
+```bash
+cd /testbed && nl -ba requests/models.py | sed -n '220,340p'
+```
+
+THOUGHT: The normalization happens in `PreparedRequest.prepare_method`: it sets `self.method = self.method.upper()`, which keeps `unicode` on Python 2 and later triggers `httplib` UnicodeDecodeError when composing the request bytes. The right fix is to coerce `method` to a native byte `str` on Python 2 (and native `str` on Python 3) in this central place. I’ll first search for an existing helper like `to_native_string`/`builtin_str` in the codebase (likely in `requests/compat.py` or `requests/utils.py`) to keep the change consistent.
+
+```bash
+cd /testbed && grep -RIn --line-number "to_native|native_string|builtin_str|is_py2|PY2|text_type|binary_type" requests | head -n 80
+```
+
+THOUGHT: There’s no obvious existing compatibility helper found via grep, so I need to inspect the `requests` package to see what modules exist (especially any `compat.py`) and decide where to implement a minimal, consistent Py2/Py3 method coercion.
+
+```bash
+cd /testbed && find requests -maxdepth 1 -type f -print
+```
+
+THOUGHT: Since `requests/compat.py` likely contains Python 2/3 compatibility utilities and type aliases, I’ll inspect it to see what helpers already exist for converting unicode to native strings, which we can reuse in `PreparedRequest.prepare_method`.
+
+```bash
+cd /testbed && nl -ba requests/compat.py | sed -n '1,220p'
+```
+
+THOUGHT: `compat.py` provides `is_py2` and `builtin_str`, which is exactly what we need. Next I’ll inspect the top of `requests/models.py` to see current imports and where to add an import from `requests.compat`, then adjust `PreparedRequest.prepare_method` to coerce unicode methods to native bytes on Py2 (likely ASCII-encoded) before calling `.upper()`.
+
+```bash
+cd /testbed && nl -ba requests/models.py | sed -n '1,80p'
+```
+
+THOUGHT: `models.py` already imports `to_native_string` from `requests.utils` plus `is_py2` and `builtin_str` from `compat`. Before changing `prepare_method`, I should inspect `to_native_string` to see if it already provides the correct “unicode to native bytes on Py2” conversion semantics we can reuse to keep behavior consistent across the codebase.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, requests
+from requests import utils
+import requests.utils as u
+print("to_native_string:", u.to_native_string)
+src = inspect.getsource(u.to_native_string)
+print(src)
+PY
+```
+
+THOUGHT: The UnicodeDecodeError on Python 2 happens because a unicode `method` (e.g. `u'POST'`) makes `httplib` build a unicode request line/headers, and then when it appends the (binary) multipart body it tries to implicitly ASCII-decode bytes and explodes. The right, central fix is to ensure `PreparedRequest.method` is always a native `str` (bytes on Py2, text on Py3). `requests.utils.to_native_string` already implements exactly this conversion, so I’ll update `PreparedRequest.prepare_method` in `requests/models.py` to coerce the method to native type before uppercasing.
+
+```bash
+cd /testbed && python - <<'PY'
+import re, pathlib
+
+path = pathlib.Path("requests/models.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"(\n\s*def prepare_method\(self, method\):\n\s*\"\"\"Prepares the given HTTP method\.\"\"\"\n)(.*?)(\n\s*def prepare_url\(self, url, params\):\n)",
+    re.S,
+)
+
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Could not find prepare_method block to patch")
+
+new_body = (
+    "        self.method = method\n"
+    "        if self.method is not None:\n"
+    "            # Ensure the HTTP method is in the native string type.\n"
+    "            # On Python 2 this avoids leaking unicode into httplib which can\n"
+    "            # trigger UnicodeDecodeError when the (binary) request body is\n"
+    "            # later concatenated with the request line/headers.\n"
+    "            self.method = to_native_string(self.method, encoding='ascii').upper()\n"
+)
+
+s2 = s[:m.start(2)] + new_body + s[m.end(2):]
+path.write_text(s2, encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: I’ve patched `prepare_method`. Now I need to verify the diff and ensure the new code is syntactically correct and uses `to_native_string` which is already imported. I’ll inspect the modified section with line numbers to confirm indentation and placement.
+
+```bash
+cd /testbed && nl -ba requests/models.py | sed -n '296,325p'
+```
+
+THOUGHT: I’ve implemented the fix in `PreparedRequest.prepare_method`, but I should run a quick local sanity check to ensure the library still imports and that preparing a request with a unicode method works (at least on this Python version). This also confirms the modified code path executes without syntax/runtime errors.
+
+```bash
+cd /testbed && python - <<'PY'
+import requests
+from requests import Request
+
+# Ensure unicode method is accepted and normalized during preparation.
+r = Request(method=u'POST', url='http://example.com', data={'a': 'b'})
+p = r.prepare()
+print("Prepared method type:", type(p.method))
+print("Prepared method value:", p.method)
+PY
+```
+
+THOUGHT: The change is small but touches core request preparation, so I should run the repository’s existing test runner/script (`test_requests.py`) to ensure nothing regressed and the modified method handling doesn’t break request preparation.
+
+```bash
+cd /testbed && python test_requests.py
+```
+
+THOUGHT: External-network tests timed out, so I’ll validate the fix with a fast local repro that previously would trigger the Py2-style UnicodeDecodeError: run a tiny in-process HTTP server, then send a multipart upload containing a non-ASCII byte (0xCF) using `method=u'POST'`. With the fix, the request should complete (even if the server just echoes OK) without any UnicodeDecodeError.
+
+```bash
+cd /testbed && python - <<'PY'
+import threading, socket
+try:
+    # Py3
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+except ImportError:
+    # Py2
+    from BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
+
+import requests
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', '0') or 0)
+        if length:
+            _ = self.rfile.read(length)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain')
+        self.end_headers()
+        self.wfile.write(b"OK")
+    def log_message(self, *args, **kwargs):
+        pass
+
+httpd = HTTPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+t = threading.Thread(target=httpd.serve_forever)
+t.daemon = True
+t.start()
+
+url = "http://127.0.0.1:%d/" % port
+files = {'file': ('x.bin', b'\xcf' * 10)}
+r = requests.request(method=u'POST', url=url, files=files, timeout=5)
+print("status:", r.status_code, "body:", r.content)
+
+httpd.shutdown()
+PY
+```
+
+THOUGHT: The local repro succeeds, indicating the method is no longer leaking unicode into the underlying HTTP stack. Now I’ll review the git diff to confirm only intended changes were made and then stage/submit.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is minimal and only changes core method preparation. I’m ready to submit: stage all changes and output the cached diff as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

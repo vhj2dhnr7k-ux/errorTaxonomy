@@ -1,0 +1,66 @@
+diff --git a/sympy/printing/mathml.py b/sympy/printing/mathml.py
+index 3f8b8d49e0..8a6c4b82c8 100644
+--- a/sympy/printing/mathml.py
++++ b/sympy/printing/mathml.py
+@@ -59,6 +59,53 @@ def doprint(self, expr):
+         Prints the expression as MathML.
+         """
+         mathML = Printer._print(self, expr)
++
++        # NOTE: The presentation MathML printer historically wraps scripted identifiers
++        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.
++        # Some renderers (e.g. Safari) may render the identifier as invisible.
++        # We keep the internal DOM structure for backward compatibility, but fix the
++        # serialized output by unwrapping these invalid <mi> wrappers.
++        from xml.dom import Node
++
++        def _element_children(n):
++            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]
++
++        def _has_nonempty_text(n):
++            return any((c.nodeType == Node.TEXT_NODE and getattr(c, "data", "").strip()) for c in n.childNodes)
++
++        def _unwrap_invalid_mi(node):
++            # Post-order traversal so children are handled first.
++            for c in list(_element_children(node)):
++                _unwrap_invalid_mi(c)
++
++            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':
++                return node
++
++            elems = _element_children(node)
++            if _has_nonempty_text(node):
++                return node
++
++            if len(elems) != 1:
++                return node
++
++            child = elems[0]
++            if child.tagName not in ('msub', 'msup', 'msubsup'):
++                return node
++
++            # Preserve mathvariant by moving it to the base <mi> inside the script element.
++            if node.hasAttribute('mathvariant'):
++                variant = node.getAttribute('mathvariant')
++                base_elems = _element_children(child)
++                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):
++                    base_elems[0].setAttribute('mathvariant', variant)
++
++            if node.parentNode is None:
++                return child
++            node.parentNode.replaceChild(child, node)
++            return child
++
++        mathML = _unwrap_invalid_mi(mathML)
++
+         unistr = mathML.toxml()
+         xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')
+         res = xmlbstr.decode()
+@@ -741,7 +788,6 @@ def _print_Sum(self, e):
+             mrow.appendChild(fence)
+ 
+         return mrow
+-
+     def _print_Symbol(self, sym, style='plain'):
+         x = self.dom.createElement('mi')
+ 

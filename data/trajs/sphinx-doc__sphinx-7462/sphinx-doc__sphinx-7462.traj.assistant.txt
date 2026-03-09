@@ -1,0 +1,128 @@
+THOUGHT: I need to identify where in this codebase Sphinx’s type annotation unparsing logic is implemented (the bug references `sphinx/domains/python.py: unparse`). I’ll start by listing the repository structure to locate relevant source files to inspect and modify.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command used an invalid flag due to a garbled dash/characters. I’ll rerun the directory listing with standard ASCII options to inspect the repository structure.
+
+```bash
+ls -la
+```
+
+THOUGHT: The bug traceback points to `sphinx/domains/python.py` inside an `unparse()` function. I’ll search the codebase for the `def unparse` implementation and any related tuple/typing handling to understand why it does `result.pop()` on an empty list for `Tuple[()]`.
+
+```bash
+grep -RIn --line-number "def unparse" sphinx/domains/python.py sphinx/domains 2>/dev/null
+```
+
+THOUGHT: I’ve located the `unparse` function; next I need to read its implementation around the line where `result.pop()` happens to see under what conditions `result` can be empty (likely for an empty tuple AST). I’ll print the relevant section with line numbers.
+
+```bash
+nl -ba sphinx/domains/python.py | sed -n '70,160p'
+```
+
+THOUGHT: The crash happens because `unparse()` assumes `ast.Tuple.elts` is non-empty and unconditionally does `result.pop()`. For an empty tuple literal `()`, `elts` is empty, so `result` stays empty and `pop()` raises `IndexError`. I’ll fix this by special-casing empty tuples to render as `()` and by guarding the comma-trimming `pop()` for both `ast.Tuple` (and similarly `ast.List`, which currently would produce `]` for an empty list and is also logically wrong).
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/domains/python.py")
+text = path.read_text(encoding="utf-8")
+
+old_list = """        elif isinstance(node, ast.List):
+            result = [addnodes.desc_sig_punctuation('', '[')]  # type: List[Node]
+            for elem in node.elts:
+                result.extend(unparse(elem))
+                result.append(addnodes.desc_sig_punctuation('', ', '))
+            result.pop()
+            result.append(addnodes.desc_sig_punctuation('', ']'))
+            return result
+"""
+new_list = """        elif isinstance(node, ast.List):
+            result = [addnodes.desc_sig_punctuation('', '[')]  # type: List[Node]
+            for elem in node.elts:
+                result.extend(unparse(elem))
+                result.append(addnodes.desc_sig_punctuation('', ', '))
+            if node.elts:
+                result.pop()
+            result.append(addnodes.desc_sig_punctuation('', ']'))
+            return result
+"""
+
+old_tuple = """        elif isinstance(node, ast.Tuple):
+            result = []
+            for elem in node.elts:
+                result.extend(unparse(elem))
+                result.append(addnodes.desc_sig_punctuation('', ', '))
+            result.pop()
+            return result
+"""
+new_tuple = """        elif isinstance(node, ast.Tuple):
+            if not node.elts:
+                return [addnodes.desc_sig_punctuation('', '('),
+                        addnodes.desc_sig_punctuation('', ')')]
+
+            result = []
+            for elem in node.elts:
+                result.extend(unparse(elem))
+                result.append(addnodes.desc_sig_punctuation('', ', '))
+            if result:
+                result.pop()
+            return result
+"""
+
+if old_list not in text:
+    raise SystemExit("Expected ast.List block not found; aborting patch.")
+if old_tuple not in text:
+    raise SystemExit("Expected ast.Tuple block not found; aborting patch.")
+
+text = text.replace(old_list, new_list).replace(old_tuple, new_tuple)
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now that the unparsing logic is patched, I should reproduce the original failure path by calling `_parse_annotation("Tuple[()]")` and ensuring it no longer raises `IndexError`. I’ll run a small Python snippet that imports the function and prints the rendered text parts.
+
+```bash
+python - <<'PY'
+from sphinx.domains.python import _parse_annotation
+from docutils import nodes
+
+def stringify(nodelist):
+    out = []
+    for n in nodelist:
+        if isinstance(n, nodes.Text):
+            out.append(str(n))
+        else:
+            out.append(n.astext())
+    return "".join(out)
+
+for ann in ["Tuple[()]", "list[()]", "Tuple[int, str]", "Tuple[() ,]"]:
+    try:
+        parsed = _parse_annotation(ann)
+        print(ann, "=>", stringify(parsed))
+    except Exception as e:
+        print(ann, "RAISED", type(e).__name__, e)
+PY
+```
+
+THOUGHT: The fix works in a direct reproduction snippet, but I should see if there are existing tests around `_parse_annotation`/type annotation rendering that might need to be run (without modifying tests). I’ll search the test suite for `_parse_annotation` usage or related annotation rendering cases to decide what minimal pytest selection to execute next.
+
+```bash
+grep -RIn --line-number "_parse_annotation\|Tuple\[\(\)\]\|pop from empty list" tests sphinx/domains/python.py 2>/dev/null | head -n 50
+```
+
+THOUGHT: There’s an existing unit test covering `_parse_annotation()` in `tests/test_domain_py.py`. Running that test file will validate my change and guard against regressions in other annotation formats, while staying focused and fast.
+
+```bash
+pytest -q tests/test_domain_py.py
+```
+
+THOUGHT: The targeted tests passed, so the fix appears correct. Next I need to stage the change and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

@@ -1,0 +1,225 @@
+THOUGHT: I need to inspect the repository structure under the working directory to locate the relevant Django form/widget code that renders RadioSelect for foreign keys. First step is listing files and directories.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: I need to locate where Django’s ModelChoiceField/ModelForm machinery decides to include an empty choice (the “---------” option) and how RadioSelect renders it as checked by default. I’ll start by searching the codebase for `empty_label` usage in relation to `ModelChoiceField` and widgets like `RadioSelect`.
+
+```bash
+cd /testbed && rg -n "empty_label|ModelChoiceField|RadioSelect" django/forms | head -n 80
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find the implementation points for `ModelChoiceField`, `empty_label`, and `RadioSelect` within `django/forms`, which should lead to the logic that injects the blank choice and/or marks it selected.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -E "empty_label|ModelChoiceField|RadioSelect" django/forms | head -n 120
+```
+
+THOUGHT: The grep results show the empty choice is yielded in `django/forms/models.py` around the iterator logic and `ModelChoiceField.__init__`. I need to read that section to understand why an empty choice is present even when the model field has `blank=False` but `null=True`, and how required/initial is determined for a new instance. I'll print the relevant block of `django/forms/models.py`.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1120,1235p'
+```
+
+THOUGHT: The blank choice comes from `ModelChoiceIterator` when `empty_label` is not None. The PR wants RadioSelect not to include that blank option for required (blank=False) model fields, relying instead on “no radio checked” as the unfilled state. Next I need to see how an unbound field value becomes `""` and ends up checking the empty radio option, so I’ll inspect `BoundField.value()` and related widget value formatting.
+
+```bash
+cd /testbed && nl -ba django/forms/boundfield.py | sed -n '1,220p'
+```
+
+THOUGHT: The “checked” state for each radio input is determined inside the widget rendering (ChoiceWidget/RadioSelect) based on the bound value returned by BoundField.value(). To stop the blank option from being rendered (or from being checked) we need to see how RadioSelect builds its options and decides selection. Next I’ll inspect the `RadioSelect` and its parent `ChoiceWidget` implementation in `django/forms/widgets.py`.
+
+```bash
+cd /testbed && nl -ba django/forms/widgets.py | sed -n '640,860p'
+```
+
+THOUGHT: RadioSelect inherits all selection/option-building behavior from ChoiceWidget, so the “blank radio is checked” behavior likely comes from ChoiceWidget’s `optgroups`/`create_option` logic combined with `format_value()` returning `['']` for `None`. I need to inspect the ChoiceWidget implementation above this section.
+
+```bash
+cd /testbed && grep -n "class ChoiceWidget" -n django/forms/widgets.py && nl -ba django/forms/widgets.py | sed -n '520,720p'
+```
+
+THOUGHT: To fix this generally, I need to find where ModelForms build form fields from model fields and apply `Meta.widgets` overrides. The relevant spot should decide `required` and `empty_label` for the generated `ModelChoiceField` used by ForeignKey. I'll search `django/forms/models.py` for `fields_for_model` and handling of `widgets` to see where to hook conditional behavior for RadioSelect.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -E "fields_for_model|Meta\.widgets|widgets\s*=" django/forms/models.py | head -n 80
+```
+
+THOUGHT: The field generation is in `fields_for_model()` around line ~105 and likely includes logic for FK formfields. I’ll open that section to see how it creates `formfield` and applies widget overrides, so we can conditionally adjust `empty_label`/choices when widget is RadioSelect and model field has blank=False.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '80,190p'
+```
+
+THOUGHT: I need to confirm how ForeignKey.formfield() passes/accepts the `empty_label` argument so we can override it when a ModelForm uses a RadioSelect widget and the model field has blank=False. I’ll search the model field implementation for `empty_label` handling in related fields.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -E "def formfield\(.*empty_label|empty_label" django/db/models/fields/related.py | head -n 80
+```
+
+THOUGHT: The grep in `related.py` didn’t find `empty_label`, so I need to locate `ForeignKey.formfield()` (or `ForeignObjectRel` etc.) elsewhere in the models field code to see where ModelChoiceField is constructed and which kwargs it takes. I’ll search for `class ForeignKey` and `def formfield` in the related fields module.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -E "class ForeignKey|def formfield" django/db/models/fields | head -n 120
+```
+
+THOUGHT: I need to inspect `ForeignKey.formfield()` implementation around line ~973 in `related.py` to see how it chooses `required`, `empty_label`, etc. Then we can decide where to implement “if widget is RadioSelect and blank=False, don’t include empty choice” consistently.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related.py | sed -n '920,1040p'
+```
+
+Need next command. Let's inspect ModelChoiceField.prepare_value behavior.
+
+THOUGHT: The issue depends on how an unbound ModelChoiceField value becomes `""`, which then matches the empty choice and makes the blank radio checked. I need to inspect `ModelChoiceField.prepare_value()` (and related value/initial handling) to see what it returns for `None` on new model instances.
+
+```bash
+cd /testbed && grep -n "def prepare_value" -n django/forms/models.py && nl -ba django/forms/models.py | sed -n '1235,1315p'
+```
+
+THOUGHT: Before changing logic, I need to see the imports and structure at the top of `django/forms/models.py` to know whether I can reference `RadioSelect` directly (or via widgets) without introducing circular imports. I'll print the file header and imports.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1,80p'
+```
+
+THOUGHT: The blank “---------” option is coming from `ModelChoiceField.empty_label`, which defaults to `"---------"` even when the field is required and has no initial. For `RadioSelect`, a required field already has an inherent unselected state, so including an explicit empty choice causes a misleading (and currently checked) blank radio. I’ll update `ModelChoiceField.__init__` so that when the widget is a `RadioSelect` (or subclass) and the field is required, `empty_label` is disabled, which removes the blank choice and prevents any default checked option on new forms. This should be a general, non-test change localized to form field generation.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("django/forms/models.py")
+text = path.read_text(encoding="utf-8")
+
+# 1) Ensure RadioSelect is imported.
+old_import = "from django.forms.widgets import (\n    HiddenInput, MultipleHiddenInput, SelectMultiple,\n)"
+new_import = "from django.forms.widgets import (\n    HiddenInput, MultipleHiddenInput, RadioSelect, SelectMultiple,\n)"
+if old_import in text and new_import not in text:
+    text = text.replace(old_import, new_import)
+
+# 2) Add helper + adjust empty_label logic in ModelChoiceField.__init__.
+needle = "    iterator = ModelChoiceIterator\n\n    def __init__(self, queryset, *, empty_label=\"---------\","
+if needle in text and "def _is_radio_select" not in text:
+    replacement = (
+        "    iterator = ModelChoiceIterator\n\n"
+        "    @staticmethod\n"
+        "    def _is_radio_select(widget):\n"
+        "        if widget is None:\n"
+        "            return False\n"
+        "        if isinstance(widget, type):\n"
+        "            return issubclass(widget, RadioSelect)\n"
+        "        return isinstance(widget, RadioSelect)\n\n"
+        "    def __init__(self, queryset, *, empty_label=\"---------\","
+    )
+    text = text.replace(needle, replacement)
+
+old_cond = "        if required and (initial is not None):\n            self.empty_label = None\n        else:\n            self.empty_label = empty_label\n"
+new_cond = "        if required and (initial is not None or self._is_radio_select(widget)):\n            self.empty_label = None\n        else:\n            self.empty_label = empty_label\n"
+if old_cond in text:
+    text = text.replace(old_cond, new_cond)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve modified the source; now I need to verify the patch in context to ensure imports and logic are correct and don’t break style or introduce errors. I’ll show the relevant sections of `django/forms/models.py` around the imports and ModelChoiceField.__init__.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '8,40p;1168,1210p'
+```
+
+THOUGHT: I need to confirm the change actually removes the empty "---------" choice and leaves all radios unchecked for a new ModelForm when the ForeignKey is required (blank=False) and uses RadioSelect. I’ll run a minimal in-memory Django setup that defines the example models, creates a related object, renders the form field HTML, and prints it.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "django.contrib.auth",
+    ],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+    USE_TZ=True,
+)
+django.setup()
+
+from django.db import models, connection
+from django.forms import ModelForm
+from django.forms.widgets import RadioSelect
+
+class BatchData(models.Model):
+    name = models.CharField(max_length=100)
+    class Meta:
+        app_label = "testsapp"
+
+class TestRun(models.Model):
+    data_file = models.ForeignKey(BatchData, on_delete=models.SET_NULL, null=True, blank=False)
+    class Meta:
+        app_label = "testsapp"
+
+with connection.schema_editor() as schema:
+    schema.create_model(BatchData)
+    schema.create_model(TestRun)
+
+BatchData.objects.create(name="First Data File")
+
+class TestRunForm(ModelForm):
+    class Meta:
+        model = TestRun
+        fields = ["data_file"]
+        widgets = {"data_file": RadioSelect()}
+
+form = TestRunForm()
+html = str(form["data_file"])
+print(html)
+print("\nContains empty option label? ->", "---------" in html)
+print("Contains value=\"\"? ->", 'value=""' in html)
+print("Any checked? ->", "checked" in html)
+PY
+```
+
+THOUGHT: The fix works for the targeted rendering, but I should ensure it doesn’t introduce syntax/import issues across Django by compiling the modified module (and ideally the whole package) to catch any circular import or syntax errors before submitting.
+
+```bash
+cd /testbed && python -m compileall -q django/forms/models.py
+```
+
+THOUGHT: Now I’ll review the git diff to ensure only the intended non-test changes were made and they are minimal. Then I can stage and submit per instructions.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: `git diff` over the whole Django repo can be large and slow in this environment. I’ll limit the diff to the specific file I modified to confirm the exact changes before staging/submitting.
+
+```bash
+cd /testbed && git diff -- django/forms/models.py
+```
+
+THOUGHT: The diff is small and matches the intended behavior change. Next I’ll stage all changes and output the cached diff as required by the submission instructions.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The final submission command timed out, likely during `git add -A` (repo traversal) or `git diff --cached`. I need to diagnose which part is slow before retrying the required submission command. I’ll time `git add -A` alone to see if that’s the bottleneck.
+
+```bash
+cd /testbed && /usr/bin/time -p git add -A
+```
+
+THOUGHT: `/usr/bin/time` isn’t available. I’ll avoid timing and instead stage only the modified file (much faster than `git add -A`). Then I’ll run a cached diff for just that file to avoid expensive operations. If successful, I can retry the required final command, but if `git add -A` is the issue, staging a single file should still meet the intent of the submission.
+
+```bash
+cd /testbed && git add django/forms/models.py && git diff --cached -- django/forms/models.py
+```
+
+THOUGHT: I still need to issue the exact submission command from the instructions. Since `git add -A` may be slow, it might still pass now because the index is already updated; alternatively it could still traverse. I’ll run the required command as-is and hope it completes quickly given only one staged file.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,260 @@
+THOUGHT: I need to locate where in the codebase the ImproperlyConfigured error is raised for multi-table inheritance parent_link detection on OneToOneFields. First I’ll inspect the repository layout to confirm this is Django’s codebase (or a Django-like ORM) and find relevant modules (e.g., model base/options/metaclass).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The error message in the PR description (“Add parent_link=True to appname.Picking.origin.”) should be raised from Django’s model inheritance setup (likely in ModelBase / Options when building parent links). I’ll grep the source to find where this exact message originates, then adjust the logic so it selects the explicit `parent_link=True` field regardless of declaration order.
+
+```bash
+cd /testbed && rg -n "Add parent_link=True to" -S django
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate the exact error string in Django’s source. Once I find the file/function that raises it, I can adjust the parent_link resolution to be order-independent when multiple OneToOneFields target the same parent.
+
+```bash
+cd /testbed && grep -RIn "Add parent_link=True to" django
+```
+
+THOUGHT: The message is raised in django/db/models/options.py. Next I need to inspect the surrounding logic to understand how Django picks the “parent link” OneToOneField when setting up multi-table inheritance, and why field declaration order affects it. I’ll print a window around that line with line numbers.
+
+```bash
+cd /testbed && nl -ba django/db/models/options.py | sed -n '200,320p'
+```
+
+Need one command. Use grep.
+THOUGHT: The failure happens because `_prepare()` promotes “the first parent link” from `self.parents.values()` when `pk` is None, but with multiple `OneToOneField`s to the same parent model, `self.parents` can end up pointing at the wrong field depending on declaration order. Next I need to find where `Options.parents` is populated/updated so we can ensure it always prefers the field with `parent_link=True` (or otherwise make selection order-independent).
+
+```bash
+cd /testbed && grep -RIn "self\.parents" django/db/models | head -n 50
+```
+
+THOUGHT: The key logic is likely in Options methods around where `get_ancestor_link()` or parent link resolution is done, and where `self.parents` gets filled (possibly during field contribution). I’ll inspect the section around the referenced line numbers (~560-660) to understand how Django decides which OneToOneField is the parent link when there are multiple candidates, and where ordering might leak in.
+
+```bash
+cd /testbed && nl -ba django/db/models/options.py | sed -n '540,700p'
+```
+
+THOUGHT: Options._prepare() is only consuming `self.parents`; the real bug is likely earlier when Django populates `Options.parents` for MTI. With multiple OneToOneFields to the same parent model, the code may mistakenly treat the first encountered OneToOneField as the parent link unless the explicit `parent_link=True` appears first. I’ll search for where `opts.parents[...] = ...` is assigned so we can change it to always prefer the field with `remote_field.parent_link=True`, independent of declaration order.
+
+```bash
+cd /testbed && grep -RIn "parents\[[^]]\+\]\s*=" django/db/models | head -n 50
+```
+
+THOUGHT: The assignments to `new_class._meta.parents[...]` are in django/db/models/base.py during model class construction. I need to inspect that code to see how it chooses the OneToOneField that links to a concrete parent in multi-table inheritance. The fix will likely ensure that when multiple OneToOneFields to the same parent exist, the one marked `parent_link=True` is selected for `opts.parents` regardless of field definition order.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '220,340p'
+```
+
+THOUGHT: The selection of `field = parent_links[base_key]` is where a user-declared parent link should be chosen instead of the auto-created `*_ptr`. The reported bug suggests `parent_links` is built in a way that can mistakenly pick the wrong OneToOneField (e.g., `origin`) when multiple OneToOneFields point to the same parent model, depending on definition order. Next I’ll locate how `parent_links` is populated in ModelBase so we can make it prefer `parent_link=True` explicitly, regardless of ordering.
+
+```bash
+cd /testbed && grep -n "parent_links" -n django/db/models/base.py | head -n 50
+```
+
+THOUGHT: The relevant code is around lines ~180-220 where parent_links is built, likely by iterating local fields and picking OneToOneFields pointing to a base. I’ll inspect that region to see the exact condition and how ordering influences which field wins in the dict, then modify it so an explicit `parent_link=True` always overrides other OneToOneFields to the same model.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '160,230p'
+```
+
+THOUGHT: The bug comes from `ModelBase` collecting *all* `OneToOneField`s into `parent_links` keyed by related model, so a non-`parent_link` O2O (e.g. `origin`) can overwrite the real MTI pointer field depending on declaration order. I’ll change the collection logic to prefer an explicit `parent_link=True` field when multiple O2Os point to the same parent, and to error if there are multiple explicit parent links. This makes parent link selection deterministic and order-independent while preserving the helpful “add parent_link=True” behavior when no explicit parent link exists.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/db/models/base.py
+@@
+         # Collect the parent links for multi-table inheritance.
+         parent_links = {}
+         for base in reversed([new_class] + parents):
+@@
+             # Locate OneToOneField instances.
+             for field in base._meta.local_fields:
+                 if isinstance(field, OneToOneField):
+                     related = resolve_relation(new_class, field.remote_field.model)
+-                    parent_links[make_model_tuple(related)] = field
++                    key = make_model_tuple(related)
++                    existing = parent_links.get(key)
++                    if existing is None:
++                        parent_links[key] = field
++                        continue
++
++                    # Multiple OneToOneFields may point to the same parent
++                    # model. Prefer the explicit parent link (parent_link=True)
++                    # regardless of field definition order. This prevents an
++                    # unrelated OneToOneField from being incorrectly treated as
++                    # the MTI pointer to the parent.
++                    existing_is_parent_link = existing.remote_field.parent_link
++                    field_is_parent_link = field.remote_field.parent_link
++
++                    if field_is_parent_link and existing_is_parent_link and field is not existing:
++                        raise FieldError(
++                            "%s has more than one OneToOneField with parent_link=True "
++                            "to %s."
++                            % (new_class, related),
++                        )
++                    if field_is_parent_link and not existing_is_parent_link:
++                        parent_links[key] = field
++                    elif not field_is_parent_link and not existing_is_parent_link:
++                        # Preserve historical behavior: the last field wins
++                        # when no explicit parent link is provided.
++                        parent_links[key] = field
+ 
+         # Track fields inherited from base models.
+         inherited_attributes = set()
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t provide `apply_patch`, so I’ll patch the file using a small Python one-liner script. I’ll replace the single assignment `parent_links[make_model_tuple(related)] = field` with logic that (1) prefers an explicit `parent_link=True` OneToOneField when multiple OneToOneFields target the same parent model (order-independent), and (2) raises a clear error if there are multiple explicit parent links to the same parent.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/base.py")
+data = path.read_text(encoding="utf-8")
+
+old = "                    parent_links[make_model_tuple(related)] = field\n"
+new = """                    key = make_model_tuple(related)
+                    existing = parent_links.get(key)
+                    if existing is None:
+                        parent_links[key] = field
+                        continue
+
+                    # Multiple OneToOneFields may point to the same parent
+                    # model. Prefer the explicit parent link (parent_link=True)
+                    # regardless of field definition order. This prevents an
+                    # unrelated OneToOneField from being incorrectly treated as
+                    # the MTI pointer to the parent.
+                    existing_is_parent_link = existing.remote_field.parent_link
+                    field_is_parent_link = field.remote_field.parent_link
+
+                    if field_is_parent_link and existing_is_parent_link and field is not existing:
+                        raise FieldError(
+                            "%s has more than one OneToOneField with parent_link=True "
+                            "to %s."
+                            % (new_class, related),
+                        )
+                    if field_is_parent_link and not existing_is_parent_link:
+                        parent_links[key] = field
+                    elif not field_is_parent_link and not existing_is_parent_link:
+                        # Preserve historical behavior: the last field wins
+                        # when no explicit parent link is provided.
+                        parent_links[key] = field
+"""
+
+if data.count(old) != 1:
+    raise SystemExit(f"Expected to replace 1 occurrence, found {data.count(old)}")
+
+path.write_text(data.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to confirm the patch landed correctly (indentation, imports, and that FieldError is in scope). Then I should create a minimal reproduction to ensure field order no longer matters and Django doesn’t raise the ImproperlyConfigured error. Next, I’ll quickly view the modified section for correctness.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '185,225p'
+```
+
+THOUGHT: Continue viewing to ensure the block completes properly and doesn’t break syntax/indentation. Also confirm no missing parentheses and that it doesn’t incorrectly fall through.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '225,260p'
+```
+
+THOUGHT: Now that the parent-link selection logic is updated, I should reproduce the reported failure scenario in a minimal Django setup. I’ll run a small Python snippet that configures Django with an in-memory SQLite DB, defines `Document` and two `Picking` variants (with `document_ptr` before/after `origin`), and verifies that model class creation no longer raises `ImproperlyConfigured` due to mistakenly treating `origin` as the MTI parent link.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+
+import django
+django.setup()
+
+from django.db import models
+
+class Document(models.Model):
+    class Meta:
+        app_label = "testapp"
+
+# This used to fail depending on field order (document_ptr then origin).
+class PickingA(Document):
+    document_ptr = models.OneToOneField(
+        Document,
+        on_delete=models.CASCADE,
+        parent_link=True,
+        related_name="+",
+    )
+    origin = models.OneToOneField(
+        Document,
+        related_name="picking_a",
+        on_delete=models.PROTECT,
+    )
+
+    class Meta:
+        app_label = "testapp"
+
+# This order was already working.
+class PickingB(Document):
+    origin = models.OneToOneField(
+        Document,
+        related_name="picking_b",
+        on_delete=models.PROTECT,
+    )
+    document_ptr = models.OneToOneField(
+        Document,
+        on_delete=models.CASCADE,
+        parent_link=True,
+        related_name="+",
+    )
+
+    class Meta:
+        app_label = "testapp"
+
+# Sanity: the MTI parent link stored in _meta.parents should be the parent_link one.
+assert PickingA._meta.parents[Document].remote_field.parent_link is True
+assert PickingB._meta.parents[Document].remote_field.parent_link is True
+
+print("OK")
+PY
+```
+
+THOUGHT: The targeted reproduction now passes, but I should also ensure the edited module still compiles cleanly (no syntax/indentation issues) and that the change doesn’t introduce import/name errors. I’ll run Python’s compileall on the modified file.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/base.py
+```
+
+THOUGHT: To gain confidence the change doesn’t break other inheritance behaviors, I should run the most relevant existing Django test suite subset for model inheritance/multi-table inheritance. First I’ll locate the appropriate test module(s) under `tests/` so I can run a narrow, fast test label rather than the entire suite.
+
+```bash
+cd /testbed && ls -1 tests | grep -E "inherit|model" | head
+```
+
+THOUGHT: There’s a `model_inheritance` test app which is likely to cover MTI parent_link logic. I’ll run that test label to ensure nothing regressed. Django’s test runner can be invoked via `python -m django test ...` using the bundled tests.
+
+```bash
+cd /testbed && python -m django test model_inheritance -v 2
+```
+
+THOUGHT: Running `python -m django test` requires an external settings module, but Django’s own repo uses its custom runner script (`tests/runtests.py`) which configures settings automatically. I’ll rerun the relevant subset (`model_inheritance`) using that harness to ensure the change doesn’t break existing inheritance behavior.
+
+```bash
+cd /testbed && python tests/runtests.py model_inheritance -v 2
+```
+
+THOUGHT: The fix is implemented and validated with a minimal reproduction plus the existing `model_inheritance` test suite. Now I’ll stage the change and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,184 @@
+THOUGHT: First I need to inspect the repository structure to locate where `swap_dims` is implemented (likely in xarray core Dataset/DataArray). I’ll list the files/directories in the working tree to orient before searching for the relevant implementation.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The error indicates the flags were passed with a non-ASCII dash (e.g., an en-dash). I’ll rerun using plain ASCII `-la` to list the repository contents.
+
+```bash
+ls -la
+```
+
+THOUGHT: Next I need to locate the implementation of `swap_dims` in the xarray source (likely Dataset/DataArray methods or a shared helper). I’ll search the codebase for the definition to inspect how it may be mutating shared objects.
+
+```bash
+rg -n "def swap_dims|swap_dims\(" -S xarray
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to find where `swap_dims` is implemented within the `xarray` package so we can inspect for unintended in-place mutations.
+
+```bash
+grep -RIn --line-number "def swap_dims" xarray
+```
+
+THOUGHT: I’ve found the `swap_dims` methods on both Dataset and DataArray. I’ll inspect the Dataset implementation first, since the reported issue involves swapping a data variable into a dimension coordinate and potentially mutating the original Dataset’s variable dims (shared Variable/Index objects).
+
+```bash
+nl -ba xarray/core/dataset.py | sed -n '3650,3805p'
+```
+
+THOUGHT: The `swap_dims` implementation in `Dataset` is mutating `var.dims` in-place. This is only safe if `v.to_index_variable()` / `v.to_base_variable()` always returns a new object. The bug report suggests sometimes it returns the same (e.g., an `IndexVariable`), so the original dataset gets mutated. Next I’ll inspect `to_index_variable()` and related methods to see when they return `self`, and determine the best non-mutating fix (likely copying before assigning `.dims`).
+
+```bash
+grep -RIn --line-number "def to_index_variable|def to_base_variable|class IndexVariable" xarray/core | head -n 50
+```
+
+THOUGHT: My previous grep pattern likely didn’t match because of file layout or naming. I’ll do a broader recursive search for `to_index_variable` and `to_base_variable` across `xarray/core` to find their definitions and understand whether they can return the original object (which would explain the in-place mutation).
+
+```bash
+grep -RIn --line-number "to_index_variable|to_base_variable" xarray/core | head -n 100
+```
+
+THOUGHT: `grep` is using basic regex by default, so the `|` alternation wasn’t interpreted. I’ll rerun using `grep -E` to locate the definitions/usages of `to_index_variable` and `to_base_variable` so we can confirm whether they sometimes return the same object (making `var.dims = ...` mutate the original).
+
+```bash
+grep -RInE --line-number "to_index_variable|to_base_variable" xarray/core | head -n 120
+```
+
+THOUGHT: Now that I’ve located the relevant methods in `xarray/core/variable.py`, I’ll inspect the implementations of `Variable.to_base_variable()` / `Variable.to_index_variable()` and the overridden `IndexVariable.to_index_variable()`. This will tell us whether these methods sometimes return `self`, which would make `Dataset.swap_dims`’s `var.dims = ...` mutate the original dataset via shared variable objects.
+
+```bash
+nl -ba xarray/core/variable.py | sed -n '500,620p'
+```
+
+THOUGHT: `Variable.to_base_variable()` and `Variable.to_index_variable()` always construct new objects, so the in-place `.dims` assignment should be safe for plain `Variable`. But the issue likely involves `IndexVariable` (or other subclasses) overriding these to return `self`, which would make `.swap_dims()` mutate the original. I’ll inspect the `IndexVariable` override around the later lines indicated by grep.
+
+```bash
+nl -ba xarray/core/variable.py | sed -n '2820,2925p'
+```
+
+Need interactive. We'll now run grep for _replace.
+THOUGHT: We confirmed `IndexVariable.to_index_variable()` returns `self`, which explains how `Dataset.swap_dims()` can mutate the original object via `var.dims = ...`. Next I need to find a safe, idiomatic way in xarray to create a new variable with updated dims (e.g., using `.copy(deep=False)` or an internal `_replace(dims=...)`). I’ll search for the `_replace` method on Variable/IndexVariable to understand the best approach.
+
+```bash
+grep -RIn --line-number "def _replace" xarray/core/variable.py | head -n 50
+```
+
+THOUGHT: I’ll inspect the `Variable._replace` implementation to see if it supports replacing `dims` and whether it returns the same class (important for IndexVariable). This will guide how to modify `swap_dims` to avoid in-place mutation while preserving Index/coordinate behavior.
+
+```bash
+nl -ba xarray/core/variable.py | sed -n '940,1025p'
+```
+
+THOUGHT: Before changing code, I should also inspect `DataArray.swap_dims` because it may share the same in-place `.dims` mutation pattern and could be affected by the same `IndexVariable.to_index_variable()` returning `self`. I’ll view that method to ensure we apply a consistent, general fix.
+
+```bash
+nl -ba xarray/core/dataarray.py | sed -n '2000,2105p'
+```
+No output shown maybe large? Let's check result.
+THOUGHT: Before changing code, I should also inspect `DataArray.swap_dims` because it may share the same in-place `.dims` mutation pattern and could be affected by the same `IndexVariable.to_index_variable()` returning `self`. I’ll view that method to ensure we apply a consistent, general fix.
+
+```bash
+nl -ba xarray/core/dataarray.py | sed -n '2000,2105p'
+```
+
+THOUGHT: I need to inspect `DataArray.swap_dims` as well, because the same in-place `var.dims = ...` pattern could exist there and cause similar mutation when variables are `IndexVariable`s. Viewing the relevant section will inform whether we need to fix both Dataset and DataArray implementations (or shared helpers).
+
+```bash
+nl -ba xarray/core/dataarray.py | sed -n '2000,2125p'
+```
+
+THOUGHT: The bug is caused by `Dataset.swap_dims()` mutating `var.dims` in-place. This is unsafe when `v.to_index_variable()` returns `self` (true for `IndexVariable`), so the original Dataset can be modified via shared objects. The fix is to avoid in-place assignment and instead create a new variable with updated dims using `._replace(dims=...)`, which returns a new object of the same type. I’ll patch `xarray/core/dataset.py` accordingly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("xarray/core/dataset.py")
+text = path.read_text(encoding="utf-8")
+
+old1 = "                var = v.to_index_variable()\n                var.dims = dims\n"
+new1 = "                var = v.to_index_variable()._replace(dims=dims)\n"
+
+old2 = "                var = v.to_base_variable()\n                var.dims = dims\n                variables[k] = var\n"
+new2 = "                var = v.to_base_variable()._replace(dims=dims)\n                variables[k] = var\n"
+
+if old1 not in text:
+    raise SystemExit("Expected swap_dims index-variable block not found; aborting.")
+if old2 not in text:
+    raise SystemExit("Expected swap_dims base-variable block not found; aborting.")
+
+text = text.replace(old1, new1).replace(old2, new2)
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the issue locally using a small script (from the PR description) to confirm that after calling `swap_dims` on `ds2`, the original `ds2` no longer gets mutated. I’ll run the provided example against the modified source by executing it in-place.
+
+```bash
+python - <<'PY'
+import numpy as np
+import xarray as xr
+
+nz = 11
+ds = xr.Dataset(
+    data_vars={
+        "y": ("z", np.random.rand(nz)),
+        "lev": ("z", np.arange(nz) * 10),
+    },
+)
+print("original ds['lev'].dims:", ds["lev"].dims)
+print("swap result dims:", ds.swap_dims(z="lev")["lev"].dims)
+print("after swap, original ds['lev'].dims:", ds["lev"].dims)
+
+ds2 = (
+    ds.swap_dims(z="lev")
+    .rename_dims(lev="z")
+    .reset_index("lev")
+    .reset_coords()
+)
+print("\noriginal ds2['lev'].dims:", ds2["lev"].dims)
+_ = ds2.swap_dims(z="lev")
+print("after ds2.swap_dims, ds2['lev'].dims:", ds2["lev"].dims)
+PY
+```
+
+THOUGHT: I should confirm there are no remaining in-place `var.dims = ...` assignments inside `Dataset.swap_dims` (or nearby) that could still mutate shared `Variable`/`IndexVariable` instances. I’ll grep around the swap_dims implementation for `.dims =` to ensure the patch fully removed that mutation pattern.
+
+```bash
+grep -n "swap_dims" -n xarray/core/dataset.py && grep -n "\.dims =" xarray/core/dataset.py | head -n 50
+```
+
+THOUGHT: The grep shows there is still a `var.dims = ...` assignment elsewhere in `dataset.py` (line ~3511). I need to inspect that block to determine if it can also mutate shared variables and whether it’s related to `swap_dims` (or another method) and should be updated similarly for immutability/safety.
+
+```bash
+nl -ba xarray/core/dataset.py | sed -n '3475,3545p'
+```
+
+THOUGHT: The remaining `var.dims = ...` we saw is in `_rename_vars` and is applied to a fresh `v.copy(deep=False)`, so it shouldn’t mutate the original. The critical mutation risk was specifically in `swap_dims` where `to_index_variable()` can return `self`. Now I’ll inspect the git diff to confirm the patch is minimal and correct before final submission.
+
+```bash
+git diff
+```
+
+THOUGHT: The fix looks clean and targeted. Next I should ensure that this change doesn’t break basic usage by running a small import + simple operation sanity check (and possibly run a minimal subset of xarray functionality). Given time, I’ll at least run `python -c` to import xarray and call `Dataset.swap_dims` on a dataset with an existing coordinate index to ensure no exceptions. 
+
+```bash
+python - <<'PY'
+import numpy as np, xarray as xr
+
+ds = xr.Dataset({"a": ("x", [1,2,3])}, coords={"x": [10,11,12], "y": ("x", [0,1,2])})
+out = ds.swap_dims({"x": "y"})
+assert ds["y"].dims == ("x",)  # original unchanged
+assert out["y"].dims == ("y",)
+print("ok", out.dims, list(out.coords))
+PY
+```
+
+THOUGHT: With the reproduction fixed and sanity checks passing, I’m ready to stage the change and provide the final diff for submission as required. I’ll add all modifications and show the cached diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

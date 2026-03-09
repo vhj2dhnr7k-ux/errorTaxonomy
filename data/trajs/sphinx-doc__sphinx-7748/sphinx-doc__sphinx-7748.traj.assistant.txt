@@ -1,0 +1,477 @@
+THOUGHT: I first need to locate where `autodoc_docstring_signature` is implemented in this codebase and identify the current logic that only extracts the first signature line. I’ll search the repository for that option name and related parsing code to understand what needs changing.
+
+```bash
+cd /testbed && rg -n "autodoc_docstring_signature|docstring_signature" -S .
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use recursive `grep` to find references to `autodoc_docstring_signature` and related docstring signature parsing code. This will point me to the relevant source file(s) to modify.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "autodoc_docstring_signature|docstring_signature" .
+```
+
+THOUGHT: The implementation is in `sphinx/ext/autodoc/__init__.py` around the lines shown by grep. I need to inspect the current signature-extraction logic to see how it parses the first line of the docstring and where to extend it to capture multiple overload signatures at the start.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1040,1140p'
+```
+
+Need one command. We'll grep with sed etc. Use grep -n "add_directive_header" around.
+THOUGHT: To support overloaded signatures, I need to see how `format_signature()` is consumed when autodoc writes the directive header. If the header-writing code can accept embedded newlines or multiple signatures, we can extend `_find_signature()` to extract multiple leading signature lines and return them in a form the header renderer understands. Next step: inspect `add_directive_header()` and related formatting in `sphinx/ext/autodoc/__init__.py`.
+
+```bash
+cd /testbed && grep -n "def add_directive_header" -n sphinx/ext/autodoc/__init__.py && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1350,1550p'
+```
+
+THOUGHT: The prior view was too broad. I need to inspect the core `Documenter.add_directive_header()` implementation (where the signature string is written into the generated reST). If that function already supports multi-line signatures (e.g., splitting on `\n`), then we can extend `_find_signature()` to return multiple signatures cleanly. Next I’ll view just the section around the base `add_directive_header` at ~line 441.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '410,520p'
+```
+
+THOUGHT: `add_directive_header()` already supports multiple signatures by splitting `sig` on newlines, which is ideal for overloaded methods. Therefore the fix should be in `DocstringSignatureMixin._find_signature()`: instead of matching only the very first docstring line, it should collect *all consecutive leading lines* that match the signature regex for the same target name, strip them from the docstring, and return a newline-joined signature string so autodoc renders each overload on its own line. Next I’ll locate `py_ext_sig_re` to understand exactly what constitutes a “signature line”.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "py_ext_sig_re" sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: I need to inspect the regex `py_ext_sig_re` near the top of the file to ensure multi-line extraction uses the same criteria and to understand how to handle return annotations and module/class prefixes. I’ll view the definition and any nearby helper code.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '30,90p'
+```
+
+THOUGHT: Before changing the signature parsing logic, I want to inspect the existing test target module used for `autodoc_docstring_signature` to understand the current docstring format assumptions and ensure the new multi-signature behavior remains compatible with existing single-signature cases.
+
+```bash
+cd /testbed && sed -n '1,200p' tests/roots/test-ext-autodoc/target/docstring_signature.py
+```
+
+Need to use one command. We'll grep for _find_signature.
+THOUGHT: Before changing the return type or behavior of `_find_signature()`, I need to see all places it’s used so I can update them consistently (including the strip-signature mixin). I’ll search for `_find_signature(` call sites across the autodoc extension.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "_find_signature" sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: I’m about to change `_find_signature()`’s return value/semantics to support multiple overloaded signatures, and I must also update any classes that use `DocstringStripSignatureMixin` (which currently expects `(args, retann)`). First I’ll locate where `DocstringStripSignatureMixin` is used/inherited so I can adjust those interactions safely.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "DocstringStripSignatureMixin" sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: To implement multi-signature extraction correctly, I need to see how `format_signature()`’s return value flows into `add_directive_header()` during generation. In particular, I want to confirm whether `sig` passed to `add_directive_header()` is exactly the string returned by `format_signature()` and whether it’s safe for that string to contain newlines (it appears so). I’ll inspect the `Documenter.generate()` implementation around where it calls `format_signature()` and `add_directive_header()`.
+
+```bash
+cd /testbed && grep -n "def generate" -n sphinx/ext/autodoc/__init__.py | head -n 20 && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '520,700p'
+```
+
+THOUGHT: The earlier snippet didn’t reach the `generate()` method body where the directive header is produced. I need to view around the first `generate()` definition (~line 761) to confirm how `sig` is constructed and passed into `add_directive_header()`, ensuring multi-line signatures will be rendered correctly once `_find_signature()` returns a newline-joined string.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '740,860p'
+```
+
+THOUGHT: Before altering `DocstringStripSignatureMixin`, I need to see how `AttributeDocumenter` and `PropertyDocumenter` use signatures/return annotations, to avoid breaking any behavior that depends on `self.retann`. I’ll inspect the relevant section of `sphinx/ext/autodoc/__init__.py` around where these documenters are defined.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1620,1820p'
+```
+
+THOUGHT: `add_directive_header()` already supports multiple signatures separated by newlines, so the fix should focus on docstring parsing and signature formatting. I will update `DocstringSignatureMixin` so `_find_signature()` extracts *all consecutive leading signature lines* from the docstring (for SWIG-style overloaded methods), strips them all from the docstring, and then `format_signature()` returns a newline-joined set of formatted signatures (reusing the existing signature formatting pipeline so Sphinx events still apply). I’ll also update `DocstringStripSignatureMixin` to strip multiple signature lines correctly.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import pathlib
+
+path = pathlib.Path("sphinx/ext/autodoc/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+old_find = """    def _find_signature(self, encoding: str = None) -> Tuple[str, str]:
+        if encoding is not None:
+            warnings.warn("The 'encoding' argument to autodoc.%s._find_signature() is "
+                          "deprecated." % self.__class__.__name__,
+                          RemovedInSphinx40Warning, stacklevel=2)
+        docstrings = self.get_doc()
+        self._new_docstrings = docstrings[:]
+        result = None
+        for i, doclines in enumerate(docstrings):
+            # no lines in docstring, no match
+            if not doclines:
+                continue
+            # match first line of docstring against signature RE
+            match = py_ext_sig_re.match(doclines[0])
+            if not match:
+                continue
+            exmod, path, base, args, retann = match.groups()
+            # the base name must match ours
+            valid_names = [self.objpath[-1]]  # type: ignore
+            if isinstance(self, ClassDocumenter):
+                valid_names.append('__init__')
+                if hasattr(self.object, '__mro__'):
+                    valid_names.extend(cls.__name__ for cls in self.object.__mro__)
+            if base not in valid_names:
+                continue
+            # re-prepare docstring to ignore more leading indentation
+            tab_width = self.directive.state.document.settings.tab_width  # type: ignore
+            self._new_docstrings[i] = prepare_docstring('\\n'.join(doclines[1:]),
+                                                        tabsize=tab_width)
+            result = args, retann
+            # don't look any further
+            break
+        return result
+"""
+
+new_find = """    def _find_signature(self, encoding: str = None) -> List[Tuple[str, str]]:
+        if encoding is not None:
+            warnings.warn("The 'encoding' argument to autodoc.%s._find_signature() is "
+                          "deprecated." % self.__class__.__name__,
+                          RemovedInSphinx40Warning, stacklevel=2)
+        docstrings = self.get_doc()
+        self._new_docstrings = docstrings[:]
+
+        # The base name must match ours
+        valid_names = [self.objpath[-1]]  # type: ignore
+        if isinstance(self, ClassDocumenter):
+            valid_names.append('__init__')
+            if hasattr(self.object, '__mro__'):
+                valid_names.extend(cls.__name__ for cls in self.object.__mro__)
+
+        for i, doclines in enumerate(docstrings):
+            # no lines in docstring, no match
+            if not doclines:
+                continue
+
+            signatures: List[Tuple[str, str]] = []
+            pos = 0
+            while pos < len(doclines):
+                match = py_ext_sig_re.match(doclines[pos])
+                if not match:
+                    break
+
+                exmod, path, base, args, retann = match.groups()
+                if base not in valid_names:
+                    if pos == 0:
+                        signatures.clear()  # not a signature for this object
+                    break
+
+                signatures.append((args, retann))
+                pos += 1
+
+            if signatures:
+                # re-prepare docstring to ignore more leading indentation
+                tab_width = self.directive.state.document.settings.tab_width  # type: ignore
+                self._new_docstrings[i] = prepare_docstring('\\n'.join(doclines[pos:]),
+                                                            tabsize=tab_width)
+                return signatures
+
+        return []
+"""
+
+if old_find not in text:
+    raise SystemExit("Expected _find_signature() block not found; aborting to avoid corrupt edit.")
+text = text.replace(old_find, new_find)
+
+old_fmt = """    def format_signature(self, **kwargs: Any) -> str:
+        if self.args is None and self.env.config.autodoc_docstring_signature:  # type: ignore
+            # only act if a signature is not explicitly given already, and if
+            # the feature is enabled
+            result = self._find_signature()
+            if result is not None:
+                self.args, self.retann = result
+        return super().format_signature(**kwargs)  # type: ignore
+"""
+
+new_fmt = """    def format_signature(self, **kwargs: Any) -> str:
+        if self.args is None and self.env.config.autodoc_docstring_signature:  # type: ignore
+            # only act if a signature is not explicitly given already, and if
+            # the feature is enabled
+            signatures = self._find_signature()
+            if signatures:
+                if len(signatures) == 1:
+                    self.args, self.retann = signatures[0]
+                    return super().format_signature(**kwargs)  # type: ignore
+                else:
+                    orig_args, orig_retann = self.args, self.retann
+                    try:
+                        sigs = []
+                        for args, retann in signatures:
+                            self.args, self.retann = args, retann
+                            sigs.append(super().format_signature(**kwargs))  # type: ignore
+                        return "\\n".join(sigs)
+                    finally:
+                        self.args, self.retann = orig_args, orig_retann
+
+        return super().format_signature(**kwargs)  # type: ignore
+"""
+if old_fmt not in text:
+    raise SystemExit("Expected DocstringSignatureMixin.format_signature() block not found.")
+text = text.replace(old_fmt, new_fmt)
+
+old_strip = """    def format_signature(self, **kwargs: Any) -> str:
+        if self.args is None and self.env.config.autodoc_docstring_signature:  # type: ignore
+            # only act if a signature is not explicitly given already, and if
+            # the feature is enabled
+            result = self._find_signature()
+            if result is not None:
+                # Discarding _args is a only difference with
+                # DocstringSignatureMixin.format_signature.
+                # Documenter.format_signature use self.args value to format.
+                _args, self.retann = result
+        return super().format_signature(**kwargs)
+"""
+
+new_strip = """    def format_signature(self, **kwargs: Any) -> str:
+        if self.args is None and self.env.config.autodoc_docstring_signature:  # type: ignore
+            # only act if a signature is not explicitly given already, and if
+            # the feature is enabled
+            signatures = self._find_signature()
+            if signatures:
+                # Discarding _args is a only difference with
+                # DocstringSignatureMixin.format_signature.
+                # Documenter.format_signature use self.args value to format.
+                _args, self.retann = signatures[0]
+        return super().format_signature(**kwargs)
+"""
+if old_strip not in text:
+    raise SystemExit("Expected DocstringStripSignatureMixin.format_signature() block not found.")
+text = text.replace(old_strip, new_strip)
+
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I changed `_find_signature()` to return a list of `(args, retann)` pairs and updated the two `format_signature()` implementations accordingly. Next I need to ensure the file already imports the `List` type used in annotations and that there are no syntax/type errors introduced. I’ll quickly check the relevant import line(s) and run a syntax compile of the modified file.
+
+```bash
+cd /testbed && python - <<'PY'
+import pathlib, re
+p = pathlib.Path("sphinx/ext/autodoc/__init__.py")
+t = p.read_text(encoding="utf-8")
+m = re.search(r"^from typing import (.*)$", t, re.M)
+print("typing import:", m.group(1) if m else "NOT FOUND")
+import py_compile
+py_compile.compile(str(p), doraise=True)
+print("compile: OK")
+PY
+```
+
+THOUGHT: I’ve updated the core implementation; now I should verify I didn’t break existing behavior by running the existing autodoc docstring signature tests. This will also sanity-check that the new list-returning `_find_signature()` integrates cleanly with the rest of autodoc.
+
+```bash
+cd /testbed && python -m pytest -q tests/test_ext_autodoc_configs.py::test_autodoc_docstring_signature tests/test_ext_autodoc_configs.py::test_autoclass_content_and_docstring_signature_class tests/test_ext_autodoc_configs.py::test_autoclass_content_and_docstring_signature_init tests/test_ext_autodoc_configs.py::test_autoclass_content_and_docstring_signature_both
+```
+
+THOUGHT: The core change is in parsing and formatting; now I should validate the intended new behavior with a minimal Sphinx project that documents a SWIG-like overloaded method docstring (multiple signature lines at the top). I’ll create a temporary Sphinx project, run a text build, and inspect the output to ensure both signatures appear in the directive header (Sphinx renders one signature per line when `sig` contains newlines).
+
+```bash
+cd /testbed && python - <<'PY'
+import os, tempfile, textwrap, subprocess, pathlib, sys
+
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="sphinx-overload-"))
+(src, moddir) = (tmp / "src", tmp / "pkg")
+src.mkdir()
+moddir.mkdir()
+(moddir / "__init__.py").write_text("", encoding="utf-8")
+
+(moddir / "m.py").write_text(textwrap.dedent('''
+class X:
+    def f(self, *args, **kwargs):
+        """f(int a) -> int
+f(str a) -> str
+
+Overloaded method.
+"""
+        raise NotImplementedError
+''').lstrip(), encoding="utf-8")
+
+(src / "conf.py").write_text(textwrap.dedent(f'''
+import os, sys
+sys.path.insert(0, {str(tmp)!r})
+extensions = ['sphinx.ext.autodoc']
+master_doc = 'index'
+project = 'p'
+autodoc_docstring_signature = True
+''').lstrip(), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent('''
+Index
+=====
+
+.. automodule:: pkg.m
+   :members:
+''').lstrip(), encoding="utf-8")
+
+out = tmp / "out"
+doctree = tmp / "doctree"
+cmd = ["sphinx-build", "-q", "-b", "text", str(src), str(out), "-d", str(doctree)]
+subprocess.check_call(cmd, cwd=str(tmp))
+
+text_out = (out / "index.txt").read_text(encoding="utf-8")
+print(text_out)
+PY
+```
+
+THOUGHT: The text builder output doesn’t include the directive signature lines, so it’s not a good way to verify whether both overload signatures were recognized. I’ll rebuild the same minimal project using the `pseudoxml` builder, which shows the parsed doctree including the `desc_signature` nodes. Then I’ll print only the lines containing `f(` or `->` to confirm both signatures are present.
+
+```bash
+cd /testbed && python - <<'PY'
+import tempfile, textwrap, subprocess, pathlib, re
+
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="sphinx-overload-"))
+(src, modroot) = (tmp / "src", tmp / "pkg")
+src.mkdir()
+modroot.mkdir()
+(modroot / "__init__.py").write_text("", encoding="utf-8")
+
+(modroot / "m.py").write_text(textwrap.dedent('''
+class X:
+    def f(self, *args, **kwargs):
+        """f(int a) -> int
+f(str a) -> str
+
+Overloaded method.
+"""
+        raise NotImplementedError
+''').lstrip(), encoding="utf-8")
+
+(src / "conf.py").write_text(textwrap.dedent(f'''
+import sys
+sys.path.insert(0, {str(tmp)!r})
+extensions = ['sphinx.ext.autodoc']
+master_doc = 'index'
+project = 'p'
+autodoc_docstring_signature = True
+''').lstrip(), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent('''
+.. automodule:: pkg.m
+   :members:
+''').lstrip(), encoding="utf-8")
+
+out = tmp / "out"
+doctree = tmp / "doctree"
+subprocess.check_call(["sphinx-build", "-q", "-b", "pseudoxml", str(src), str(out), "-d", str(doctree)])
+
+p = (out / "index.pseudoxml")
+data = p.read_text(encoding="utf-8").splitlines()
+hits = [ln for ln in data if re.search(r"\\bf\\(|->", ln)]
+print("\n".join(hits[:120]))
+PY
+```
+
+THOUGHT: My verification script failed due to an invalid regex pattern (I mistakenly used an unterminated group). I’ll rerun the same minimal Sphinx build using the `pseudoxml` builder, but this time I’ll search the output for simple substrings (`"f("` and `"->"`) to confirm both overload signature lines are present in the doctree.
+
+```bash
+cd /testbed && python - <<'PY'
+import tempfile, textwrap, subprocess, pathlib
+
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="sphinx-overload-"))
+(src, modroot) = (tmp / "src", tmp / "pkg")
+src.mkdir()
+modroot.mkdir()
+(modroot / "__init__.py").write_text("", encoding="utf-8")
+
+(modroot / "m.py").write_text(textwrap.dedent('''
+class X:
+    def f(self, *args, **kwargs):
+        """f(int a) -> int
+f(str a) -> str
+
+Overloaded method.
+"""
+        raise NotImplementedError
+''').lstrip(), encoding="utf-8")
+
+(src / "conf.py").write_text(textwrap.dedent(f'''
+import sys
+sys.path.insert(0, {str(tmp)!r})
+extensions = ['sphinx.ext.autodoc']
+master_doc = 'index'
+project = 'p'
+autodoc_docstring_signature = True
+''').lstrip(), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent('''
+.. automodule:: pkg.m
+   :members:
+''').lstrip(), encoding="utf-8")
+
+out = tmp / "out"
+doctree = tmp / "doctree"
+subprocess.check_call(["sphinx-build", "-q", "-b", "pseudoxml", str(src), str(out), "-d", str(doctree)])
+
+data = (out / "index.pseudoxml").read_text(encoding="utf-8").splitlines()
+hits = [ln for ln in data if ("f(" in ln or "->" in ln)]
+print("\n".join(hits[:200]))
+PY
+```
+
+THOUGHT: The pseudoxml output didn’t contain simple `f(` / `->` substrings, likely due to how nodes are represented. To confirm the overload signatures are present, I’ll print a small window of the pseudoxml output around any occurrences of the function name `f` (or `desc_signature`) so we can visually verify both signatures were emitted.
+
+```bash
+cd /testbed && python - <<'PY'
+import tempfile, textwrap, subprocess, pathlib
+
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="sphinx-overload-"))
+(src, modroot) = (tmp / "src", tmp / "pkg")
+src.mkdir()
+modroot.mkdir()
+(modroot / "__init__.py").write_text("", encoding="utf-8")
+
+(modroot / "m.py").write_text(textwrap.dedent('''
+class X:
+    def f(self, *args, **kwargs):
+        """f(int a) -> int
+f(str a) -> str
+
+Overloaded method.
+"""
+        raise NotImplementedError
+''').lstrip(), encoding="utf-8")
+
+(src / "conf.py").write_text(textwrap.dedent(f'''
+import sys
+sys.path.insert(0, {str(tmp)!r})
+extensions = ['sphinx.ext.autodoc']
+master_doc = 'index'
+project = 'p'
+autodoc_docstring_signature = True
+''').lstrip(), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent('''
+.. automodule:: pkg.m
+   :members:
+''').lstrip(), encoding="utf-8")
+
+out = tmp / "out"
+doctree = tmp / "doctree"
+subprocess.check_call(["sphinx-build", "-q", "-b", "pseudoxml", str(src), str(out), "-d", str(doctree)])
+
+lines = (out / "index.pseudoxml").read_text(encoding="utf-8").splitlines()
+# find any line mentioning 'f' or signatures/description nodes
+needles = ("desc_signature", "desc ", "f", "X", "pkg.m")
+idxs = [i for i, ln in enumerate(lines) if any(n in ln for n in needles)]
+if not idxs:
+    print("No matches; showing first 200 lines:")
+    print("\n".join(lines[:200]))
+else:
+    # show a few windows around first matches
+    shown = set()
+    for i in idxs[:5]:
+        start = max(0, i-20); end = min(len(lines), i+40)
+        if (start, end) in shown: 
+            continue
+        shown.add((start, end))
+        print(f"\n--- window around line {i+1} ---")
+        print("\n".join(f"{j+1:04d}: {lines[j]}" for j in range(start, end)))
+PY
+```
+
+THOUGHT: The implementation and targeted tests are passing. Now I should stage the changes and show the final diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

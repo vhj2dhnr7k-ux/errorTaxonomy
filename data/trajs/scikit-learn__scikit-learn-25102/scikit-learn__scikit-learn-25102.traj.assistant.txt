@@ -1,0 +1,1153 @@
+THOUGHT: I need to inspect the repository structure to locate where pandas output wrapping (`set_output` / `_SetOutputMixin`) is implemented so I can modify it to optionally preserve input dtypes. First step is to list files and directories.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command had a corrupted flag character, causing an invalid option error. I’ll rerun with the standard ASCII `-la` flags to correctly list the repository contents.
+
+```bash
+ls -la
+```
+
+THOUGHT: I now need to locate the implementation of `set_output` and the pandas wrapping logic (`_SetOutputMixin`, `_wrap_in_pandas_container`, etc.) inside the sklearn source tree so I can add optional dtype preservation there. I’ll search the codebase for `_SetOutputMixin`.
+
+```bash
+grep -RIn "_SetOutputMixin" -n sklearn | head
+```
+
+THOUGHT: The dtype preservation feature likely belongs in `sklearn/utils/_set_output.py`, where wrapping into pandas containers is implemented. I’ll open the relevant portion of that file to understand how `_wrap_in_pandas_container` currently works and where to thread through original input dtypes.
+
+```bash
+sed -n '1,260p' sklearn/utils/_set_output.py
+```
+
+Need view rest for set_output config etc.
+THOUGHT: I need to see the remainder of `_set_output.py`, especially how `_safe_set_output` and any helper functions might pass configuration into wrapping. This will clarify how to extend configuration (e.g., add a dtype-preservation option) in a way consistent with existing patterns.
+
+```bash
+sed -n '260,520p' sklearn/utils/_set_output.py
+```
+
+Need commands. We'll inspect config.
+THOUGHT: To add an option for dtype preservation in `set_output`, I need to see how global and estimator-level output configuration is represented in `sklearn/_config.py` and consumed by `_get_output_config`. I’ll inspect the config module to understand the existing schema and how best to extend it without breaking current behavior.
+
+```bash
+sed -n '1,240p' sklearn/_config.py
+```
+
+Need one command. We'll inspect docs.
+THOUGHT: To implement dtype preservation in a way consistent with the existing API, I need to see how `set_output` is currently documented/used across the codebase, and whether there’s any existing convention for extra options (e.g., `sparse`, `dtype`, etc.). I’ll grep for `set_output(` usages to infer expected signature patterns and avoid introducing an incompatible API.
+
+```bash
+grep -RIn "set_output(" -n sklearn | head -n 40
+```
+
+THOUGHT: To thread a new `preserve_dtypes` option through `set_output`, I need to check how meta-estimators such as `ColumnTransformer` and special cases like `FunctionTransformer` override `set_output`, so I can update their signatures and propagation to child transformers consistently. I’ll inspect the relevant section of `sklearn/compose/_column_transformer.py`.
+
+```bash
+sed -n '240,340p' sklearn/compose/_column_transformer.py
+```
+
+Need single command now. We'll inspect function transformer.
+Let's run sed to view part of sklearn/preprocessing/_function_transformer.py.
+THOUGHT: I need to inspect other estimators that override `set_output` (notably `FunctionTransformer`) to ensure any new keyword parameter for dtype preservation is accepted and propagated correctly; otherwise, adding it only to `_SetOutputMixin` could cause `TypeError` for overridden methods.
+
+```bash
+sed -n '280,380p' sklearn/preprocessing/_function_transformer.py
+```
+
+Need run grep for "transform_output" or keys check.
+THOUGHT: Before changing the global configuration schema (e.g., adding a new `transform_output_preserve_dtypes` flag), I need to check whether the codebase/tests assert an exact set of keys returned by `get_config()`. If they do, adding a new key could break existing behavior. I’ll search for places that compare `get_config()` or `_global_config` keys.
+
+```bash
+grep -RIn "get_config().*keys\|_global_config.*keys\|get_config()\s*==\s*{" -n sklearn | head -n 50
+```
+
+THOUGHT: I need to find all estimators that override `set_output` so I can update their signatures to accept and propagate the new `preserve_dtypes` option, preventing `TypeError` and ensuring consistent behavior in meta-estimators like `Pipeline`/`FeatureUnion`. I’ll search for `def set_output` definitions across sklearn.
+
+```bash
+grep -RIn "def set_output" -n sklearn | head -n 50
+```
+
+THOUGHT: `Pipeline` and related composition utilities propagate `set_output` to their steps, so they must be updated to accept any new keyword option and pass it through `_safe_set_output` (or equivalent). I’ll inspect the relevant sections of `sklearn/pipeline.py` where `set_output` is defined.
+
+```bash
+sed -n '120,220p' sklearn/pipeline.py
+```
+
+THOUGHT: Before changing the internal representation of `_sklearn_output_config` (e.g., from a string to a dict to store `preserve_dtypes`), I must check existing tests/usages that might assert on that attribute directly. Even though I won’t edit tests, reading them tells me what invariants I must keep for backward compatibility.
+
+```bash
+sed -n '1,260p' sklearn/utils/tests/test_set_output.py
+```
+
+THOUGHT: Implement dtype preservation as an optional `set_output` configuration without changing global config keys (tests likely assert exact config dict). To stay backward compatible, `_sklearn_output_config["transform"]` must still accept the existing string values, while also supporting a dict that includes `preserve_dtypes`. Then, when wrapping to pandas, if `preserve_dtypes=True` and the original input is a pandas DataFrame and output columns map back to input columns, apply `DataFrame.astype(..., errors="ignore")` to restore dtypes. Finally, propagate the new keyword through `_safe_set_output`, `Pipeline`, `ColumnTransformer`, and `FunctionTransformer` to avoid `TypeError` and ensure meta-estimators forward the option.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sklearn/utils/_set_output.py
+@@
+ def _wrap_in_pandas_container(
+     data_to_wrap,
+     *,
+     columns,
+     index=None,
++    dtypes=None,
+ ):
+     """Create a Pandas DataFrame.
+ 
+     If `data_to_wrap` is a DataFrame, then the `columns` and `index` will be changed
+     inplace. If `data_to_wrap` is a ndarray, then a new DataFrame is created with
+@@
+     index : array-like, default=None
+         Index for data.
+ 
++    dtypes : dict or None, default=None
++        Optional dtype mapping to apply to the output DataFrame. When provided,
++        `DataFrame.astype(..., errors="ignore")` is used to avoid raising when
++        dtype conversion is not possible.
++
+     Returns
+     -------
+     dataframe : DataFrame
+         Container with column names or unchanged `output`.
+     """
+@@
+     pd = check_pandas_support("Setting output container to 'pandas'")
+ 
+     if isinstance(data_to_wrap, pd.DataFrame):
+         if columns is not None:
+             data_to_wrap.columns = columns
+         if index is not None:
+             data_to_wrap.index = index
+-        return data_to_wrap
++        output = data_to_wrap
++    else:
++        output = pd.DataFrame(data_to_wrap, index=index, columns=columns)
+ 
+-    return pd.DataFrame(data_to_wrap, index=index, columns=columns)
++    if dtypes is not None:
++        # Only try to cast columns that exist in the output container.
++        dtypes = {col: dtype for col, dtype in dtypes.items() if col in output.columns}
++        if dtypes:
++            output = output.astype(dtypes, errors="ignore")
++
++    return output
+ 
+ 
+ def _get_output_config(method, estimator=None):
+     """Get output config based on estimator and global configuration.
+@@
+     config : dict
+         Dictionary with keys:
+ 
+         - "dense": specifies the dense container for `method`. This can be
+           `"default"` or `"pandas"`.
++        - "preserve_dtypes": specifies whether the output should attempt to
++          preserve the dtypes of the original pandas input when wrapping.
+     """
+     est_sklearn_output_config = getattr(estimator, "_sklearn_output_config", {})
+     if method in est_sklearn_output_config:
+-        dense_config = est_sklearn_output_config[method]
++        method_config = est_sklearn_output_config[method]
+     else:
+-        dense_config = get_config()[f"{method}_output"]
++        method_config = get_config()[f"{method}_output"]
++
++    if isinstance(method_config, dict):
++        dense_config = method_config.get("dense", "default")
++        preserve_dtypes = method_config.get("preserve_dtypes", False)
++    else:
++        dense_config = method_config
++        preserve_dtypes = False
+ 
+     if dense_config not in {"default", "pandas"}:
+         raise ValueError(
+             f"output config must be 'default' or 'pandas' got {dense_config}"
+         )
+ 
+-    return {"dense": dense_config}
++    return {"dense": dense_config, "preserve_dtypes": preserve_dtypes}
+ 
+ 
+ def _wrap_data_with_container(method, data_to_wrap, original_input, estimator):
+     """Wrap output with container based on an estimator's or global config.
+@@
+     if output_config["dense"] == "default" or not _auto_wrap_is_configured(estimator):
+         return data_to_wrap
+ 
++    # If enabled, preserve dtypes from the original pandas input when possible.
++    # This is best-effort: we only attempt dtype preservation when output feature
++    # names map back to columns in the original input.
++    dtypes = None
++    if output_config.get("preserve_dtypes", False) and hasattr(original_input, "dtypes"):
++        try:
++            columns_out = estimator.get_feature_names_out()
++        except Exception:
++            columns_out = None
++
++        if columns_out is not None:
++            try:
++                # `original_input.dtypes` is a Series indexed by column names.
++                dtypes = original_input.dtypes.loc[list(columns_out)].to_dict()
++            except Exception:
++                dtypes = None
++
+     # dense_config == "pandas"
+     return _wrap_in_pandas_container(
+         data_to_wrap=data_to_wrap,
+         index=getattr(original_input, "index", None),
+         columns=estimator.get_feature_names_out,
++        dtypes=dtypes,
+     )
+@@
+ class _SetOutputMixin:
+@@
+     @available_if(_auto_wrap_is_configured)
+-    def set_output(self, *, transform=None):
++    def set_output(self, *, transform=None, preserve_dtypes=None):
+         """Set output container.
+@@
+         Parameters
+         ----------
+         transform : {"default", "pandas"}, default=None
+             Configure output of `transform` and `fit_transform`.
+@@
+             - `None`: Transform configuration is unchanged
+ 
++        preserve_dtypes : bool, default=None
++            When `transform="pandas"`, attempt to preserve dtypes from the
++            original pandas input in the output DataFrame when the output
++            feature names map back to input column names. If `None`, this
++            configuration is unchanged.
++
+         Returns
+         -------
+         self : estimator instance
+             Estimator instance.
+         """
+-        if transform is None:
++        if transform is None and preserve_dtypes is None:
+             return self
+ 
+         if not hasattr(self, "_sklearn_output_config"):
+             self._sklearn_output_config = {}
+ 
+-        self._sklearn_output_config["transform"] = transform
++        existing = self._sklearn_output_config.get("transform", None)
++        if existing is None:
++            existing_dense = get_config()["transform_output"]
++            existing_preserve = False
++        elif isinstance(existing, dict):
++            existing_dense = existing.get("dense", get_config()["transform_output"])
++            existing_preserve = existing.get("preserve_dtypes", False)
++        else:
++            existing_dense = existing
++            existing_preserve = False
++
++        if transform is None:
++            transform = existing_dense
++        if preserve_dtypes is None:
++            preserve_dtypes = existing_preserve
++
++        if preserve_dtypes:
++            self._sklearn_output_config["transform"] = {
++                "dense": transform,
++                "preserve_dtypes": True,
++            }
++        else:
++            # Keep the historical representation (string) when dtype preservation
++            # is disabled, for backward compatibility.
++            self._sklearn_output_config["transform"] = transform
+         return self
+ 
+ 
+-def _safe_set_output(estimator, *, transform=None):
++def _safe_set_output(estimator, *, transform=None, preserve_dtypes=None):
+     """Safely call estimator.set_output and error if it not available.
+@@
+     transform : {"default", "pandas"}, default=None
+         Configure output of the following estimator's methods:
+@@
+         If `None`, this operation is a no-op.
+ 
++    preserve_dtypes : bool, default=None
++        If True and `transform="pandas"`, attempt to preserve dtypes from the
++        original pandas input in the output DataFrame. If `None`, this
++        operation does not change the existing configuration.
++
+     Returns
+     -------
+     estimator : estimator instance
+         Estimator instance.
+     """
+     set_output_for_transform = (
+         hasattr(estimator, "transform")
+         or hasattr(estimator, "fit_transform")
+-        and transform is not None
++        and (transform is not None or preserve_dtypes is not None)
+     )
+     if not set_output_for_transform:
+         # If estimator can not transform, then `set_output` does not need to be
+         # called.
+         return
+ 
+     if not hasattr(estimator, "set_output"):
+         raise ValueError(
+             f"Unable to configure output for {estimator} because `set_output` "
+             "is not available."
+         )
+-    return estimator.set_output(transform=transform)
++    return estimator.set_output(transform=transform, preserve_dtypes=preserve_dtypes)
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t provide `apply_patch`, so I’ll update `sklearn/utils/_set_output.py` by rewriting specific function blocks using a small Python script with regex-based substitutions. This will implement the new `preserve_dtypes` option end-to-end in the output-wrapping utilities: add an optional `dtypes` argument to `_wrap_in_pandas_container`, extend `_get_output_config` to carry `preserve_dtypes`, compute a dtype mapping in `_wrap_data_with_container` when requested, extend `_SetOutputMixin.set_output` to accept `preserve_dtypes`, and update `_safe_set_output` to forward it.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+path = Path("sklearn/utils/_set_output.py")
+text = path.read_text(encoding="utf-8")
+
+new_wrap = r'''def _wrap_in_pandas_container(
+    data_to_wrap,
+    *,
+    columns,
+    index=None,
+    dtypes=None,
+):
+    """Create a Pandas DataFrame.
+
+    If `data_to_wrap` is a DataFrame, then the `columns` and `index` will be changed
+    inplace. If `data_to_wrap` is a ndarray, then a new DataFrame is created with
+    `columns` and `index`.
+
+    Parameters
+    ----------
+    data_to_wrap : {ndarray, dataframe}
+        Data to be wrapped as pandas dataframe.
+
+    columns : callable, ndarray, or None
+        The column names or a callable that returns the column names. The
+        callable is useful if the column names require some computation.
+        If `columns` is a callable that raises an error, `columns` will have
+        the same semantics as `None`. If `None` and `data_to_wrap` is already a
+        dataframe, then the column names are not changed. If `None` and
+        `data_to_wrap` is **not** a dataframe, then columns are
+        `range(n_features)`.
+
+    index : array-like, default=None
+        Index for data.
+
+    dtypes : dict or None, default=None
+        Optional dtype mapping to apply to the output DataFrame. When provided,
+        `DataFrame.astype(..., errors="ignore")` is used to avoid raising when
+        dtype conversion is not possible.
+
+    Returns
+    -------
+    dataframe : DataFrame
+        Container with column names or unchanged `output`.
+    """
+    if issparse(data_to_wrap):
+        raise ValueError("Pandas output does not support sparse data.")
+
+    if callable(columns):
+        try:
+            columns = columns()
+        except Exception:
+            columns = None
+
+    pd = check_pandas_support("Setting output container to 'pandas'")
+
+    if isinstance(data_to_wrap, pd.DataFrame):
+        if columns is not None:
+            data_to_wrap.columns = columns
+        if index is not None:
+            data_to_wrap.index = index
+        output = data_to_wrap
+    else:
+        output = pd.DataFrame(data_to_wrap, index=index, columns=columns)
+
+    if dtypes is not None:
+        # Only try to cast columns that exist in the output container.
+        dtypes = {col: dtype for col, dtype in dtypes.items() if col in output.columns}
+        if dtypes:
+            output = output.astype(dtypes, errors="ignore")
+
+    return output
+
+
+'''
+
+new_get_output_config = r'''def _get_output_config(method, estimator=None):
+    """Get output config based on estimator and global configuration.
+
+    Parameters
+    ----------
+    method : {"transform"}
+        Estimator's method for which the output container is looked up.
+
+    estimator : estimator instance or None
+        Estimator to get the output configuration from. If `None`, check global
+        configuration is used.
+
+    Returns
+    -------
+    config : dict
+        Dictionary with keys:
+
+        - "dense": specifies the dense container for `method`. This can be
+          `"default"` or `"pandas"`.
+        - "preserve_dtypes": specifies whether the output should attempt to
+          preserve the dtypes of the original pandas input when wrapping.
+    """
+    est_sklearn_output_config = getattr(estimator, "_sklearn_output_config", {})
+    if method in est_sklearn_output_config:
+        method_config = est_sklearn_output_config[method]
+    else:
+        method_config = get_config()[f"{method}_output"]
+
+    if isinstance(method_config, dict):
+        dense_config = method_config.get("dense", "default")
+        preserve_dtypes = method_config.get("preserve_dtypes", False)
+    else:
+        dense_config = method_config
+        preserve_dtypes = False
+
+    if dense_config not in {"default", "pandas"}:
+        raise ValueError(
+            f"output config must be 'default' or 'pandas' got {dense_config}"
+        )
+
+    return {"dense": dense_config, "preserve_dtypes": preserve_dtypes}
+
+
+'''
+
+new_wrap_data = r'''def _wrap_data_with_container(method, data_to_wrap, original_input, estimator):
+    """Wrap output with container based on an estimator's or global config.
+
+    Parameters
+    ----------
+    method : {"transform"}
+        Estimator's method to get container output for.
+
+    data_to_wrap : {ndarray, dataframe}
+        Data to wrap with container.
+
+    original_input : {ndarray, dataframe}
+        Original input of function.
+
+    estimator : estimator instance
+        Estimator with to get the output configuration from.
+
+    Returns
+    -------
+    output : {ndarray, dataframe}
+        If the output config is "default" or the estimator is not configured
+        for wrapping return `data_to_wrap` unchanged.
+        If the output config is "pandas", return `data_to_wrap` as a pandas
+        DataFrame.
+    """
+    output_config = _get_output_config(method, estimator)
+
+    if output_config["dense"] == "default" or not _auto_wrap_is_configured(estimator):
+        return data_to_wrap
+
+    # If enabled, preserve dtypes from the original pandas input when possible.
+    # This is best-effort: we only attempt dtype preservation when output feature
+    # names map back to columns in the original input.
+    dtypes = None
+    if output_config.get("preserve_dtypes", False) and hasattr(original_input, "dtypes"):
+        try:
+            columns_out = estimator.get_feature_names_out()
+        except Exception:
+            columns_out = None
+
+        if columns_out is not None:
+            try:
+                dtypes = original_input.dtypes.loc[list(columns_out)].to_dict()
+            except Exception:
+                dtypes = None
+
+    # dense_config == "pandas"
+    return _wrap_in_pandas_container(
+        data_to_wrap=data_to_wrap,
+        index=getattr(original_input, "index", None),
+        columns=estimator.get_feature_names_out,
+        dtypes=dtypes,
+    )
+
+
+'''
+
+new_set_output_method = r'''    @available_if(_auto_wrap_is_configured)
+    def set_output(self, *, transform=None, preserve_dtypes=None):
+        """Set output container.
+
+        See :ref:`sphx_glr_auto_examples_miscellaneous_plot_set_output.py`
+        for an example on how to use the API.
+
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of `transform` and `fit_transform`.
+
+            - `"default"`: Default output format of a transformer
+            - `"pandas"`: DataFrame output
+            - `None`: Transform configuration is unchanged
+
+        preserve_dtypes : bool, default=None
+            When `transform="pandas"`, attempt to preserve dtypes from the
+            original pandas input in the output DataFrame when the output
+            feature names map back to input column names. If `None`, this
+            configuration is unchanged.
+
+        Returns
+        -------
+        self : estimator instance
+            Estimator instance.
+        """
+        if transform is None and preserve_dtypes is None:
+            return self
+
+        if not hasattr(self, "_sklearn_output_config"):
+            self._sklearn_output_config = {}
+
+        existing = self._sklearn_output_config.get("transform", None)
+        if existing is None:
+            existing_dense = get_config()["transform_output"]
+            existing_preserve = False
+        elif isinstance(existing, dict):
+            existing_dense = existing.get("dense", get_config()["transform_output"])
+            existing_preserve = existing.get("preserve_dtypes", False)
+        else:
+            existing_dense = existing
+            existing_preserve = False
+
+        if transform is None:
+            transform = existing_dense
+        if preserve_dtypes is None:
+            preserve_dtypes = existing_preserve
+
+        if preserve_dtypes:
+            self._sklearn_output_config["transform"] = {
+                "dense": transform,
+                "preserve_dtypes": True,
+            }
+        else:
+            # Keep the historical representation (string) when dtype preservation
+            # is disabled, for backward compatibility.
+            self._sklearn_output_config["transform"] = transform
+        return self
+
+'''
+
+new_safe_set_output = r'''def _safe_set_output(estimator, *, transform=None, preserve_dtypes=None):
+    """Safely call estimator.set_output and error if it not available.
+
+    This is used by meta-estimators to set the output for child estimators.
+
+    Parameters
+    ----------
+    estimator : estimator instance
+        Estimator instance.
+
+    transform : {"default", "pandas"}, default=None
+        Configure output of the following estimator's methods:
+
+        - `"transform"`
+        - `"fit_transform"`
+
+        If `None`, this operation is a no-op.
+
+    preserve_dtypes : bool, default=None
+        If True and `transform="pandas"`, attempt to preserve dtypes from the
+        original pandas input in the output DataFrame. If `None`, this
+        operation does not change the existing configuration.
+
+    Returns
+    -------
+    estimator : estimator instance
+        Estimator instance.
+    """
+    set_output_for_transform = (
+        hasattr(estimator, "transform")
+        or hasattr(estimator, "fit_transform")
+        and (transform is not None or preserve_dtypes is not None)
+    )
+    if not set_output_for_transform:
+        # If estimator can not transform, then `set_output` does not need to be
+        # called.
+        return
+
+    if not hasattr(estimator, "set_output"):
+        raise ValueError(
+            f"Unable to configure output for {estimator} because `set_output` "
+            "is not available."
+        )
+    return estimator.set_output(transform=transform, preserve_dtypes=preserve_dtypes)
+'''
+
+# Replace _wrap_in_pandas_container block
+text2 = re.sub(
+    r"def _wrap_in_pandas_container\([\s\S]*?\n\n\ndef _get_output_config",
+    new_wrap + "def _get_output_config",
+    text,
+    count=1,
+)
+if text2 == text:
+    raise SystemExit("Failed to replace _wrap_in_pandas_container block")
+
+# Replace _get_output_config block
+text3 = re.sub(
+    r"def _get_output_config\([\s\S]*?\n\n\ndef _wrap_data_with_container",
+    new_get_output_config + "def _wrap_data_with_container",
+    text2,
+    count=1,
+)
+if text3 == text2:
+    raise SystemExit("Failed to replace _get_output_config block")
+
+# Replace _wrap_data_with_container block
+text4 = re.sub(
+    r"def _wrap_data_with_container\([\s\S]*?\n\n\ndef _wrap_method_output",
+    new_wrap_data + "def _wrap_method_output",
+    text3,
+    count=1,
+)
+if text4 == text3:
+    raise SystemExit("Failed to replace _wrap_data_with_container block")
+
+# Replace _SetOutputMixin.set_output method
+text5 = re.sub(
+    r"@available_if\(_auto_wrap_is_configured\)\n\s+def set_output\([\s\S]*?\n\s+return self\n",
+    new_set_output_method,
+    text4,
+    count=1,
+)
+if text5 == text4:
+    raise SystemExit("Failed to replace _SetOutputMixin.set_output method")
+
+# Replace _safe_set_output
+text6 = re.sub(
+    r"def _safe_set_output\([\s\S]*?$",
+    new_safe_set_output,
+    text5,
+    count=1,
+    flags=re.M,
+)
+if text6 == text5:
+    raise SystemExit("Failed to replace _safe_set_output block")
+
+path.write_text(text6, encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: I’ve updated the core `_set_output` machinery, but now any estimator/meta-estimator that defines or forwards `set_output` must accept the new `preserve_dtypes` keyword and pass it through to `_safe_set_output`, otherwise calling `set_output(preserve_dtypes=...)` will raise `TypeError` and the option won’t propagate. Next I’ll patch `Pipeline`, `ColumnTransformer`, and `FunctionTransformer` to include `preserve_dtypes=None` and forward it.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+def patch_file(path: str, subs: list[tuple[str,str]]):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    s0 = s
+    for pattern, repl in subs:
+        s_new = re.sub(pattern, repl, s, count=1, flags=re.M)
+        if s_new == s:
+            raise SystemExit(f"Failed to patch {path} with pattern:\n{pattern}")
+        s = s_new
+    p.write_text(s, encoding="utf-8")
+    print("Patched", path)
+
+# sklearn/pipeline.py: two set_output definitions (Pipeline and FeatureUnion)
+patch_file(
+    "sklearn/pipeline.py",
+    [
+        # Pipeline.set_output signature
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        # Pipeline.set_output forwarding
+        (r"_safe_set_output\(step, transform=transform\)",
+         r"_safe_set_output(step, transform=transform, preserve_dtypes=preserve_dtypes)"),
+        # FeatureUnion.set_output signature
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        # FeatureUnion.set_output forwarding (uses transformer name "trans")
+        (r"_safe_set_output\(trans, transform=transform\)",
+         r"_safe_set_output(trans, transform=transform, preserve_dtypes=preserve_dtypes)"),
+    ],
+)
+
+# sklearn/compose/_column_transformer.py
+patch_file(
+    "sklearn/compose/_column_transformer.py",
+    [
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        (r"super\(\)\.set_output\(transform=transform\)",
+         r"super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)"),
+        (r"_safe_set_output\(trans, transform=transform\)",
+         r"_safe_set_output(trans, transform=transform, preserve_dtypes=preserve_dtypes)"),
+    ],
+)
+
+# sklearn/preprocessing/_function_transformer.py
+patch_file(
+    "sklearn/preprocessing/_function_transformer.py",
+    [
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        (r"return super\(\)\.set_output\(transform=transform\)",
+         r"return super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)"),
+    ],
+)
+PY
+```
+
+THOUGHT: My patch for `pipeline.py` failed because the exact `_safe_set_output(trans, transform=transform)` pattern isn’t present (likely different variable name or formatting). I need to inspect the relevant `set_output` implementation(s) in `sklearn/pipeline.py` to patch them correctly and then re-run a more targeted modification.
+
+```bash
+grep -n "def set_output" -n -A40 -B5 sklearn/pipeline.py
+```
+
+THOUGHT: `pipeline.py` has two `set_output` methods: one in `Pipeline` (no `super()` call) and one in `FeatureUnion` (with `super().set_output(...)`). Both iterate using the variable name `step`, not `trans`. I’ll patch these exact occurrences, then patch `ColumnTransformer` and `FunctionTransformer` similarly so they accept and forward `preserve_dtypes` to `_safe_set_output` / `super().set_output`.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+def patch_file(path: str, subs: list[tuple[str,str]]):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    for pattern, repl in subs:
+        s_new = re.sub(pattern, repl, s, count=1, flags=re.M)
+        if s_new == s:
+            raise SystemExit(f"Failed to patch {path} with pattern:\n{pattern}")
+        s = s_new
+    p.write_text(s, encoding="utf-8")
+    print("Patched", path)
+
+# sklearn/pipeline.py (Pipeline + FeatureUnion)
+patch_file(
+    "sklearn/pipeline.py",
+    [
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        (r"_safe_set_output\(step, transform=transform\)",
+         r"_safe_set_output(step, transform=transform, preserve_dtypes=preserve_dtypes)"),
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        (r"super\(\)\.set_output\(transform=transform\)",
+         r"super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)"),
+        (r"_safe_set_output\(step, transform=transform\)",
+         r"_safe_set_output(step, transform=transform, preserve_dtypes=preserve_dtypes)"),
+    ],
+)
+
+# sklearn/compose/_column_transformer.py
+patch_file(
+    "sklearn/compose/_column_transformer.py",
+    [
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        (r"super\(\)\.set_output\(transform=transform\)",
+         r"super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)"),
+        (r"_safe_set_output\(trans, transform=transform\)",
+         r"_safe_set_output(trans, transform=transform, preserve_dtypes=preserve_dtypes)"),
+    ],
+)
+
+# sklearn/preprocessing/_function_transformer.py
+patch_file(
+    "sklearn/preprocessing/_function_transformer.py",
+    [
+        (r"def set_output\(self, \*, transform=None\):",
+         r"def set_output(self, *, transform=None, preserve_dtypes=None):"),
+        (r"return super\(\)\.set_output\(transform=transform\)",
+         r"return super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)"),
+    ],
+)
+PY
+```
+
+THOUGHT: Now I need to ensure the modifications to `_set_output.py` didn’t introduce syntax or formatting issues, and that the new API works by reproducing the PR’s minimal example. I’ll run a short Python snippet using the local sklearn sources (importing from this repo) to check that `SelectKBest(...).set_output(transform="pandas", preserve_dtypes=True)` preserves the `float16` and `category` dtypes for selected columns when appropriate.
+
+```bash
+python - <<'PY'
+import numpy as np
+from sklearn.datasets import load_iris
+from sklearn.feature_selection import SelectKBest, chi2
+
+X, y = load_iris(return_X_y=True, as_frame=True)
+X = X.astype({"petal width (cm)": np.float16, "petal length (cm)": np.float16})
+X["cat"] = y.astype("category")
+
+selector = SelectKBest(chi2, k=2).set_output(transform="pandas", preserve_dtypes=True)
+X_out = selector.fit_transform(X, y)
+print(X_out.head())
+print(X_out.dtypes)
+PY
+```
+
+THOUGHT: The `IndentationError` suggests my regex replacement for `_SetOutputMixin.set_output` in `sklearn/utils/_set_output.py` broke the class indentation (likely the decorator/method got misindented or duplicated). I need to inspect the area around the reported line to see what went wrong before fixing it.
+
+```bash
+nl -ba sklearn/utils/_set_output.py | sed -n '210,290p'
+```
+
+THOUGHT: The decorator for `set_output` ended up indented inside `__init_subclass__`, which makes the following `def set_output` appear as an unexpected unindent and triggers the `IndentationError`. I’ll patch `sklearn/utils/_set_output.py` to move `@available_if(_auto_wrap_is_configured)` back to the class indentation level (4 spaces) by replacing the incorrectly indented snippet with a correctly indented one.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sklearn/utils/_set_output.py")
+text = path.read_text(encoding="utf-8")
+
+bad = "        @available_if(_auto_wrap_is_configured)\n    def set_output"
+good = "\n    @available_if(_auto_wrap_is_configured)\n    def set_output"
+
+if bad not in text:
+    raise SystemExit("Did not find the mis-indented decorator block to fix.")
+
+text = text.replace(bad, good, 1)
+path.write_text(text, encoding="utf-8")
+print("Fixed indentation in", path)
+PY
+```
+
+THOUGHT: With indentation fixed, I need to re-run the minimal reproduction snippet to ensure sklearn imports cleanly and the new dtype-preservation behavior works. This also indirectly validates that `_get_output_config` changes didn’t break existing behavior.
+
+```bash
+python - <<'PY'
+import numpy as np
+from sklearn.datasets import load_iris
+from sklearn.feature_selection import SelectKBest, chi2
+
+X, y = load_iris(return_X_y=True, as_frame=True)
+X = X.astype({"petal width (cm)": np.float16, "petal length (cm)": np.float16})
+X["cat"] = y.astype("category")
+
+selector = SelectKBest(chi2, k=2).set_output(transform="pandas", preserve_dtypes=True)
+X_out = selector.fit_transform(X, y)
+print(X_out.dtypes)
+PY
+```
+
+THOUGHT: The reproduction shows dtype preservation works. Next, I must ensure the default behavior is unchanged when `preserve_dtypes` is not set, and that string-based config still functions. I’ll quickly run the same snippet with plain `set_output(transform="pandas")` to confirm dtypes are still converted as before (likely float64), demonstrating backward compatibility.
+
+```bash
+python - <<'PY'
+import numpy as np
+from sklearn.datasets import load_iris
+from sklearn.feature_selection import SelectKBest, chi2
+
+X, y = load_iris(return_X_y=True, as_frame=True)
+X = X.astype({"petal width (cm)": np.float16, "petal length (cm)": np.float16})
+X["cat"] = y.astype("category")
+
+selector = SelectKBest(chi2, k=2).set_output(transform="pandas")
+X_out = selector.fit_transform(X, y)
+print(X_out.dtypes)
+PY
+```
+
+THOUGHT: I changed `_safe_set_output`’s signature to accept `preserve_dtypes`, and updated the main callers I found. To avoid runtime errors, I should now scan the codebase for any remaining `_safe_set_output(...)` calls that might need updating or are affected by the signature change (even if they don’t pass the new kwarg, they should still work). I’ll grep for all usages to confirm nothing unexpected.
+
+```bash
+grep -RIn "_safe_set_output(" -n sklearn | head -n 50
+```
+
+Need command to grep _get_output_config usage.
+THOUGHT: I extended `_get_output_config` to return an extra key (`preserve_dtypes`). To ensure this doesn’t break any internal callers that may assume the returned dict has only `"dense"`, I’ll search for all usages of `_get_output_config(` across the codebase and then inspect any that might unpack or compare the dict.
+
+```bash
+grep -RIn "_get_output_config(" -n sklearn | head -n 50
+```
+
+THOUGHT: I need to confirm that internal consumers of `_get_output_config` only rely on `config["dense"]` and won’t be affected by the additional `preserve_dtypes` key. I’ll inspect the relevant sections in `ColumnTransformer` and `pipeline.py` where `_get_output_config` is used.
+
+```bash
+sed -n '360,430p' sklearn/compose/_column_transformer.py && sed -n '1260,1310p' sklearn/pipeline.py
+```
+
+THOUGHT: Dtype preservation should also apply to `ColumnTransformer`’s internal “passthrough” replacement (it builds a `FunctionTransformer(...).set_output(transform=output_config["dense"])`). Right now that call drops the new `preserve_dtypes` option even if the `ColumnTransformer` itself is configured to preserve dtypes, which would prevent passthrough columns from keeping their original pandas dtypes. I’ll patch this specific call site to forward `preserve_dtypes=output_config.get("preserve_dtypes", False)`.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sklearn/compose/_column_transformer.py")
+text = path.read_text(encoding="utf-8")
+
+pattern = r"\)\.set_output\(transform=output_config\[\"dense\"\]\)"
+repl = r').set_output(transform=output_config["dense"], preserve_dtypes=output_config.get("preserve_dtypes", False))'
+
+new_text, n = re.subn(pattern, repl, text, count=1)
+if n != 1:
+    raise SystemExit(f"Expected to patch 1 occurrence, patched {n}")
+path.write_text(new_text, encoding="utf-8")
+print("Patched passthrough set_output forwarding in", path)
+PY
+```
+
+THOUGHT: `_safe_set_output` now always forwards `preserve_dtypes` to the child estimator’s `set_output`. That could raise `TypeError` for third-party estimators (or any estimator with a custom `set_output` signature) and break meta-estimators like `Pipeline`/`ColumnTransformer`. To keep this change backward-compatible, I’ll make `_safe_set_output` attempt the call with `preserve_dtypes` and, if it fails due to an unexpected keyword, fall back to calling `set_output(transform=...)` only.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sklearn/utils/_set_output.py")
+text = path.read_text(encoding="utf-8")
+
+old = '    return estimator.set_output(transform=transform, preserve_dtypes=preserve_dtypes)\n'
+new = """    try:
+        return estimator.set_output(transform=transform, preserve_dtypes=preserve_dtypes)
+    except TypeError:
+        # Backward/third-party compatibility: custom estimators may implement
+        # `set_output` without the `preserve_dtypes` keyword.
+        return estimator.set_output(transform=transform)
+"""
+
+if old not in text:
+    raise SystemExit("Expected return line not found to patch _safe_set_output.")
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+print("Patched _safe_set_output fallback in", path)
+PY
+```
+
+THOUGHT: I should now re-run a quick import and a `Pipeline` + `ColumnTransformer` sanity check to ensure no syntax errors and that the new kwarg is accepted/propagated. I’ll run a small snippet that uses a `Pipeline` wrapping a `SelectKBest` and checks that `set_output(..., preserve_dtypes=True)` works.
+
+```bash
+python - <<'PY'
+import numpy as np
+from sklearn.datasets import load_iris
+from sklearn.feature_selection import SelectKBest, chi2
+from sklearn.pipeline import Pipeline
+
+X, y = load_iris(return_X_y=True, as_frame=True)
+X["cat"] = y.astype("category")
+X = X.astype({"petal length (cm)": np.float16})
+
+pipe = Pipeline([("kbest", SelectKBest(chi2, k=2))]).set_output(
+    transform="pandas", preserve_dtypes=True
+)
+out = pipe.fit_transform(X, y)
+print(out.dtypes)
+PY
+```
+
+THOUGHT: To ensure the edits didn’t introduce any remaining syntax errors (especially after the indentation fix and multiple patches), I’ll run `compileall` on the modified sklearn modules. This is a fast, broad check before finalizing.
+
+```bash
+python -m compileall -q sklearn/utils/_set_output.py sklearn/pipeline.py sklearn/compose/_column_transformer.py sklearn/preprocessing/_function_transformer.py
+```
+
+THOUGHT: I’ve implemented the dtype-preservation option and updated relevant call sites. Now I’ll review the git diff to ensure changes are limited to source (non-test) files and look correct before submitting.
+
+```bash
+git diff --stat && git diff
+```
+
+THOUGHT: The diff indicates my earlier regex-based edits likely left duplicated/stray remnants of the old `set_output` and `_safe_set_output` implementations in `sklearn/utils/_set_output.py` (e.g., an extra docstring block after the new `_safe_set_output`). I need to inspect the exact section around the end of `_SetOutputMixin.set_output` and the start of `_safe_set_output` to confirm what extra code remains so I can cleanly remove it.
+
+```bash
+nl -ba sklearn/utils/_set_output.py | sed -n '220,420p'
+```
+
+THOUGHT: The earlier regex edits left duplicated dead code in `sklearn/utils/_set_output.py`: (1) an old `set_output` body remains after the new `return self` inside `_SetOutputMixin.set_output`, and (2) an entire old `_safe_set_output` implementation remains as a stray triple-quoted string literal plus code after the new function. I need to delete these leftovers to restore a clean, single implementation and avoid confusing future maintenance.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+import re
+
+path = Path("sklearn/utils/_set_output.py")
+text = path.read_text(encoding="utf-8")
+
+# 1) Remove leftover old code block inside _SetOutputMixin.set_output (unreachable).
+pattern_inside = re.compile(
+    r"\n\n\s{8}if not hasattr\(self, \"_sklearn_output_config\"\):\n"
+    r"(?:.*\n)*?\s{8}return self\n\n\n(?=def _safe_set_output)",
+    re.M,
+)
+text2, n1 = pattern_inside.subn("\n\n\n", text, count=1)
+if n1 != 1:
+    raise SystemExit(f"Expected to remove 1 leftover block inside set_output; removed {n1}")
+
+# 2) Remove stray duplicated old _safe_set_output implementation after the new one.
+# Keep the first occurrence (function docstring), drop from the second occurrence to EOF.
+needle = '    """Safely call estimator.set_output and error if it not available.'
+first = text2.find(needle)
+if first == -1:
+    raise SystemExit("Could not find _safe_set_output docstring needle at all.")
+second = text2.find(needle, first + 1)
+if second == -1:
+    raise SystemExit("Could not find duplicated trailing _safe_set_output block to remove.")
+
+text3 = text2[:second].rstrip() + "\n"
+path.write_text(text3, encoding="utf-8")
+print("Cleaned duplicated blocks in", path)
+PY
+```
+
+THOUGHT: I need to confirm `_set_output.py` is now syntactically valid and that the cleaned sections look correct (no unintended deletions). I’ll compile that file and also re-run the original minimal example to ensure behavior remains correct.
+
+```bash
+python -m compileall -q sklearn/utils/_set_output.py && python - <<'PY'
+import numpy as np
+from sklearn.datasets import load_iris
+from sklearn.feature_selection import SelectKBest, chi2
+
+X, y = load_iris(return_X_y=True, as_frame=True)
+X = X.astype({"petal width (cm)": np.float16, "petal length (cm)": np.float16})
+X["cat"] = y.astype("category")
+
+selector = SelectKBest(chi2, k=2).set_output(transform="pandas", preserve_dtypes=True)
+X_out = selector.fit_transform(X, y)
+print(X_out.dtypes)
+PY
+```
+
+THOUGHT: `SelectKBest(...).set_output(...)` unexpectedly returned `None`, meaning `_SetOutputMixin.set_output` likely no longer returns `self` (or got truncated) after my cleanup. I need to inspect the current contents of `_SetOutputMixin.set_output` in `sklearn/utils/_set_output.py` to locate the missing return or structural issue.
+
+```bash
+nl -ba sklearn/utils/_set_output.py | sed -n '230,340p'
+```
+
+THOUGHT: The cleanup accidentally deleted most of `_SetOutputMixin.set_output`, leaving only the early-return branch; as a result it returns `None` for non-`None` args, breaking `.set_output(...).fit_transform(...)` chaining. I’ll fully rewrite the `set_output` method block (from its decorator through just before `_safe_set_output`) with the intended complete implementation that updates `_sklearn_output_config` and returns `self`.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+path = Path("sklearn/utils/_set_output.py")
+text = path.read_text(encoding="utf-8")
+
+replacement = """    @available_if(_auto_wrap_is_configured)
+    def set_output(self, *, transform=None, preserve_dtypes=None):
+        \"\"\"Set output container.
+
+        See :ref:`sphx_glr_auto_examples_miscellaneous_plot_set_output.py`
+        for an example on how to use the API.
+
+        Parameters
+        ----------
+        transform : {"default", "pandas"}, default=None
+            Configure output of `transform` and `fit_transform`.
+
+            - `"default"`: Default output format of a transformer
+            - `"pandas"`: DataFrame output
+            - `None`: Transform configuration is unchanged
+
+        preserve_dtypes : bool, default=None
+            When `transform="pandas"`, attempt to preserve dtypes from the
+            original pandas input in the output DataFrame when the output
+            feature names map back to input column names. If `None`, this
+            configuration is unchanged.
+
+        Returns
+        -------
+        self : estimator instance
+            Estimator instance.
+        \"\"\"
+        if transform is None and preserve_dtypes is None:
+            return self
+
+        if not hasattr(self, "_sklearn_output_config"):
+            self._sklearn_output_config = {}
+
+        existing = self._sklearn_output_config.get("transform", None)
+        if existing is None:
+            existing_dense = get_config()["transform_output"]
+            existing_preserve = False
+        elif isinstance(existing, dict):
+            existing_dense = existing.get("dense", get_config()["transform_output"])
+            existing_preserve = existing.get("preserve_dtypes", False)
+        else:
+            existing_dense = existing
+            existing_preserve = False
+
+        if transform is None:
+            transform = existing_dense
+        if preserve_dtypes is None:
+            preserve_dtypes = existing_preserve
+
+        if preserve_dtypes:
+            self._sklearn_output_config["transform"] = {
+                "dense": transform,
+                "preserve_dtypes": True,
+            }
+        else:
+            # Keep the historical representation (string) when dtype preservation
+            # is disabled, for backward compatibility.
+            self._sklearn_output_config["transform"] = transform
+
+        return self
+
+
+"""
+
+pattern = re.compile(
+    r"(?ms)^    @available_if\(_auto_wrap_is_configured\)\n"
+    r"    def set_output\([\s\S]*?\n\n(?=def _safe_set_output)",
+)
+
+new_text, n = pattern.subn(replacement, text, count=1)
+if n != 1:
+    raise SystemExit(f"Failed to replace set_output block cleanly (replaced {n} blocks).")
+
+path.write_text(new_text, encoding="utf-8")
+print("Rewrote _SetOutputMixin.set_output in", path)
+PY
+```
+
+THOUGHT: I need to verify that `set_output` now returns `self` correctly and that the dtype preservation still works. I’ll rerun the minimal example and also compile the module to confirm there are no syntax errors.
+
+```bash
+python -m compileall -q sklearn/utils/_set_output.py && python - <<'PY'
+import numpy as np
+from sklearn.datasets import load_iris
+from sklearn.feature_selection import SelectKBest, chi2
+
+X, y = load_iris(return_X_y=True, as_frame=True)
+X = X.astype({"petal width (cm)": np.float16, "petal length (cm)": np.float16})
+X["cat"] = y.astype("category")
+
+selector = SelectKBest(chi2, k=2).set_output(transform="pandas", preserve_dtypes=True)
+X_out = selector.fit_transform(X, y)
+print(X_out.dtypes)
+PY
+```
+
+THOUGHT: Before submitting, I should ensure `_set_output.py` is clean (no duplicated leftover code) and that all modified modules compile together. I’ll run `compileall` on the touched files and then quickly confirm there is only one `_safe_set_output` definition in the file.
+
+```bash
+python -m compileall -q sklearn/utils/_set_output.py sklearn/pipeline.py sklearn/compose/_column_transformer.py sklearn/preprocessing/_function_transformer.py && grep -n "def _safe_set_output" -n sklearn/utils/_set_output.py
+```
+
+THOUGHT: The implementation appears correct and compiles; dtype preservation works with the minimal example and default behavior remains unchanged. Next I’ll stage all changes and show the final diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

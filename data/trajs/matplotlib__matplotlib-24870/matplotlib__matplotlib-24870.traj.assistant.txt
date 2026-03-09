@@ -1,0 +1,179 @@
+THOUGHT: I need to locate where `contour()` computes default levels so I can add a special-case for boolean input arrays. First, I’ll inspect the repository structure to find the relevant Matplotlib contour implementation files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The change likely belongs in Matplotlib’s contour implementation (where default contour levels are selected). I’ll search the source tree for the function that processes contour level arguments / defaults, so I can insert a boolean-array special-case there.
+
+```bash
+cd /testbed && rg -n "process.*level|_process.*level|default.*levels|ContourSet" lib/matplotlib -S
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where contour levels are processed/defaulted in Matplotlib’s source. I’ll search for key strings around `ContourSet` and “levels” handling.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "ContourSet|process_.*levels|default.*levels|_process.*levels" lib/matplotlib | head -n 50
+```
+
+THOUGHT: The grep output shows `ContourSet._process_levels()` in `lib/matplotlib/contour.py`, which is likely where default levels are computed. I’ll open the surrounding lines to see how default levels are chosen so I can add a boolean-input special-case (default to `[0.5]` when `levels` isn’t provided).
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/contour.py | sed -n '1080,1220p'
+```
+
+THOUGHT: The default contour levels are selected in `_process_contour_level_args`. To special-case boolean inputs, I need to find where the input Z array is stored on the ContourSet/QuadContourSet (e.g., `self.z`), and where its dtype is available when `_process_contour_level_args` runs. Next I’ll inspect the `QuadContourSet`/`ContourSet` initialization flow above this method.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/contour.py | sed -n '640,920p'
+```
+
+THOUGHT: I need to see where `_process_contour_level_args()` is called during `ContourSet`/`QuadContourSet` initialization and what attributes (especially the Z array / dtype) are already available at that point. I’ll search within `contour.py` for the call sites.
+
+```bash
+cd /testbed && grep -n "_process_contour_level_args" -n lib/matplotlib/contour.py
+```
+
+THOUGHT: The method is called around line ~1465. I’ll view the `QuadContourSet.__init__` region around that call to see what `args` represent and whether the input Z is stored on `self` before levels are chosen. That will tell me how to detect boolean inputs reliably.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/contour.py | sed -n '1360,1545p'
+```
+
+THOUGHT: `QuadContourSet._contour_args()` immediately casts `z` to `float64`, which destroys the original `bool` dtype; therefore `_process_contour_level_args()` can’t auto-detect boolean inputs today. I’ll (1) capture a `_input_z_is_bool` flag from the original `z` *before* casting (for both the “z-only” and “x,y,z” call signatures, plus the “reuse an existing QuadContourSet” path), and then (2) use that flag in `_process_contour_level_args()` to change the default when the user didn’t pass explicit levels: `[0.5]` for line contours and `[0, 0.5, 1]` for filled contours (since filled needs at least 2 levels).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("lib/matplotlib/contour.py")
+s = path.read_text(encoding="utf-8")
+
+# 1) In _process_contour_level_args, override the hard-wired default for bool inputs.
+old = """\
+        if self.levels is None:
+            if len(args) == 0:
+                levels_arg = 7  # Default, hard-wired.
+            else:
+                levels_arg = args[0]
+        else:
+            levels_arg = self.levels\
+"""
+new = """\
+        if self.levels is None:
+            if len(args) == 0:
+                if getattr(self, "_input_z_is_bool", False):
+                    # Boolean inputs only have two regions; default to the boundary.
+                    levels_arg = [0, 0.5, 1] if self.filled else [0.5]
+                else:
+                    levels_arg = 7  # Default, hard-wired.
+            else:
+                levels_arg = args[0]
+        else:
+            levels_arg = self.levels\
+"""
+if old not in s:
+    raise SystemExit("Expected block for default levels not found; file may have changed.")
+s = s.replace(old, new, 1)
+
+# 2) Track whether the input z was boolean BEFORE casting to float.
+# 2a) When reusing an existing QuadContourSet, copy the flag.
+needle = "            self._algorithm = args[0]._algorithm"
+insert = needle + "\n            self._input_z_is_bool = getattr(args[0], '_input_z_is_bool', False)"
+if insert not in s:
+    s = s.replace(needle, insert, 1)
+
+# 2b) For the simple signature contour(Z, ...), detect bool from args[0] before ma.asarray(..., float64)
+# Replace just around that assignment.
+pattern = re.compile(r"""
+(\s*)if\ nargs\ <=\ 2:\n
+\1\s*z\ =\ ma\.asarray\(args\[0\],\ dtype=np\.float64\)\n
+\1\s*x,\ y\ =\ self\._initialize_x_y\(z\)\n
+\1\s*args\ =\ args\[1:\]\n
+""", re.VERBOSE)
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Could not find nargs <= 2 block in _contour_args.")
+indent = m.group(1)
+replacement = (
+    f"{indent}if nargs <= 2:\n"
+    f"{indent}    self._input_z_is_bool = np.issubdtype(np.asarray(args[0]).dtype, np.bool_)\n"
+    f"{indent}    z = ma.asarray(args[0], dtype=np.float64)\n"
+    f"{indent}    x, y = self._initialize_x_y(z)\n"
+    f"{indent}    args = args[1:]\n"
+)
+s = pattern.sub(replacement, s, count=1)
+
+# 2c) For the (x, y, z, ...) signature, _check_xyz does the casting; detect bool there before casting.
+pattern2 = re.compile(r"""
+(\s*)x,\ y\ =\ args\[:2\]\n
+\1x,\ y\ =\ self\.axes\._process_unit_info\(\[\("x",\ x\),\ \("y",\ y\)\],\ kwargs\)\n\n
+\1x\ =\ np\.asarray\(x,\ dtype=np\.float64\)\n
+\1y\ =\ np\.asarray\(y,\ dtype=np\.float64\)\n
+\1z\ =\ ma\.asarray\(args\[2\],\ dtype=np\.float64\)\n
+""", re.VERBOSE)
+m2 = pattern2.search(s)
+if not m2:
+    raise SystemExit("Could not find casting block in _check_xyz.")
+indent = m2.group(1)
+replacement2 = (
+    f"{indent}x, y = args[:2]\n"
+    f"{indent}x, y = self.axes._process_unit_info([('x', x), ('y', y)], kwargs)\n\n"
+    f"{indent}x = np.asarray(x, dtype=np.float64)\n"
+    f"{indent}y = np.asarray(y, dtype=np.float64)\n"
+    f"{indent}self._input_z_is_bool = np.issubdtype(np.asarray(args[2]).dtype, np.bool_)\n"
+    f"{indent}z = ma.asarray(args[2], dtype=np.float64)\n"
+)
+s = pattern2.sub(replacement2, s, count=1)
+
+path.write_text(s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to sanity-check that the changes are in the right places and syntactically correct. I’ll view the modified sections around `_process_contour_level_args`, `_contour_args`, and `_check_xyz` to confirm the boolean-detection flag is set before casting and the default levels are updated.
+
+```bash
+cd /testbed && python -m compileall -q lib/matplotlib/contour.py && nl -ba lib/matplotlib/contour.py | sed -n '1110,1160p'
+```
+
+THOUGHT: The default-level logic looks good. Next I’ll verify that `_input_z_is_bool` is set in all relevant code paths: `contour(Z, ...)`, `contour(X, Y, Z, ...)`, and the “reuse existing QuadContourSet” path. I’ll print the surrounding lines around those blocks.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/contour.py | sed -n '1380,1515p'
+```
+
+THOUGHT: To confirm the change behaves as intended, I’ll run a small non-interactive script using the local Matplotlib code (via `PYTHONPATH=lib`) and check that `contour(bool_array)` defaults to a single level `[0.5]` and `contourf(bool_array)` defaults to three levels `[0, 0.5, 1]` (required to make 2 filled regions). This directly validates the new auto-detection without touching tests.
+
+```bash
+cd /testbed && PYTHONPATH=lib MPLBACKEND=Agg python - <<'PY'
+import numpy as np
+import matplotlib
+import matplotlib.pyplot as plt
+
+ii, jj = np.ogrid[:10, :10]
+im = (ii + jj) % 4 < 2  # boolean 2D
+
+fig, (ax1, ax2) = plt.subplots(1, 2)
+
+cs1 = ax1.contour(im)
+cs2 = ax2.contourf(im)
+
+print("contour levels:", cs1.levels, "nlevels:", len(cs1.levels))
+print("contourf levels:", cs2.levels, "nlevels:", len(cs2.levels))
+
+# sanity: explicit levels should be preserved
+cs3 = ax1.contour(im, levels=[0.25, 0.75])
+print("explicit levels:", cs3.levels)
+
+fig.savefig("/tmp/contour_bool_check.png")
+print("saved /tmp/contour_bool_check.png")
+PY
+```
+
+THOUGHT: The behavior matches the intended enhancement. Now I should ensure the modification is limited to source files (it is) and prepare the final submission by staging changes and showing the diff.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

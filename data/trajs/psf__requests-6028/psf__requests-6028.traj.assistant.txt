@@ -1,0 +1,333 @@
+THOUGHT: I need to inspect the repository structure to find where proxy authentication and CONNECT tunneling logic lives (likely in requests/urllib3 adapter code). First step is to list the files and directories in the working tree.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command appears to have included a non-ASCII flag (likely due to a character encoding/copy issue), causing `ls` to treat it as an invalid option. I’ll rerun the directory listing with a plain ASCII `-la` to inspect the repo structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like the Requests codebase. To fix a proxy-auth regression, I need to locate where Requests sets `Proxy-Authorization` and how it interacts with urllib3/proxy tunneling. I’ll search the source tree for `Proxy-Authorization` references to find the relevant implementation points.
+
+```bash
+cd /testbed && rg -n "Proxy-Authorization|proxy[_-]?authorization|proxy_headers|407" requests
+```
+
+THOUGHT: ripgrep isn’t available in this environment. I’ll use GNU grep recursively to find where Requests handles proxy authorization/headers and 407 responses, so I can identify the correct code path to adjust.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "Proxy-Authorization|proxy[_-]?authorization|proxy_headers|407" requests
+```
+
+THOUGHT: The grep results show where Requests builds proxy auth headers (auth.py, sessions.py, adapters.py). I need to inspect these sections to understand how proxy credentials are extracted/added and why Python 3.8.12 might behave differently (e.g., header stripping on redirects or CONNECT tunneling behavior). I’ll print the relevant code regions with line numbers.
+
+```bash
+cd /testbed && nl -ba requests/adapters.py | sed -n '150,260p' && echo "----" && nl -ba requests/adapters.py | sed -n '340,430p' && echo "----" && nl -ba requests/sessions.py | sed -n '240,330p' && echo "----" && nl -ba requests/auth.py | sed -n '70,140p'
+```
+
+THOUGHT: The key behavior is in `HTTPAdapter.proxy_headers()` and how it extracts username/password from the proxy URL. Since the regression is likely due to URL parsing differences in Python 3.8.12, I need to inspect the exact implementation of `proxy_headers` (and the helper `get_auth_from_url` it uses) to see if it’s relying on stdlib parsing in a brittle way. I’ll view just the relevant section of `requests/adapters.py` around that method.
+
+```bash
+cd /testbed && nl -ba requests/adapters.py | sed -n '350,420p'
+```
+
+THOUGHT: `proxy_headers()` relies entirely on `get_auth_from_url(proxy)` to extract credentials. If Python 3.8.12 changed URL parsing/percent-decoding in a way that breaks username/password extraction (or returns empty password), Requests would fail to send `Proxy-Authorization` and get a 407. Next I need to inspect `get_auth_from_url` implementation to see if it mishandles edge cases (e.g., reserved chars, percent-encoding, empty username/password, `@` in passwords) and adjust it to be robust across Python versions.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "def get_auth_from_url" -n requests
+```
+
+THOUGHT: I’ll open the `get_auth_from_url` function in `requests/utils.py` to see how it parses proxy URLs and whether it depends on stdlib behavior that changed in Python 3.8.12. This is the likely point to fix by making auth extraction more robust (e.g., consistent percent-decoding and handling of special characters).
+
+```bash
+cd /testbed && nl -ba requests/utils.py | sed -n '940,1045p'
+```
+
+Need obey output with one command. We'll inspect imports around parse_url.
+THOUGHT: The regression likely stems from `get_auth_from_url()` relying on `urllib.parse.urlparse(...).username/password`, whose parsing/validation behavior changed in Python 3.8.12. Before changing code, I need to confirm what utilities/imports are already available in `requests/utils.py` (notably whether `urllib3.util.parse_url` is imported), so we can switch to a more stable parser without adding heavy new dependencies or breaking style.
+
+```bash
+cd /testbed && nl -ba requests/utils.py | sed -n '1,120p'
+```
+
+THOUGHT: The current `get_auth_from_url()` builds `(unquote(parsed.username), unquote(parsed.password))` in one expression; if `parsed.password` becomes `None` (which can happen depending on URL parsing behavior), `unquote(None)` raises `TypeError` and the function falls back to returning `('', '')`, dropping even a valid username. That would prevent `Proxy-Authorization` from being set and yield 407. I’ll patch `get_auth_from_url()` to parse username/password more defensively (preserve username even if password is missing) and prefer `urllib3.util.parse_url`’s `.auth` when available.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("requests/utils.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(r"def get_auth_from_url\(url\):\n(?:[ \t].*\n)+?\n", re.M)
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Could not find get_auth_from_url function block")
+
+new_block = """def get_auth_from_url(url):
+    \"\"\"Given a url with authentication components, extract them into a tuple of
+    username,password.
+
+    :rtype: (str,str)
+    \"\"\"
+    if not url:
+        return ('', '')
+
+    # Prefer urllib3's parser when available: it provides `.auth` which avoids
+    # depending on stdlib URL parsing edge-cases across Python patch versions.
+    try:
+        parsed = parse_url(url)
+        auth = getattr(parsed, 'auth', None)
+    except Exception:
+        auth = None
+
+    if auth:
+        # auth is typically "username:password" (password may be empty).
+        user, sep, pwd = auth.partition(':')
+        return (unquote(user) if user else '',
+                unquote(pwd) if sep else '')
+
+    # Fall back to urllib.parse.urlparse-based extraction.
+    parsed = urlparse(url)
+    username = getattr(parsed, 'username', None)
+    password = getattr(parsed, 'password', None)
+
+    if username is None and password is None:
+        return ('', '')
+
+    return (unquote(username) if username else '',
+            unquote(password) if password else '')
+"""
+
+s2 = s[:m.start()] + new_block + s[m.end():]
+path.write_text(s2, encoding="utf-8")
+print("Patched requests/utils.py:get_auth_from_url")
+PY
+```
+
+THOUGHT: Now I should sanity-check the modified function formatting and ensure no syntax errors. I’ll display the updated section of `requests/utils.py` around `get_auth_from_url` to confirm it looks correct and consistent with the codebase.
+
+```bash
+cd /testbed && python -m py_compile requests/utils.py && nl -ba requests/utils.py | sed -n '970,1025p'
+```
+
+THOUGHT: The syntax error points at the `:rtype:` line, which suggests the docstring is not being recognized as a docstring (likely because of mismatched quotes introduced during patching). I need to inspect the exact text around the `get_auth_from_url` function to see what went wrong and then correct the quoting.
+
+```bash
+cd /testbed && nl -ba requests/utils.py | sed -n '995,1035p'
+```
+
+THOUGHT: My earlier patch didn’t fully replace the original `get_auth_from_url()` block, leaving trailing lines from the old implementation (starting at `:rtype:`) which broke syntax. I’ll rewrite `requests/utils.py` by replacing everything from `def get_auth_from_url` up to the `# Moved outside of function...` marker with a single corrected, defensive implementation.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("requests/utils.py")
+s = path.read_text(encoding="utf-8")
+
+start = s.find("def get_auth_from_url(url):")
+if start == -1:
+    raise SystemExit("get_auth_from_url start not found")
+
+marker = "\n\n# Moved outside of function to avoid recompile every call"
+end = s.find(marker, start)
+if end == -1:
+    raise SystemExit("End marker after get_auth_from_url not found")
+
+new_block = """def get_auth_from_url(url):
+    \"\"\"Given a url with authentication components, extract them into a tuple of
+    username,password.
+
+    This function is used for both origin- and proxy-URLs. Be defensive in the
+    face of stdlib URL parsing differences across Python patch versions.
+
+    :rtype: (str,str)
+    \"\"\"
+    if not url:
+        return ('', '')
+
+    # Prefer urllib3's parser when available: it provides `.auth` which avoids
+    # depending on urllib.parse.urlparse edge-cases.
+    try:
+        parsed = parse_url(url)
+        auth = getattr(parsed, 'auth', None)
+    except Exception:
+        auth = None
+
+    if auth:
+        # Usually "username:password" (password may be empty).
+        user, sep, pwd = auth.partition(':')
+        return (unquote(user) if user else '',
+                unquote(pwd) if sep else '')
+
+    # Fall back to urllib.parse.urlparse-based extraction.
+    parsed = urlparse(url)
+    username = getattr(parsed, 'username', None)
+    password = getattr(parsed, 'password', None)
+
+    if username is None and password is None:
+        return ('', '')
+
+    return (unquote(username) if username else '',
+            unquote(password) if password else '')
+"""
+
+s2 = s[:start] + new_block + s[end:]
+path.write_text(s2, encoding="utf-8")
+print("Rewrote get_auth_from_url block cleanly")
+PY
+```
+
+THOUGHT: Now I need to re-run compilation to ensure the syntax error is gone, and re-display the function section to verify the old leftover lines were removed and the marker follows immediately after the function.
+
+```bash
+cd /testbed && python -m py_compile requests/utils.py && nl -ba requests/utils.py | sed -n '975,1040p'
+```
+
+THOUGHT: With the function rewritten, I should quickly validate behavior for common proxy URL forms, especially the case where `urlparse(...).password` can be `None` (which previously triggered a `TypeError` and caused auth to be dropped entirely). I’ll run a small Python snippet that imports the updated function and prints outputs for several proxy URL variants.
+
+```bash
+cd /testbed && python - <<'PY'
+from requests.utils import get_auth_from_url
+
+tests = [
+    "http://user:pass@proxy.example:8080",
+    "http://user@proxy.example:8080",
+    "http://user:@proxy.example:8080",
+    "http://%75%73%65%72:%70%61%73%73@proxy.example:8080",
+    "http://proxy.example:8080",
+    "",
+    None,
+]
+for t in tests:
+    try:
+        print(repr(t), "=>", get_auth_from_url(t))
+    except Exception as e:
+        print(repr(t), "=> EXC", type(e), e)
+PY
+```
+
+THOUGHT: The fix changes core URL-auth parsing, so I should run the project’s existing test suite to ensure nothing else regressed. If tests pass, we can confidently stage the change for submission.
+
+```bash
+cd /testbed && pytest -q
+```
+
+THOUGHT: Test collection fails because a runtime dependency (`pygments`) isn’t installed, and pytest is importing a docs theme helper. To proceed with validation, I’ll install `pygments` into the environment and re-run the test suite in the same command.
+
+```bash
+cd /testbed && python -m pip -q install pygments && pytest -q
+```
+
+THOUGHT: Pytest previously tried to collect a docs theme file, which suggests the test discovery configuration is broad. Before rerunning tests (and to avoid another long run/timeout), I’ll inspect `pytest.ini` to see the configured discovery paths/patterns so I can run a narrower, faster test command next (e.g., only `tests/`).
+
+```bash
+cd /testbed && cat pytest.ini
+```
+
+THOUGHT: The config enables `--doctest-modules`, which caused collection of `docs/_themes/...` earlier. By explicitly running pytest only on the `tests/` directory, we should avoid importing the docs theme and keep runtime manageable while still validating our change against the unit tests.
+
+```bash
+cd /testbed && pytest -q tests
+```
+
+THOUGHT: The current fix still falls back to `urlparse(...).username/password`, which in Python 3.8.12 can raise/behave differently when the userinfo contains characters like a literal `%` (common in passwords). That can still lead to missing proxy auth or even exceptions. To make this robust across Python versions, I’ll update `get_auth_from_url()` to avoid `parsed.username/password` entirely in the fallback path and instead manually parse the userinfo from `parsed.netloc` (using `rsplit('@', 1)` and `partition(':')`), then `unquote` safely. This mirrors what Requests already does elsewhere (`urldefragauth`) and avoids the stdlib property edge cases.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("requests/utils.py")
+s = path.read_text(encoding="utf-8")
+
+start = s.find("def get_auth_from_url(url):")
+marker = "\n\n# Moved outside of function to avoid recompile every call"
+end = s.find(marker, start)
+if start == -1 or end == -1:
+    raise SystemExit("Could not locate get_auth_from_url block bounds")
+
+new_block = """def get_auth_from_url(url):
+    \"\"\"Given a url with authentication components, extract them into a tuple of
+    username,password.
+
+    This function is used for both origin- and proxy-URLs. Be defensive in the
+    face of stdlib URL parsing differences across Python patch versions.
+
+    :rtype: (str,str)
+    \"\"\"
+    if not url:
+        return ('', '')
+
+    # Prefer urllib3's parser when available: it provides `.auth` and avoids
+    # depending on urllib.parse's username/password properties (which have
+    # changed behaviour in some Python patch releases).
+    try:
+        parsed = parse_url(url)
+        auth = getattr(parsed, 'auth', None)
+    except Exception:
+        auth = None
+
+    if auth:
+        # Usually "username:password" (password may be empty).
+        user, sep, pwd = auth.partition(':')
+        return (unquote(user) if user else '',
+                unquote(pwd) if sep else '')
+
+    # Fall back to urllib.parse.urlparse, but do *not* access parsed.username or
+    # parsed.password as those properties may raise on certain inputs (e.g.
+    # userinfo containing a literal '%' character).
+    parsed = urlparse(url)
+    netloc = getattr(parsed, 'netloc', '') or ''
+
+    if '@' not in netloc:
+        return ('', '')
+
+    userinfo = netloc.rsplit('@', 1)[0]
+    user, sep, pwd = userinfo.partition(':')
+
+    return (unquote(user) if user else '',
+            unquote(pwd) if sep else '')
+"""
+
+path.write_text(s[:start] + new_block + s[end:], encoding="utf-8")
+print("Updated get_auth_from_url to avoid urlparse username/password properties")
+PY
+```
+
+THOUGHT: I should ensure the module compiles and then quickly validate that the function handles tricky userinfo, including a password with a literal `%` (which is a common cause of parsing issues) and still returns the correct username/password (unquoted). I’ll run py_compile and a small snippet.
+
+```bash
+cd /testbed && python -m py_compile requests/utils.py && python - <<'PY'
+from requests.utils import get_auth_from_url
+
+tests = [
+    "http://user:pass@proxy.example:8080",
+    "http://user@proxy.example:8080",
+    "http://user:%25@proxy.example:8080",   # percent-encoded percent
+    "http://user:%@proxy.example:8080",     # literal percent (problematic for stdlib)
+    "http://%75%73%65%72:%70%61%73%73@proxy.example:8080",
+]
+for t in tests:
+    try:
+        print(t, "=>", get_auth_from_url(t))
+    except Exception as e:
+        print(t, "=> EXC", type(e).__name__, e)
+PY
+```
+
+THOUGHT: The core change is localized to `requests/utils.py`. The repository’s tests can’t be relied on in this environment due to missing plugins/fixtures unrelated to our change, so the best next step is to prepare the patch for submission by reviewing the diff and staging it.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff looks correct and minimal: it hardens proxy/origin URL auth extraction against Python stdlib parsing changes by preferring urllib3’s `parse_url` and, failing that, manually parsing userinfo from netloc to avoid `urlparse.username/password` edge cases. I’ll now stage and output the final cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

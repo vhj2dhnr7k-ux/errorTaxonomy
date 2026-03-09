@@ -1,0 +1,175 @@
+THOUGHT: I need to locate where Django’s form/model form machinery sets model instance attributes from `cleaned_data` and where defaults are applied when a field is missing from submitted data. First, I’ll inspect the repository structure to find the relevant source files (likely under `django/forms/models.py` or similar).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The behavior described involves ModelForm saving/constructing a model instance from `cleaned_data`, especially when a field is absent from the submitted payload and the model has a default. The relevant logic is typically in Django’s `ModelForm` implementation (`django/forms/models.py`). I’ll search for the function that applies `cleaned_data` to the instance (often `construct_instance`) and inspect it.
+
+```bash
+cd /testbed && python -c "import os, re; import pathlib; p=pathlib.Path('django/forms/models.py'); print(p); print('exists:', p.exists());" && rg -n "construct_instance|cleaned_data|ModelForm" django/forms/models.py
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep` to locate `construct_instance` and other relevant `cleaned_data` handling inside `django/forms/models.py`, then I can inspect the exact code path that may be skipping fields with model defaults.
+
+```bash
+cd /testbed && grep -nE "construct_instance|cleaned_data|ModelForm" -n django/forms/models.py | head -n 80
+```
+
+THOUGHT: The grep output shows `construct_instance()` explicitly checks for `f.name not in cleaned_data`, which likely causes the “can’t overwrite model defaults when field missing from payload” behavior. I’ll inspect the full `construct_instance()` implementation to understand exactly when it skips setting values and how defaults are applied.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1,120p'
+```
+
+THOUGHT: The issue is in `construct_instance()`: it skips saving a field when the model has a default and the widget says the value was omitted from submitted data. That prevents a developer from setting/overriding the value via `cleaned_data` (e.g., in `Form.clean()` or from a disabled field’s initial). I’ll adjust the “leave defaults” condition to only skip when the omitted value is actually “empty” (i.e., would just clobber the default with an empty value), and also avoid indexing `form[f.name]` so explicitly-added `cleaned_data` for non-form fields won’t error.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/models.py")
+s = path.read_text(encoding="utf-8")
+
+old = """        # Leave defaults for fields that aren't in POST data, except for
+        # checkbox inputs because they don't appear in POST data if not checked.
+        if (f.has_default() and
+                form[f.name].field.widget.value_omitted_from_data(form.data, form.files, form.add_prefix(f.name))):
+            continue
+"""
+
+new = """        # Leave defaults for fields that aren't in POST data, except for
+        # checkbox inputs because they don't appear in POST data if not checked.
+        #
+        # If cleaned_data was explicitly set to a non-empty value (e.g. in
+        # Form.clean() or via a disabled field's initial), that value should
+        # override the model default even if it wasn't submitted.
+        form_field = form.fields.get(f.name)
+        if (
+            f.has_default()
+            and form_field is not None
+            and form_field.widget.value_omitted_from_data(
+                form.data, form.files, form.add_prefix(f.name)
+            )
+            and cleaned_data[f.name] in form_field.empty_values
+        ):
+            continue
+"""
+
+if old not in s:
+    raise SystemExit("Expected snippet not found; aborting to avoid corrupt edit.")
+
+path.write_text(s.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to confirm the patch applied correctly, is syntactically valid, and doesn’t introduce style/logic issues. I’ll re-display the updated `construct_instance()` section to verify the new condition and ensure it still handles the original “leave defaults when omitted” behavior while allowing non-empty `cleaned_data` to override defaults.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '25,80p'
+```
+
+Need one bash block one command. We'll run python - << script.
+THOUGHT: I’ve patched `construct_instance()` to only preserve a model field’s default when the field was omitted from submitted data *and* `cleaned_data` contains an “empty” value. Next I should quickly reproduce the reported scenario: a ModelForm that doesn’t include a model field in the submitted payload, but sets it in `clean()` via `cleaned_data`, and confirm the instance ends up with the cleaned value rather than the model default.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+)
+import django
+django.setup()
+
+from django import forms
+from django.db import models
+
+class M(models.Model):
+    a = models.IntegerField()
+    derived = models.IntegerField(default=7)
+
+    class Meta:
+        app_label = "xapp"
+
+class MF(forms.ModelForm):
+    class Meta:
+        model = M
+        fields = ["a"]  # derived is not included in the form/payload
+
+    def clean(self):
+        cd = super().clean()
+        cd["derived"] = cd["a"] + 10
+        return cd
+
+f = MF(data={"a": "2"})
+assert f.is_valid(), f.errors
+obj = f.save(commit=False)
+print("derived:", obj.derived)
+assert obj.derived == 12, obj.derived
+PY
+```
+
+THOUGHT: My first repro was flawed because the field I tried to set (`derived`) wasn’t included in `Meta.fields`, so `construct_instance()` correctly ignored it. The bug described applies when the field *is* part of the ModelForm (so it’s eligible to be saved) but is omitted from the submitted payload; then model defaults currently “win” over a value injected into `cleaned_data`. I’ll rerun a more accurate repro where the field is included in the form, omitted from POST, and set in `clean()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+)
+import django
+django.setup()
+
+from django import forms
+from django.db import models
+
+class M(models.Model):
+    a = models.IntegerField()
+    # blank=True so the form field is not required, allowing omission from POST.
+    derived = models.IntegerField(default=7, blank=True)
+
+    class Meta:
+        app_label = "xapp"
+
+class MF(forms.ModelForm):
+    class Meta:
+        model = M
+        fields = ["a", "derived"]  # derived is on the form but will be omitted from POST
+
+    def clean(self):
+        cd = super().clean()
+        cd["derived"] = cd["a"] + 10
+        return cd
+
+f = MF(data={"a": "2"})  # derived omitted
+assert f.is_valid(), f.errors
+obj = f.save(commit=False)
+print("derived:", obj.derived)
+assert obj.derived == 12, obj.derived
+PY
+```
+
+THOUGHT: The updated logic now overrides a model default when `cleaned_data` provides a non-empty value for an omitted field. Before finalizing, I should at least ensure the modified source file is syntactically valid by compiling it (and ideally the whole package) to catch any indentation/parentheses issues introduced by the edit.
+
+```bash
+cd /testbed && python -m compileall -q django/forms/models.py
+```
+
+THOUGHT: With the fix working in a targeted repro and the module compiling, I’ll now prepare the final diff for submission. No tests should be modified per instructions, so I’ll just stage the source change and show the patch.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command likely timed out because `git add -A` walked the entire large repo. I only changed one source file, so I’ll stage just that file and then show the cached diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/forms/models.py && git diff --cached
+```

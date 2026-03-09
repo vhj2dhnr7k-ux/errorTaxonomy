@@ -1,0 +1,76 @@
+diff --git a/sphinx/domains/cpp.py b/sphinx/domains/cpp.py
+index fe52d881d..17f54a46b 100644
+--- a/sphinx/domains/cpp.py
++++ b/sphinx/domains/cpp.py
+@@ -298,6 +298,9 @@ T = TypeVar('T')
+ 
+ _string_re = re.compile(r"[LuU8]?('([^'\\]*(?:\\.[^'\\]*)*)'"
+                         r'|"([^"\\]*(?:\\.[^"\\]*)*)")', re.S)
++# user-defined literal suffix (no leading \b because it can be attached to a literal)
++_udl_suffix_re = re.compile(r'[a-zA-Z_][a-zA-Z0-9_]*')
++
+ _visibility_re = re.compile(r'\b(public|private|protected)\b')
+ _operator_re = re.compile(r'''(?x)
+         \[\s*\]
+@@ -882,6 +885,27 @@ class ASTCharLiteral(ASTLiteral):
+         signode.append(nodes.Text(txt, txt))
+ 
+ 
++
++class ASTUserDefinedLiteral(ASTLiteral):
++    def __init__(self, literal: ASTLiteral, suffix: str) -> None:
++        self.literal = literal
++        self.suffix = suffix
++
++    def _stringify(self, transform: StringifyTransform) -> str:
++        return transform(self.literal) + self.suffix
++
++    def get_id(self, version: int) -> str:
++        # Not a full Itanium encoding of UDLs, but stable and unambiguous within Sphinx.
++        # Keep the wrapped literal's id and add a suffix marker with a length prefix.
++        return self.literal.get_id(version) + 'U' + str(len(self.suffix)) + self.suffix
++
++    def describe_signature(self, signode: TextElement, mode: str,
++                           env: "BuildEnvironment", symbol: "Symbol") -> None:
++        self.literal.describe_signature(signode, mode, env, symbol)
++        signode.append(nodes.Text(self.suffix, self.suffix))
++
++
++
+ class ASTThisLiteral(ASTExpression):
+     def _stringify(self, transform: StringifyTransform) -> str:
+         return "this"
+@@ -4664,18 +4688,30 @@ class DefinitionParser(BaseParser):
+             if self.match(regex):
+                 while self.current_char in 'uUlLfF':
+                     self.pos += 1
+-                return ASTNumberLiteral(self.definition[pos:self.pos])
++                lit = ASTNumberLiteral(self.definition[pos:self.pos])
++                # user-defined literal suffix (e.g., 1_km, 6.626e-34q_J)
++                if self.match(_udl_suffix_re):
++                    lit = ASTUserDefinedLiteral(lit, self.matched_text)
++                return lit
+ 
+         string = self._parse_string()
+         if string is not None:
+-            return ASTStringLiteral(string)
++            lit = ASTStringLiteral(string)
++            # user-defined literal suffix (e.g., "foo"_bar)
++            if self.match(_udl_suffix_re):
++                lit = ASTUserDefinedLiteral(lit, self.matched_text)
++            return lit
+ 
+         # character-literal
+         if self.match(char_literal_re):
+             prefix = self.last_match.group(1)  # may be None when no prefix
+             data = self.last_match.group(2)
+             try:
+-                return ASTCharLiteral(prefix, data)
++                lit = ASTCharLiteral(prefix, data)
++                # user-defined literal suffix (e.g., 'x'_tag)
++                if self.match(_udl_suffix_re):
++                    lit = ASTUserDefinedLiteral(lit, self.matched_text)
++                return lit
+             except UnicodeDecodeError as e:
+                 self.fail("Can not handle character literal. Internal error was: %s" % e)
+             except UnsupportedMultiCharacterCharLiteral:

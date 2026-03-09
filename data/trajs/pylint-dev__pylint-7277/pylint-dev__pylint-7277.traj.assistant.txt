@@ -1,0 +1,341 @@
+THOUGHT: I need to locate the exact code in this checkout that manipulates `sys.path` (referenced as `pylint/__init__.py` around line ~99 in the PR). First I’ll inspect the repository structure to find the relevant files and confirm where the change should be made.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous command failed because the `-la` flags were garbled (likely due to a non-ASCII dash). I’ll rerun the directory listing with standard ASCII flags to inspect the repo structure and locate the `pylint` package.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to inspect the code in `pylint/__init__.py` where it adjusts `sys.path`, to understand the current behavior and how it decides to remove the first entry. I’ll print the relevant section with line numbers for context.
+
+```bash
+cd /testbed && nl -ba pylint/__init__.py | sed -n '1,180p'
+```
+
+THOUGHT: The bug is that `modify_sys_path()` blindly does `sys.path.pop(0)`, which can remove a non-CWD entry (e.g., an extension prepends its bundled libs). I’ll update `modify_sys_path()` to only remove `sys.path[0]` when it actually represents the CWD (i.e., `""`, `"."`, or `os.getcwd()`), and I’ll also guard the later `pop()` calls so they only remove entries when the targeted element is CWD-like. This keeps the original intent while preventing accidental removal of arbitrary paths.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+path = Path("pylint/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+pattern = re.compile(r"^def modify_sys_path\(\) -> None:\n(?:^[ \t].*\n)+", re.M)
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Could not find modify_sys_path() block to replace")
+
+new_block = """def modify_sys_path() -> None:
+    \"\"\"Modify sys path for execution as Python module.
+
+    Strip out the current working directory from sys.path.
+    Having the working directory in `sys.path` means that `pylint` might
+    inadvertently import user code from modules having the same name as
+    stdlib or pylint's own modules.
+    CPython issue: https://bugs.python.org/issue33053
+
+    - Remove the first entry *if* it is the working directory (or an alias for it).
+      When executed with ``-m``, this is usually ``""``.
+    - Remove the working directory from the second and third entries
+      if PYTHONPATH includes a ":" at the beginning or the end.
+      https://github.com/PyCQA/pylint/issues/3636
+      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will
+      only be added once.
+    - Don't remove the working directory from the rest. It will be included
+      if pylint is installed in an editable configuration (as the last item).
+      https://github.com/PyCQA/pylint/issues/4161
+    \"\"\"
+    env_pythonpath = os.environ.get("PYTHONPATH", "")
+    cwd = os.getcwd()
+
+    def _is_cwd_path(entry: str) -> bool:
+        if entry in ("", "."):
+            return True
+        # Compare normalized absolute paths. We avoid os.path.samefile here
+        # since sys.path entries might not exist on disk (e.g. zipimport).
+        try:
+            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)
+        except OSError:
+            return False
+
+    removed_first = False
+    if sys.path and _is_cwd_path(sys.path[0]):
+        sys.path.pop(0)
+        removed_first = True
+
+    if env_pythonpath.startswith(":") and env_pythonpath not in (f":{cwd}", ":."):
+        # When PYTHONPATH starts with ":" an empty entry is inserted near the front.
+        idx = 0 if removed_first else 1
+        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):
+            sys.path.pop(idx)
+    elif env_pythonpath.endswith(":") and env_pythonpath not in (f"{cwd}:", ".:"):
+        # When PYTHONPATH ends with ":" an empty entry is inserted near the front.
+        idx = 1 if removed_first else 2
+        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):
+            sys.path.pop(idx)
+"""
+
+text2 = text[: m.start()] + new_block + text[m.end() :]
+path.write_text(text2, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I should re-open the modified portion to ensure the edit is correct, consistent with style, and didn’t accidentally alter surrounding code. I’ll print the updated section with line numbers.
+
+```bash
+cd /testbed && nl -ba pylint/__init__.py | sed -n '70,170p'
+```
+
+THOUGHT: The file is now syntactically broken because my earlier replacement failed to fully remove the old `modify_sys_path()` body, leaving duplicated text/code after the new function. I need to replace the entire `modify_sys_path()` function block cleanly (from its `def` line up to just before `version = __version__`) with the corrected implementation, ensuring no stray leftover lines remain.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+path = Path("pylint/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+start = text.find("def modify_sys_path() -> None:")
+if start == -1:
+    raise SystemExit("modify_sys_path() not found")
+
+marker = "\n\nversion = __version__"
+end = text.find(marker, start)
+if end == -1:
+    raise SystemExit("Could not find 'version = __version__' marker after modify_sys_path()")
+
+new_func = """def modify_sys_path() -> None:
+    \"\"\"Modify sys path for execution as Python module.
+
+    Strip out the current working directory from sys.path.
+    Having the working directory in `sys.path` means that `pylint` might
+    inadvertently import user code from modules having the same name as
+    stdlib or pylint's own modules.
+    CPython issue: https://bugs.python.org/issue33053
+
+    - Remove the first entry *if* it is the working directory (or an alias for it).
+      When executed with ``-m``, this is usually ``""``.
+    - Remove the working directory from the second and third entries
+      if PYTHONPATH includes a ":" at the beginning or the end.
+      https://github.com/PyCQA/pylint/issues/3636
+      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will
+      only be added once.
+    - Don't remove the working directory from the rest. It will be included
+      if pylint is installed in an editable configuration (as the last item).
+      https://github.com/PyCQA/pylint/issues/4161
+    \"\"\"
+    env_pythonpath = os.environ.get("PYTHONPATH", "")
+    cwd = os.getcwd()
+
+    def _is_cwd_path(entry: str) -> bool:
+        if entry in ("", "."):
+            return True
+        # Compare normalized absolute paths. We avoid os.path.samefile here
+        # since sys.path entries might not exist on disk (e.g. zipimport).
+        try:
+            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)
+        except OSError:
+            return False
+
+    removed_first = False
+    if sys.path and _is_cwd_path(sys.path[0]):
+        sys.path.pop(0)
+        removed_first = True
+
+    if env_pythonpath.startswith(":") and env_pythonpath not in (f":{cwd}", ":."):
+        # When PYTHONPATH starts with ":" an empty entry is inserted near the front.
+        idx = 0 if removed_first else 1
+        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):
+            sys.path.pop(idx)
+    elif env_pythonpath.endswith(":") and env_pythonpath not in (f"{cwd}:", ".:"):
+        # When PYTHONPATH ends with ":" an empty entry is inserted near the front.
+        idx = 1 if removed_first else 2
+        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):
+            sys.path.pop(idx)
+"""
+
+text2 = text[:start] + new_func + text[end:]
+path.write_text(text2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I need to confirm the function is now correct and there are no leftover duplicated lines. I’ll print around the function end and the `version` assignment to ensure the file is clean.
+
+```bash
+cd /testbed && nl -ba pylint/__init__.py | sed -n '70,165p'
+```
+
+THOUGHT: To ensure the fix actually addresses the reported `runpy.run_module('pylint', run_name="__main__", alter_sys=True)` scenario, I need to inspect how pylint runs as a module and where `modify_sys_path()` is called (likely in `pylint/__main__.py`). I’ll open that file to confirm the execution flow.
+
+```bash
+cd /testbed && nl -ba pylint/__main__.py | sed -n '1,200p'
+```
+
+THOUGHT: I should now reproduce the reported failure mode: a non-CWD entry at the front of `sys.path` gets removed when running pylint via `runpy.run_module(..., alter_sys=True)`. I’ll run a small Python snippet that inserts `"something"` into `sys.path`, runs pylint as `__main__` via `runpy`, catches `SystemExit`, and then prints whether `"something"` is still present at the front (or at least still in `sys.path`) after execution.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+import runpy
+
+sys.path.insert(0, "something")
+before = list(sys.path)
+
+try:
+    runpy.run_module("pylint", run_name="__main__", alter_sys=True)
+except SystemExit as e:
+    # Expected: pylint usually exits after running/printing usage depending on argv.
+    exit_code = e.code
+else:
+    exit_code = None
+
+after = list(sys.path)
+
+print("exit_code:", exit_code)
+print("before_head:", before[:5])
+print("after_head :", after[:5])
+print('something_in_sys_path:', "something" in after)
+print('something_is_first   :', after and after[0] == "something")
+PY
+```
+
+THOUGHT: My current fix prevents popping a non-CWD entry at `sys.path[0]`, but it also stops stripping the actual CWD if it’s shifted to `sys.path[1]` (e.g., when a tool prepends its own path). To stay consistent with the docstring (“strip out the current working directory”) while preserving prepended paths, I’ll adjust the logic to: (1) remove a CWD-like entry from index 0, otherwise index 1; then (2) apply the PYTHONPATH leading/trailing “:” logic by removing CWD-like entries from the expected nearby indices (0/1 for leading “:”, and 1/2 for trailing “:”), always guarded by a CWD check.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+path = Path("pylint/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+start = text.find("def modify_sys_path() -> None:")
+marker = "\n\nversion = __version__"
+end = text.find(marker, start)
+if start == -1 or end == -1:
+    raise SystemExit("Could not locate modify_sys_path() block")
+
+new_func = """def modify_sys_path() -> None:
+    \"\"\"Modify sys path for execution as Python module.
+
+    Strip out the current working directory from sys.path.
+    Having the working directory in `sys.path` means that `pylint` might
+    inadvertently import user code from modules having the same name as
+    stdlib or pylint's own modules.
+    CPython issue: https://bugs.python.org/issue33053
+
+    - Remove the first entry if it is the current working directory (or an alias for it).
+      When executed with ``-m``, this is usually ``""``.
+    - Remove the working directory from the second and third entries
+      if PYTHONPATH includes a ":" at the beginning or the end.
+      https://github.com/PyCQA/pylint/issues/3636
+      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will
+      only be added once.
+    - Don't remove the working directory from the rest. It will be included
+      if pylint is installed in an editable configuration (as the last item).
+      https://github.com/PyCQA/pylint/issues/4161
+    \"\"\"
+    env_pythonpath = os.environ.get("PYTHONPATH", "")
+    cwd = os.getcwd()
+
+    def _is_cwd_path(entry: str) -> bool:
+        if entry in ("", "."):
+            return True
+        # Compare normalized absolute paths. We avoid os.path.samefile here
+        # since sys.path entries might not exist on disk (e.g. zipimport).
+        try:
+            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)
+        except OSError:
+            return False
+
+    def _pop_if_cwd(indices: tuple[int, ...]) -> None:
+        \"\"\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\"\"\"
+        for idx in indices:
+            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):
+                sys.path.pop(idx)
+                return
+
+    # Usual case is sys.path[0] ("" or cwd). If something prepends sys.path[0],
+    # try sys.path[1] as well to still remove the CWD entry without removing
+    # the prepended path.
+    _pop_if_cwd((0, 1))
+
+    if env_pythonpath.startswith(":") and env_pythonpath not in (f":{cwd}", ":."):
+        # PYTHONPATH starting with ":" inserts an empty (CWD) entry near the front.
+        _pop_if_cwd((0, 1))
+    elif env_pythonpath.endswith(":") and env_pythonpath not in (f"{cwd}:", ".:"):
+        # PYTHONPATH ending with ":" inserts an empty (CWD) entry near the front.
+        _pop_if_cwd((1, 2))
+"""
+
+text2 = text[:start] + new_func + text[end:]
+path.write_text(text2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll re-check the updated function to ensure it’s clean, no duplicates, and the logic reads correctly.
+
+```bash
+cd /testbed && nl -ba pylint/__init__.py | sed -n '70,165p'
+```
+
+THOUGHT: I need to rerun the reported reproduction while suppressing pylint’s large help output, so I can see the key sys.path assertions. I’ll run the same `runpy.run_module` snippet but redirect stdout/stderr to in-memory buffers and then print just whether the inserted `"something"` stayed first and whether the CWD-like entry was removed from the front portion.
+
+```bash
+cd /testbed && python - <<'PY'
+import io
+import os
+import sys
+import runpy
+import contextlib
+
+sys.path.insert(0, "something")
+before = list(sys.path)
+
+buf_out, buf_err = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+    try:
+        runpy.run_module("pylint", run_name="__main__", alter_sys=True)
+    except SystemExit as e:
+        exit_code = e.code
+    else:
+        exit_code = None
+
+after = list(sys.path)
+
+cwd = os.getcwd()
+def is_cwd_like(p: str) -> bool:
+    if p in ("", "."):
+        return True
+    try:
+        return os.path.normcase(os.path.abspath(p)) == os.path.normcase(cwd)
+    except OSError:
+        return False
+
+print("exit_code:", exit_code)
+print("before_head:", before[:6])
+print("after_head :", after[:6])
+print("something_is_first:", bool(after) and after[0] == "something")
+print("cwd_like_in_first3_after:", [p for p in after[:3] if is_cwd_like(p)])
+PY
+```
+
+THOUGHT: Before submitting, I should sanity-check that `pylint` still imports and `modify_sys_path()` runs without exceptions in a normal import context (no huge output). Then I’ll stage changes and show the diff for review in the final submission step.
+
+```bash
+cd /testbed && python -c "import pylint; pylint.modify_sys_path(); print('ok')" && git diff
+```
+
+THOUGHT: The diff looks good and only touches the intended source file. Per instructions, I should now submit by staging all changes and outputting the cached diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

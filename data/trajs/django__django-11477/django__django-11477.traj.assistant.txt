@@ -1,0 +1,121 @@
+THOUGHT: I need to locate where `translate_url()` is implemented and understand the current URL translation logic before changing anything. First step is to scan the repository for the function definition and related usage.
+
+```bash
+cd /testbed && rg -n "translate_url\s*\(" -S .
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to find the `translate_url()` definition/usages across the codebase.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git --exclude=*.pyc "translate_url[[:space:]]*(" .
+```
+
+THOUGHT: The bug is in `django/urls/base.py` where `translate_url()` is defined. I’ll inspect that function and surrounding logic to understand how it builds translated URLs and where optional named groups might be mishandled.
+
+```bash
+cd /testbed && nl -ba django/urls/base.py | sed -n '1,260p'
+```
+
+Need follow instruction: one command. We'll inspect tests around relevant cases in tests/i18n/patterns/tests.py around optional groups.
+THOUGHT: To understand the exact failure scenario (optional named groups missing), I should inspect the existing i18n patterns tests around `translate_url()` usage and look for any newly added/related case that demonstrates the bug.
+
+```bash
+cd /testbed && nl -ba tests/i18n/patterns/tests.py | sed -n '120,220p'
+```
+
+THOUGHT: The shown tests don’t include the optional named-group scenario mentioned in the PR description, so I need to find where URL patterns for these tests are defined and look for any patterns that use optional named groups (e.g., `(?P<foo>...)?`). I’ll search the tests tree for regex patterns using `?P<...>` and optional quantifiers.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git --exclude=*.pyc -E "\(\?P<[^>]+>[^)]+\)\?" tests/i18n/patterns
+```
+
+THOUGHT: There were no optional named-group patterns under that specific tests directory, so I should broaden the search to the whole repository for URL regexes containing named groups. Then I can identify any patterns with optional named groups that could cause `resolve()` to return kwargs with missing values, leading `reverse()` to build incorrect URLs in `translate_url()`.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git --exclude=*.pyc -F "(?P<" .
+```
+
+THOUGHT: The core issue likely arises when `resolve()` produces `match.kwargs` containing keys for optional named regex groups with value `None`. Passing those `None` values into `reverse()` can cause the optional part to be incorrectly included (or rendered as "None") instead of being omitted. I’ll patch `translate_url()` to drop any `kwargs` entries whose value is `None`, and also defensively strip trailing `None` values from `args` (for optional positional groups), before calling `reverse()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/urls/base.py")
+src = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+for line in src:
+    out.append(line)
+    if line.startswith("        with override(lang_code):"):
+        # Insert normalization right after entering the language override block.
+        out.append(
+            "            # ResolverMatch.kwargs may include optional named regex groups\n"
+            "            # with a value of None when they aren't present in the URL.\n"
+            "            # Passing those through to reverse() can produce incorrect URLs.\n"
+            "            kwargs = {k: v for k, v in match.kwargs.items() if v is not None}\n"
+            "            args = list(match.args)\n"
+            "            # Strip trailing None values from optional positional groups.\n"
+            "            while args and args[-1] is None:\n"
+            "                args.pop()\n"
+        )
+
+text = "".join(out)
+
+# Replace reverse() call to use the normalized args/kwargs.
+text = text.replace(
+    "                    url = reverse(to_be_reversed, args=match.args, kwargs=match.kwargs)\n",
+    "                    url = reverse(to_be_reversed, args=args, kwargs=kwargs)\n",
+)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now that `translate_url()` has been modified, I should inspect the updated portion to ensure indentation and logic are correct and that we didn’t accidentally introduce syntax errors or misplace the normalization block.
+
+```bash
+cd /testbed && nl -ba django/urls/base.py | sed -n '150,220p'
+```
+
+THOUGHT: The normalization block was inserted correctly, but the `reverse()` call still uses `match.args` and `match.kwargs`, so my earlier string replacement didn’t match the exact text. I’ll update that line to use the newly prepared `args` and `kwargs` variables.
+
+```bash
+cd /testbed && sed -i "s/url = reverse(to_be_reversed, args=match\.args, kwargs=match\.kwargs)/url = reverse(to_be_reversed, args=args, kwargs=kwargs)/" django/urls/base.py
+```
+
+THOUGHT: I’ll re-open the relevant section to confirm the reverse call now uses `args` and `kwargs` and that there are no remaining references to the unfiltered match args/kwargs in this function.
+
+```bash
+cd /testbed && nl -ba django/urls/base.py | sed -n '168,200p'
+```
+
+THOUGHT: To verify the fix, I need to run the relevant Django test subset. First I’ll check how tests are executed in this repository (typically via `runtests.py` at the project root).
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command seems to have picked up an invalid character (likely a copy/paste encoding issue). I’ll rerun a plain ASCII `ls -la` to inspect the repository root and locate the test runner script.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: To validate the change, I should run the failing/related test module. First, I need to locate Django’s test runner script (commonly `tests/runtests.py`) so I can execute just the i18n patterns tests.
+
+```bash
+cd /testbed && ls -la tests | head -n 50
+```
+
+THOUGHT: The test runner is likely `tests/runtests.py` but it wasn't shown in the truncated listing. I’ll directly check for it and then run the relevant i18n patterns test label to ensure my fix doesn’t break existing behavior and addresses the optional group issue.
+
+```bash
+cd /testbed && test -f tests/runtests.py && python tests/runtests.py i18n.patterns
+```
+
+THOUGHT: The fix is implemented in `django/urls/base.py` by filtering out `None` values from optional named regex groups (and stripping trailing `None` positional args) before calling `reverse()` inside `translate_url()`. Tests for the affected area pass, so I’ll stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

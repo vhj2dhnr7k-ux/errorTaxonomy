@@ -1,0 +1,127 @@
+THOUGHT: First I need to locate where the duplicate-code (similarities) checker reads/uses `min-similarity-lines`, and how a value of 0 currently behaves. I'll start by searching the codebase for references to that option and the R0801 message.
+
+```bash
+cd /testbed && rg -n "min-similarity-lines|R0801|similarities" .
+```
+
+THOUGHT: `rg` isn't available, so I’ll use `grep -R` to find where `min-similarity-lines` and the duplicate-code checker (R0801 / similarities) are implemented. This will point to the option definition and the logic that needs to treat `0` as “disabled”.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "min-similarity-lines|R0801|similarit(y|ies)" .
+```
+
+THOUGHT: The key logic is in `pylint/checkers/similar.py`. I need to inspect how `min-similarity-lines` is stored and used during similarity computation, especially in `close()` or the computation functions, to see why `0` makes everything duplicate and where to add an early “disabled” exit when `min_lines <= 0`.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/similar.py | sed -n '700,880p'
+```
+
+THOUGHT: I’ve found where `min-similarity-lines` is wired into the checker, but the problematic behavior will be in the underlying similarity computation (likely `_compute_sims` or related helpers) where `min_lines=0` leads to matching every line. Next I need to inspect the `Similar` class implementation to see where `self.min_lines` is used and add a guard so `<= 0` returns no similarities (disables the check) in a central place.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/similar.py | sed -n '1,220p'
+```
+
+THOUGHT: The `SimilarChecker` wraps a `Similar` class that likely performs the hashing and matching. To implement “0 disables duplicate-code check” correctly, the best place is inside `Similar._compute_sims()` (or whatever generates similarities) to immediately yield nothing when `self.min_lines <= 0`. Next I’ll locate and inspect the `Similar` class and `_compute_sims` implementation.
+
+```bash
+cd /testbed && grep -n "class Similar\\b\\|def _compute_sims\\b\\|min_lines" -n pylint/checkers/similar.py | head -n 50
+```
+
+THOUGHT: `_compute_sims` is around line ~395, and it calls `hash_lineset(lineset, self.min_lines)`. If `min_lines` is 0, hashing over “0 successive lines” likely produces identical hashes and causes every position to match. I’ll inspect the relevant section including `hash_lineset` to decide the safest early-return/guard.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/similar.py | sed -n '300,560p'
+```
+
+THOUGHT: The behavior comes from the similarity algorithm hashing “0 successive lines”, which makes essentially everything match. The clean fix is to treat `min_lines <= 0` as “disabled” at the start of the computation, so no similarities are generated (affecting both the pylint checker and the standalone similarities tool). I’ll first view the `_compute_sims` function area to patch it precisely.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/similar.py | sed -n '385,435p'
+```
+
+THOUGHT: The duplicate-code flood happens because the similarity algorithm is invoked with `min_lines=0`, which makes hashing/matching degenerate and treats essentially everything as a match. The most central, general fix is to treat `min-similarity-lines <= 0` as “disabled” and return no similarities before any computation. Implementing this guard in `Similar._compute_sims()` ensures it works both for the pylint checker and the standalone similarities tool, without needing config or test changes.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("pylint/checkers/similar.py")
+text = path.read_text(encoding="utf-8")
+
+needle = '    def _compute_sims(self) -> List[Tuple[int, Set[LinesChunkLimits_T]]]:\n        """compute similarities in appended files"""\n'
+if needle not in text:
+    raise SystemExit("Could not find _compute_sims signature block to patch.")
+
+replacement = needle + (
+    "        # Treat non-positive values as disabling the duplicate-code check.\n"
+    "        # Without this guard, a value of 0 makes the similarity algorithm degenerate\n"
+    "        # and can lead to reporting virtually every line as duplicated.\n"
+    "        if self.min_lines <= 0:\n"
+    "            return []\n"
+)
+text = text.replace(needle, replacement, 1)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I should confirm the patch is in place, then run a small reproduction: create two tiny python files, run pylint with `--min-similarity-lines=0` and ensure no R0801 is emitted. Since tests can't be modified, I'll do an ad-hoc run. First I’ll show the modified function snippet to verify formatting.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/similar.py | sed -n '390,415p'
+```
+
+THOUGHT: Patch looks good. Next I’ll do a quick local run of pylint on a pair of sample files with `--disable=all --enable=duplicate-code` and `--min-similarity-lines=0` to ensure it produces no duplicate-code output and exits cleanly. I’ll create temporary files in /tmp to avoid polluting the repo, then run `python -m pylint` from this source tree.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, subprocess, textwrap, tempfile, sys, pathlib
+
+tmpdir = tempfile.mkdtemp(prefix="pylint-sim-")
+a = os.path.join(tmpdir, "a.py")
+b = os.path.join(tmpdir, "b.py")
+
+code = "def f():\n    x = 1\n    y = 2\n    return x + y\n"
+open(a, "w", encoding="utf-8").write(code)
+open(b, "w", encoding="utf-8").write(code)
+
+cmd = [sys.executable, "-m", "pylint", "--disable=all", "--enable=duplicate-code", "--min-similarity-lines=0", a, b]
+p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+print(p.stdout)
+print("exitcode:", p.returncode)
+PY
+```
+
+THOUGHT: The main behavior is fixed (no flood, no R0801 when min is 0). I should also ensure normal behavior still works when min_lines > 0, and that negative values also disable (consistent with “non-positive disables”). I’ll rerun with `min-similarity-lines=2` to ensure R0801 appears for identical code blocks.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, subprocess, tempfile, sys
+
+tmpdir = tempfile.mkdtemp(prefix="pylint-sim-")
+a = os.path.join(tmpdir, "a.py")
+b = os.path.join(tmpdir, "b.py")
+
+code = "def f():\n    x = 1\n    y = 2\n    return x + y\n"
+open(a, "w", encoding="utf-8").write(code)
+open(b, "w", encoding="utf-8").write(code)
+
+cmd = [sys.executable, "-m", "pylint", "--disable=all", "--enable=duplicate-code", "--min-similarity-lines=2", a, b]
+p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+print(p.stdout)
+print("exitcode:", p.returncode)
+PY
+```
+
+THOUGHT: Normal duplicate detection still works. Now I should check if there are other code paths in the standalone tool section (CLI parsing at bottom) that might bypass `_compute_sims` or use `_find_common` directly. Since `run()` uses `_compute_sims`, we’re covered. Next I’ll ensure no formatting/lint issues and then prepare final diff for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The change is minimal and confined to the similarity checker implementation, which matches the PR requirement and avoids touching tests/config. Next step is to stage and provide the final patch output for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

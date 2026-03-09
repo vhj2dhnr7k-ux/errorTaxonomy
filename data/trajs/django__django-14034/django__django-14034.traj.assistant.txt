@@ -1,0 +1,288 @@
+THOUGHT: I need to locate the implementation of `MultiValueField` in this codebase to understand why required subfields are ignored when the overall `MultiValueField` is `required=False` and `require_all_fields=False`. First I’ll scan the repository to find where `MultiValueField` is defined.
+
+```bash
+cd /testbed && rg -n "class MultiValueField|MultiValueField\(" -S .
+```
+
+THOUGHT: `rg` isn’t available here, so I’ll use `grep -R` to locate where `MultiValueField` is defined/used. Once found, I can inspect the validation logic that decides when to validate subfields vs treat the whole field as empty.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "class MultiValueField\|MultiValueField(" .
+```
+
+THOUGHT: The recursive grep over the whole repo likely timed out due to size. I’ll first list the top-level structure to narrow the search to likely locations (e.g., `django/forms/fields.py`) and then search within that smaller directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django source tree; `MultiValueField` should live under `django/forms/fields.py` (or nearby). To avoid a slow repo-wide search, I’ll grep only within `django/forms` for the class definition and relevant references.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "class MultiValueField" django/forms
+```
+
+THOUGHT: Now I need to inspect the `MultiValueField` implementation around that line, especially `clean()`, `validate()`, and handling of `required`/`require_all_fields` and `empty_values`. I’ll print a chunk of `django/forms/fields.py` around the class.
+
+```bash
+cd /testbed && nl -ba django/forms/fields.py | sed -n '900,1100p'
+```
+
+THOUGHT: The early-return in `MultiValueField.clean()` treats “all sub-values empty” as an empty overall value and returns `compress([])` when `MultiValueField.required=False`, which bypasses validation of individually-required subfields when `require_all_fields=False`. I’ll adjust that logic so that, when `require_all_fields=False` and any subfield is `required=True`, Django doesn’t short-circuit on all-empty input; instead it proceeds through per-subfield validation (raising the existing “incomplete” error for required-but-empty subfields). I’ll patch `django/forms/fields.py` accordingly.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/fields.py")
+text = path.read_text(encoding="utf-8")
+
+old = """        if not value or isinstance(value, (list, tuple)):
+            if not value or not [v for v in value if v not in self.empty_values]:
+                if self.required:
+                    raise ValidationError(self.error_messages['required'], code='required')
+                else:
+                    return self.compress([])
+        else:
+            raise ValidationError(self.error_messages['invalid'], code='invalid')
+"""
+
+new = """        if not value or isinstance(value, (list, tuple)):
+            if not value or not [v for v in value if v not in self.empty_values]:
+                if self.required:
+                    raise ValidationError(self.error_messages['required'], code='required')
+                # Don't short-circuit to an empty value when require_all_fields is
+                # False and there are required subfields. In that case, validate
+                # the required subfields and raise the appropriate 'incomplete'
+                # error(s) below.
+                if not self.require_all_fields and any(f.required for f in self.fields):
+                    if not isinstance(value, (list, tuple)):
+                        value = [None] * len(self.fields)
+                else:
+                    return self.compress([])
+        else:
+            raise ValidationError(self.error_messages['invalid'], code='invalid')
+"""
+
+if old not in text:
+    raise SystemExit("Expected snippet not found; aborting to avoid corrupt edit.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I’ve changed the short-circuit behavior, but I need to verify it fixes the reported cases without breaking basic form operation. I’ll run a small standalone script that configures minimal Django settings, defines the fields/form exactly like the PR description, and checks `is_valid()` for both scenarios.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(SECRET_KEY="x", USE_I18N=False)
+
+import django
+django.setup()
+
+from django.forms import Form, CharField, MultiValueField, MultiWidget
+
+class MF(MultiValueField):
+    widget = MultiWidget
+    def __init__(self):
+        fields = [
+            CharField(required=False),
+            CharField(required=True),
+        ]
+        widget = self.widget(widgets=[f.widget for f in fields], attrs={})
+        super().__init__(
+            fields=fields,
+            widget=widget,
+            require_all_fields=False,
+            required=False,
+        )
+    def compress(self, value):
+        return []
+
+class F(Form):
+    mf = MF()
+
+f1 = F({'mf_0': '', 'mf_1': ''})
+print("case1 is_valid:", f1.is_valid(), "errors:", f1.errors.as_json())
+
+f2 = F({'mf_0': 'xxx', 'mf_1': ''})
+print("case2 is_valid:", f2.is_valid(), "errors:", f2.errors.as_json())
+PY
+```
+
+THOUGHT: The reproduction now matches the expected invalid/valid behavior for required subfields. I should sanity-check that the original “short-circuit to empty” behavior remains for the common case where no subfields are required (so optional MultiValueField with all-optional subfields still validates as empty and returns `compress([])`). I’ll run a quick script with all subfields `required=False` to confirm `is_valid()` is True for all-empty input.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(SECRET_KEY="x", USE_I18N=False)
+
+import django
+django.setup()
+
+from django.forms import Form, CharField, MultiValueField, MultiWidget
+
+class MFAllOptional(MultiValueField):
+    widget = MultiWidget
+    def __init__(self):
+        fields = [CharField(required=False), CharField(required=False)]
+        widget = self.widget(widgets=[f.widget for f in fields], attrs={})
+        super().__init__(
+            fields=fields,
+            widget=widget,
+            require_all_fields=False,
+            required=False,
+        )
+    def compress(self, value):
+        return ["COMPRESSED", value]
+
+class F(Form):
+    mf = MFAllOptional()
+
+f = F({'mf_0': '', 'mf_1': ''})
+print("is_valid:", f.is_valid())
+print("cleaned_data:", f.cleaned_data if f.is_valid() else None)
+print("errors:", f.errors.as_json())
+PY
+```
+
+THOUGHT: The fix seems to work for the reported reproduction and preserves the empty-short-circuit for fully-optional subfields. Next I should inspect the actual diff to ensure it’s minimal, readable, and in the right place (no unintended whitespace/syntax issues) before staging for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: Before submitting, I want to run the existing Django test(s) around `MultiValueField` to ensure this change doesn’t break expected behavior. I’ll quickly locate relevant test modules under `tests/forms_tests` that mention `MultiValueField` so I can run a focused subset next.
+
+```bash
+cd /testbed && grep -RIn "MultiValueField" tests/forms_tests | head -n 50
+```
+
+THOUGHT: There are dedicated tests for `MultiValueField`. To ensure this change is consistent with existing expectations, I’ll run the focused test module for multivalue fields (fast, avoids running the whole suite) using pytest if available in this environment.
+
+```bash
+cd /testbed && python -m pytest -q tests/forms_tests/field_tests/test_multivaluefield.py
+```
+
+THOUGHT: Pytest isn’t installed; Django’s own test suite is typically run via `tests/runtests.py`. I’ll run the focused `forms_tests.field_tests.test_multivaluefield` tests using that runner to confirm nothing regressed.
+
+```bash
+cd /testbed && python tests/runtests.py forms_tests.field_tests.test_multivaluefield -v 2
+```
+
+THOUGHT: The dedicated multivaluefield tests passed, but there are also `MultiValueField` behavior tests in `tests/forms_tests/tests/test_forms.py` around `require_all_fields=False` and optional/required combinations. I’ll run just that module’s relevant tests by targeting the likely test case class (or at least the module) via the Django test runner, keeping scope narrow to avoid a long run.
+
+```bash
+cd /testbed && python tests/runtests.py forms_tests.tests.test_forms -v 1
+```
+
+THOUGHT: The previous change broke an existing Django test that calls `MultiValueField.clean('')` directly and expects an optional MultiValueField to treat a bare empty string as “no input” (returning the compressed empty value) rather than validating required subfields. To reconcile the PR scenario (list of subwidget values) with this expectation, I’ll inspect the relevant tests around the failing lines to understand the intended distinction between `''` and `['', '']` inputs.
+
+```bash
+cd /testbed && nl -ba tests/forms_tests/tests/test_forms.py | sed -n '3030,3120p'
+```
+
+THOUGHT: My previous change made `MultiValueField.clean('')` validate subfields (raising “incomplete”), which breaks existing Django behavior/tests that treat a bare empty value (`''`, `None`, `[]`) as “no input” when the parent field is optional. To satisfy the PR scenario without breaking that, I’ll refine the logic: keep the short-circuit for truly empty overall values, but *don’t* short-circuit when the input is an explicit list/tuple where all entries are empty and `require_all_fields=False` and any subfield is required. That makes a bound form submission of `['', '']` fail while keeping `clean('')/clean(None)/clean([])` as empty/valid when optional.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/forms/fields.py")
+s = path.read_text(encoding="utf-8")
+
+# Replace the entire early-type/emptiness handling block in MultiValueField.clean().
+pattern = re.compile(
+    r"""(?ms)^\s*if self\.disabled and not isinstance\(value, list\):\n\s*value = self\.widget\.decompress\(value\)\n\s*if not value or isinstance\(value, \(list, tuple\)\):\n\s*if not value or not \[v for v in value if v not in self\.empty_values\]:\n\s*if self\.required:\n\s*raise ValidationError\(self\.error_messages\['required'\], code='required'\)\n(?:.*?\n)*?\s*else:\n\s*return self\.compress\(\[\]\)\n\s*else:\n\s*raise ValidationError\(self\.error_messages\['invalid'\], code='invalid'\)\n""",
+)
+
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Couldn't find expected MultiValueField.clean() prologue block to replace.")
+
+replacement = """        if self.disabled and not isinstance(value, list):
+            value = self.widget.decompress(value)
+
+        # Treat bare empty values as "no input" and short-circuit to the empty
+        # compressed value when this field isn't required.
+        if not value:
+            if self.required:
+                raise ValidationError(self.error_messages['required'], code='required')
+            return self.compress([])
+
+        if isinstance(value, (list, tuple)):
+            # If all widget values are empty, this would normally be treated as
+            # "no input". However, when require_all_fields=False and any
+            # subfield is required, consider this an incomplete input so that
+            # required subfields aren't silently ignored.
+            if not [v for v in value if v not in self.empty_values]:
+                if self.required:
+                    raise ValidationError(self.error_messages['required'], code='required')
+                if not self.require_all_fields and any(f.required for f in self.fields):
+                    pass
+                else:
+                    return self.compress([])
+        else:
+            raise ValidationError(self.error_messages['invalid'], code='invalid')
+"""
+
+s2 = s[:m.start()] + replacement + s[m.end():]
+path.write_text(s2, encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now rerun the previously failing `forms_tests.tests.test_forms` module to confirm the refined behavior passes existing tests, and then rerun the PR reproduction script to ensure the new expected failure for `['', '']` still occurs in a form submission.
+
+```bash
+cd /testbed && python tests/runtests.py forms_tests.tests.test_forms -v 1
+```
+
+THOUGHT: Core tests now pass. I’ll rerun the original reproduction to confirm that when both subwidgets submit empty strings for an optional MultiValueField with a required subfield and require_all_fields=False, the form is invalid as desired.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(SECRET_KEY="x", USE_I18N=False)
+import django
+django.setup()
+
+from django.forms import Form, CharField, MultiValueField, MultiWidget
+
+class MF(MultiValueField):
+    widget = MultiWidget
+    def __init__(self):
+        fields = [CharField(required=False), CharField(required=True)]
+        widget = self.widget(widgets=[f.widget for f in fields], attrs={})
+        super().__init__(fields=fields, widget=widget, require_all_fields=False, required=False)
+    def compress(self, value):
+        return []
+
+class F(Form):
+    mf = MF()
+
+for data in (
+    {'mf_0': '', 'mf_1': ''},
+    {'mf_0': 'xxx', 'mf_1': ''},
+    {'mf_0': '', 'mf_1': 'yyy'},
+):
+    f = F(data)
+    print(data, "is_valid:", f.is_valid(), "errors:", f.errors.as_data())
+PY
+```
+
+THOUGHT: Behavior matches expectations: all-empty list triggers incomplete, partially filled missing required triggers incomplete, and required provided passes. Now I’ll review the final diff for cleanliness and then stage it for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is limited to `MultiValueField.clean()` and aligns with existing test semantics while addressing the bug. I’ll stage all changes and provide the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

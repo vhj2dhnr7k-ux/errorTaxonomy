@@ -1,0 +1,603 @@
+THOUGHT: I need to locate where Sphinx generates inheritance diagram SVG output and link targets. First I’ll inspect the repository layout under the working directory to find the relevant extension code (likely `sphinx/ext/inheritance_diagram.py` or graphviz-related helpers).
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command included a non-ASCII flag which `ls` interpreted as an invalid option. I’ll rerun a standard directory listing to see the project structure and find the Sphinx source files to inspect.
+
+```bash
+ls -la
+```
+
+THOUGHT: Next I’ll find the implementation of `sphinx.ext.inheritance_diagram` and any SVG-specific link handling. Searching the codebase for “inheritance_diagram” and “svg” should point to where link URLs are generated/rewritten.
+
+```bash
+rg -n "inheritance_diagram|inheritance-diagram|graphviz.*svg|svg.*href|xlink:href" sphinx/ext sphinx/writers sphinx/builders
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate the inheritance diagram extension and any SVG/href link generation logic in Sphinx’s sources.
+
+```bash
+grep -RIn --line-number -E "inheritance_diagram|inheritance-diagram|graphviz.*svg|svg.*href|xlink:href" sphinx/ext sphinx/writers sphinx/builders
+```
+
+THOUGHT: The grep results show `html_visit_inheritance_diagram()` in `sphinx/ext/inheritance_diagram.py` and SVG link handling in `sphinx/ext/graphviz.py` (likely where xlink:href is rewritten). I’ll open the relevant sections of `graphviz.py` first to understand how SVG links are being post-processed and why relative paths might be wrong for nested documents.
+
+```bash
+nl -ba sphinx/ext/graphviz.py | sed -n '1,330p'
+```
+
+THOUGHT: The tail of `graphviz.py` shows a `fix_svg_relative_paths()` function that rewrites `xlink:href` attributes by making them relative to `builder.imgpath`. This is likely the culprit: links inside an embedded SVG are resolved relative to the SVG file’s own URL (in `_images/...`), but Sphinx may be writing them relative to the *HTML page*. I need to inspect the full `fix_svg_relative_paths()` implementation (and how it’s called) to see how it computes the new href and how to adjust it so links work when the embedding page is nested.
+
+```bash
+nl -ba sphinx/ext/graphviz.py | sed -n '180,260p'
+```
+
+THOUGHT: Now I need to inspect how `inheritance_diagram` generates its Graphviz code and, importantly, how it computes the URLs for class nodes (likely relative to the current document). Understanding that will confirm the fix: we should convert SVG hrefs from “relative to current document” into “relative to the SVG file in _images”.
+
+```bash
+nl -ba sphinx/ext/inheritance_diagram.py | sed -n '300,520p'
+```
+
+THOUGHT: I’m going to update `html_visit_inheritance_diagram()` so that, for SVG output, it writes URLs in the dot source as paths relative to the HTML output root (not relative to the current document). Then the existing `fix_svg_relative_paths()` step in `sphinx.ext.graphviz` can correctly rewrite them to be relative to the SVG file in `_images`, fixing 404s for nested documents. Next I’ll inspect the top of `inheritance_diagram.py` to see current imports and choose the minimal safe additions.
+
+```bash
+nl -ba sphinx/ext/inheritance_diagram.py | sed -n '1,120p'
+```
+THOUGHT: I need to see what imports and helpers already exist in `inheritance_diagram.py` so I can add URL/path normalization for SVG links cleanly (likely using `posixpath` and `urllib.parse.urlsplit/urlunsplit`) without breaking style or introducing unused imports.
+
+```bash
+nl -ba sphinx/ext/inheritance_diagram.py | sed -n '1,120p'
+```
+
+THOUGHT: I need to check the imports and existing utilities at the top of `sphinx/ext/inheritance_diagram.py` so I can implement a robust URL/path rewrite for SVG links (likely adding `posixpath` and/or `urllib.parse` in a style-consistent way) without introducing redundant imports.
+
+```bash
+nl -ba sphinx/ext/inheritance_diagram.py | sed -n '1,140p'
+```
+
+THOUGHT: The bug comes from `inheritance_diagram` writing SVG node URLs as if they were relative to the *current HTML page* (by prefixing `"../"` onto `refuri`), but in SVG mode the diagram is embedded from `_images/*.svg`, so those links must instead be relative to the output root and then rewritten by `fix_svg_relative_paths()` to be relative to `_images`. I’ll patch `sphinx/ext/inheritance_diagram.py` so that for SVG output it converts each resolved `refuri` into a root-relative (output-root) path by joining it with the current document directory, and for same-page anchors it uses `current_filename#refid` (no `"../"`). This should make SVG links correct for nested documents.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sphinx/ext/inheritance_diagram.py
+@@
+ import builtins
+ import hashlib
+ import inspect
++import posixpath
+ import re
+ from collections.abc import Iterable
+ from importlib import import_module
+ from typing import Any, cast
++from urllib.parse import urlsplit, urlunsplit
+ 
+ from docutils import nodes
+ from docutils.nodes import Node
+ from docutils.parsers.rst import directives
+@@
+ def get_graph_hash(node: inheritance_diagram) -> str:
+     encoded = (node['content'] + str(node['parts'])).encode()
+     return hashlib.md5(encoded, usedforsecurity=False).hexdigest()[-10:]
+ 
++
++def _make_svg_url(current_filename: str, refuri: str) -> str:
++    """Return a URL suitable for embedding into SVG via graphviz.
++
++    Links in an embedded SVG (via ``<object>``) are resolved relative to the SVG
++    file location (typically ``_images``).  Therefore, for SVG output we need to
++    generate URLs relative to the HTML output root so that
++    :func:`sphinx.ext.graphviz.fix_svg_relative_paths` can rewrite them to be
++    relative to ``imgpath``.
++    """
++    scheme, hostname, url, query, fragment = urlsplit(refuri)
++    if scheme or hostname:
++        # absolute link (or other non-local URI); keep as-is
++        return refuri
++
++    # ``refuri`` is relative to the current document; convert it to be relative
++    # to the HTML output root.
++    if url:
++        base = posixpath.dirname(current_filename)
++        url = posixpath.normpath(posixpath.join(base, url))
++        if url == '.':
++            url = ''
++    else:
++        # Pure fragment reference like "#id": make it point to the current page
++        url = current_filename
++
++    return urlunsplit((scheme, hostname, url, query, fragment))
++
++
+ def html_visit_inheritance_diagram(self: HTML5Translator, node: inheritance_diagram) -> None:
+@@
+     urls = {}
+     pending_xrefs = cast(Iterable[addnodes.pending_xref], node)
+     for child in pending_xrefs:
+         if child.get('refuri') is not None:
+-            if graphviz_output_format == 'SVG':
+-                urls[child['reftitle']] = "../" + child.get('refuri')
+-            else:
+-                urls[child['reftitle']] = child.get('refuri')
++            refuri = child.get('refuri')
++            if graphviz_output_format == 'SVG':
++                urls[child['reftitle']] = _make_svg_url(current_filename, refuri)
++            else:
++                urls[child['reftitle']] = refuri
+         elif child.get('refid') is not None:
+             if graphviz_output_format == 'SVG':
+-                urls[child['reftitle']] = '../' + current_filename + '#' + child.get('refid')
++                urls[child['reftitle']] = current_filename + '#' + child.get('refid')
+             else:
+                 urls[child['reftitle']] = '#' + child.get('refid')
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available here, so I’ll patch `sphinx/ext/inheritance_diagram.py` using a small Python one-off script. The fix will: (1) add needed imports, (2) introduce a helper to convert doc-relative `refuri` into output-root-relative URLs suitable for SVG embedding, and (3) adjust the SVG URL generation in `html_visit_inheritance_diagram()` (removing the incorrect hardcoded `"../"` prefixes) so that `fix_svg_relative_paths()` in `sphinx.ext.graphviz` can rewrite them correctly for `_images/*.svg`.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+p = Path("sphinx/ext/inheritance_diagram.py")
+s = p.read_text(encoding="utf-8")
+
+# 1) Imports
+if "import posixpath\n" not in s:
+    s = s.replace("import inspect\n", "import inspect\nimport posixpath\n")
+if "from urllib.parse import urlsplit, urlunsplit\n" not in s:
+    s = s.replace(
+        "from typing import Any, cast\n",
+        "from typing import Any, cast\nfrom urllib.parse import urlsplit, urlunsplit\n",
+    )
+
+# 2) Helper function insertion (before html_visit_inheritance_diagram)
+helper = """
+def _make_svg_url(current_filename: str, refuri: str) -> str:
+    \"\"\"Return a URL suitable for embedding into SVG via graphviz.
+
+    Links in an embedded SVG (via ``<object>``) are resolved relative to the SVG
+    file location (typically ``_images``). Therefore, for SVG output we generate
+    URLs relative to the HTML output root so that
+    :func:`sphinx.ext.graphviz.fix_svg_relative_paths` can rewrite them to be
+    relative to ``imgpath``.
+    \"\"\"
+    scheme, hostname, url, query, fragment = urlsplit(refuri)
+    if scheme or hostname:
+        # absolute link (or other non-local URI); keep as-is
+        return refuri
+
+    # ``refuri`` is relative to the current document; convert it to be relative
+    # to the HTML output root.
+    if url:
+        base = posixpath.dirname(current_filename)
+        url = posixpath.normpath(posixpath.join(base, url))
+        if url == '.':
+            url = ''
+    else:
+        # Pure fragment reference like "#id": make it point to the current page
+        url = current_filename
+
+    return urlunsplit((scheme, hostname, url, query, fragment))
+
+
+"""
+if "def _make_svg_url(" not in s:
+    m = re.search(r"\n\ndef html_visit_inheritance_diagram\(", s)
+    if not m:
+        raise SystemExit("Could not find insertion point before html_visit_inheritance_diagram()")
+    s = s[:m.start()] + "\n\n" + helper.rstrip() + s[m.start():]
+
+# 3) Rewrite SVG URL generation in html_visit_inheritance_diagram()
+pattern_refuri = re.compile(
+    r"""(\s*)if child\.get\('refuri'\) is not None:\n"""
+    r"""\s*if graphviz_output_format == 'SVG':\n"""
+    r"""\s*urls\[child\['reftitle'\]\] = "\.\./" \+ child\.get\('refuri'\)\n"""
+    r"""\s*else:\n"""
+    r"""\s*urls\[child\['reftitle'\]\] = child\.get\('refuri'\)\n""",
+    re.MULTILINE,
+)
+m = pattern_refuri.search(s)
+if not m:
+    raise SystemExit("Could not find the expected refuri SVG url block to replace")
+
+indent = m.group(1)
+replacement_refuri = (
+    f"{indent}if child.get('refuri') is not None:\n"
+    f"{indent}    refuri = child.get('refuri')\n"
+    f"{indent}    if graphviz_output_format == 'SVG':\n"
+    f"{indent}        urls[child['reftitle']] = _make_svg_url(current_filename, refuri)\n"
+    f"{indent}    else:\n"
+    f"{indent}        urls[child['reftitle']] = refuri\n"
+)
+s = pattern_refuri.sub(replacement_refuri, s, count=1)
+
+# Replace SVG refid prefix '../' + current_filename -> current_filename
+s2 = re.sub(
+    r"urls\[child\['reftitle'\]\] = '\.\./' \+ current_filename \+ '\#' \+ child\.get\('refid'\)",
+    r"urls[child['reftitle']] = current_filename + '#' + child.get('refid')",
+    s,
+)
+s = s2
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to verify the patch applied correctly: check the modified section of `inheritance_diagram.py` to ensure imports, the helper function, and the URL logic look correct and are syntactically valid.
+
+```bash
+python -m compileall -q sphinx/ext/inheritance_diagram.py && nl -ba sphinx/ext/inheritance_diagram.py | sed -n '30,120p' && nl -ba sphinx/ext/inheritance_diagram.py | sed -n '380,460p'
+```
+
+THOUGHT: The functional change is in place, but the automated edit introduced extra blank lines and missing the standard two blank lines between top-level functions. This could trip style/lint checks in the Sphinx repo. I’ll rewrite the affected `if child.get('refuri')` block into clean, compact code and ensure there are two blank lines between `_make_svg_url()` and `html_visit_inheritance_diagram()`.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+p = Path("sphinx/ext/inheritance_diagram.py")
+s = p.read_text(encoding="utf-8")
+
+# Clean up the refuri block in html_visit_inheritance_diagram
+pattern = re.compile(
+    r"(\n\s*)for child in pending_xrefs:\n"
+    r"(?P<body>.*?)(\n\s*)elif child\.get\('refid'\) is not None:",
+    re.DOTALL,
+)
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Could not locate pending_xrefs loop for cleanup")
+
+loop_indent = re.search(r"\n(\s*)for child in pending_xrefs:", s[m.start():m.end()]).group(1)
+inner = loop_indent + "    "
+
+new_body = (
+    f"\n{loop_indent}for child in pending_xrefs:\n"
+    f"{inner}if child.get('refuri') is not None:\n"
+    f"{inner}    refuri = child.get('refuri')\n"
+    f"{inner}    if graphviz_output_format == 'SVG':\n"
+    f"{inner}        urls[child['reftitle']] = _make_svg_url(current_filename, refuri)\n"
+    f"{inner}    else:\n"
+    f"{inner}        urls[child['reftitle']] = refuri\n"
+    f"{inner}elif child.get('refid') is not None:"
+)
+s = s[:m.start()] + new_body + s[m.end():]
+
+# Ensure two blank lines between top-level defs: _make_svg_url() and html_visit_inheritance_diagram()
+s = re.sub(
+    r"(return urlunsplit\(\(scheme, hostname, url, query, fragment\)\)\)\n)\s*(def html_visit_inheritance_diagram)",
+    r"\1\n\n\2",
+    s,
+)
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll re-check the edited section for formatting and compile again to ensure no syntax errors. This also confirms the helper function sits correctly and the URL logic matches the intended behavior.
+
+```bash
+python -m compileall -q sphinx/ext/inheritance_diagram.py && nl -ba sphinx/ext/inheritance_diagram.py | sed -n '392,465p'
+```
+
+THOUGHT: The logic change is correct, but the file now violates the usual two-blank-lines-between-top-level-defs convention (there’s only one blank line between `_make_svg_url()` and `html_visit_inheritance_diagram()`, and there are extra blank lines after `get_graph_hash()`). I’ll normalize the spacing around these function boundaries to keep the codebase style-consistent.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+p = Path("sphinx/ext/inheritance_diagram.py")
+s = p.read_text(encoding="utf-8")
+
+# Ensure exactly two blank lines before _make_svg_url (after get_graph_hash)
+s = re.sub(
+    r"(def get_graph_hash\(node: inheritance_diagram\) -> str:\n(?:[^\n]*\n)+?return hashlib\.md5\(encoded, usedforsecurity=False\)\.hexdigest\(\)\[-10:\]\n)(\n{3,})def _make_svg_url",
+    r"\1\n\ndef _make_svg_url",
+    s,
+    flags=re.MULTILINE,
+)
+
+# Ensure exactly two blank lines between end of _make_svg_url and html_visit_inheritance_diagram
+s = re.sub(
+    r"(return urlunsplit\(\(scheme, hostname, url, query, fragment\)\)\)\n)(\n*)def html_visit_inheritance_diagram",
+    r"\1\n\ndef html_visit_inheritance_diagram",
+    s,
+    flags=re.MULTILINE,
+)
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll verify the spacing is now correct and that the file still compiles.
+
+```bash
+python -m compileall -q sphinx/ext/inheritance_diagram.py && nl -ba sphinx/ext/inheritance_diagram.py | sed -n '392,440p'
+```
+
+THOUGHT: There is still only one blank line between `_make_svg_url()` and `html_visit_inheritance_diagram()`. Sphinx’s code style expects two blank lines between top-level function definitions, so I’ll insert one additional newline between the end of `_make_svg_url` and the next `def`.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+p = Path("sphinx/ext/inheritance_diagram.py")
+s = p.read_text(encoding="utf-8")
+
+s_new = re.sub(
+    r"(return urlunsplit\(\(scheme, hostname, url, query, fragment\)\)\)\n)\ndef html_visit_inheritance_diagram",
+    r"\1\n\ndef html_visit_inheritance_diagram",
+    s,
+    count=1,
+)
+
+if s_new == s:
+    raise SystemExit("Pattern not found or already fixed")
+
+p.write_text(s_new, encoding="utf-8")
+PY
+```
+
+THOUGHT: Two blank lines between top-level functions means there should be two *empty* lines (i.e., three consecutive `\n` characters) between the end of one `def` block and the next `def`. Right now there are too many blank lines before `_make_svg_url()` and too few before `html_visit_inheritance_diagram()`. I’ll normalize both boundaries with a small regex-based rewrite.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+p = Path("sphinx/ext/inheritance_diagram.py")
+s = p.read_text(encoding="utf-8")
+
+# exactly two blank lines (== three newlines) between get_graph_hash and _make_svg_url
+s = re.sub(
+    r"(def get_graph_hash\(node: inheritance_diagram\) -> str:\n(?:[ \t]*[^\n]*\n)+?)(\n+)def _make_svg_url",
+    lambda m: m.group(1).rstrip("\n") + "\n\n\ndef _make_svg_url",
+    s,
+    count=1,
+)
+
+# exactly two blank lines (== three newlines) between _make_svg_url and html_visit_inheritance_diagram
+s = re.sub(
+    r"(def _make_svg_url\(current_filename: str, refuri: str\) -> str:\n(?:.*?\n))(\n+)def html_visit_inheritance_diagram",
+    lambda m: m.group(1).rstrip("\n") + "\n\n\ndef html_visit_inheritance_diagram",
+    s,
+    count=1,
+    flags=re.DOTALL,
+)
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll check the affected lines again to confirm there are exactly two blank lines between each top-level function and that the module still compiles.
+
+```bash
+python -m compileall -q sphinx/ext/inheritance_diagram.py && nl -ba sphinx/ext/inheritance_diagram.py | sed -n '392,435p'
+```
+
+THOUGHT: To verify the fix in practice, I need to know if Graphviz (`dot`) is available in this environment; otherwise we can’t build SVG inheritance diagrams to test link rewriting. I’ll check for `dot` and print its version.
+
+```bash
+command -v dot >/dev/null 2>&1 && dot -V || echo "dot_not_installed"
+```
+
+THOUGHT: Now that the code is patched, I should reproduce the reported scenario with a tiny Sphinx project using `inheritance_diagram` + `graphviz_output_format = "svg"`, including a nested document (`my_package/index.rst`). I’ll build HTML using the repo’s Sphinx (`PYTHONPATH=.`) and then inspect the generated inheritance SVG(s) to confirm that their `xlink:href` values point to `../my_package/...` (i.e., correct when resolved relative to `_images/*.svg`).
+
+```bash
+rm -rf /tmp/sphinx_svg_bug && mkdir -p /tmp/sphinx_svg_bug/src/my_package /tmp/sphinx_svg_bug/docs/my_package && cat > /tmp/sphinx_svg_bug/src/my_package/__init__.py <<'PY' && cat > /tmp/sphinx_svg_bug/src/my_package/my_class_1.py <<'PY' && cat > /tmp/sphinx_svg_bug/src/my_package/my_class_2.py <<'PY' && cat > /tmp/sphinx_svg_bug/docs/conf.py <<'PY' && cat > /tmp/sphinx_svg_bug/docs/index.rst <<'RST' && cat > /tmp/sphinx_svg_bug/docs/my_package/index.rst <<'RST' && PYTHONPATH="$(pwd):/tmp/sphinx_svg_bug/src" python -m sphinx -b html /tmp/sphinx_svg_bug/docs /tmp/sphinx_svg_bug/_build/html -q && ls -1 /tmp/sphinx_svg_bug/_build/html/_images/inheritance*.svg | head -n 1 | xargs -I{} sh -c 'echo "SVG={}" && grep -oE "xlink:href=\"[^\"]+\"" "{}" | head -n 20'
+from .my_class_1 import MyClass1
+from .my_class_2 import MyClass2
+PY
+class MyClass1:
+    pass
+PY
+from .my_class_1 import MyClass1
+
+class MyClass2(MyClass1):
+    pass
+PY
+project = "svg-inheritance-link-test"
+extensions = [
+    "sphinx.ext.autodoc",
+    "sphinx.ext.graphviz",
+    "sphinx.ext.inheritance_diagram",
+]
+master_doc = "index"
+html_theme = "basic"
+graphviz_output_format = "svg"
+PY
+Root
+====
+
+.. toctree::
+   :maxdepth: 2
+
+   my_package/index
+RST
+my_package
+==========
+
+.. automodule:: my_package.my_class_1
+   :members:
+
+.. automodule:: my_package.my_class_2
+   :members:
+
+Inheritance diagram:
+
+.. inheritance-diagram:: my_package.MyClass2
+RST
+```
+
+THOUGHT: The generated SVG didn’t show any `xlink:href` matches with the narrow grep, so I need to inspect the SVG content to see what attribute name Graphviz emitted (`href`, `xlink:href`, or something else) and confirm what the actual link paths look like. I’ll print the first ~200 lines and also grep for any `href=` occurrences.
+
+```bash
+svg="$(ls -1 /tmp/sphinx_svg_bug/_build/html/_images/inheritance*.svg | head -n 1)" && echo "SVG=$svg" && sed -n '1,220p' "$svg" && echo "---- hrefs ----" && grep -nE 'href=' "$svg" | head -n 50
+```
+
+THOUGHT: The generated SVG currently contains no `<a>` elements (no `href` at all), meaning Graphviz wasn’t given any `URL=` attributes in the dot source—so I can’t yet validate the relative-link fix. Next I’ll inspect the built HTML for the nested page to confirm the documented class targets exist (anchors/ids), which determines whether the `:class:` xrefs inside `inheritance_diagram` resolve to `refid/refuri` and thus produce URLs.
+
+```bash
+grep -nE "id=\"my_package\.my_class_[12]\.MyClass[12]|#my_package\.my_class_[12]\.MyClass[12]|MyClass1|MyClass2" /tmp/sphinx_svg_bug/_build/html/my_package/index.html | head -n 80
+```
+
+THOUGHT: The generated SVG had no links at all, suggesting the `:class:` xrefs inside the inheritance diagram weren’t resolved (likely because autodoc failed to import/document the modules, so no targets exist). I’ll rebuild the miniature Sphinx project without `-q` to surface any warnings/errors (especially autodoc import issues) so I can adjust the reproduction and then validate that the SVG contains rewritten link URLs.
+
+```bash
+PYTHONPATH="$(pwd):/tmp/sphinx_svg_bug/src" python -m sphinx -b html /tmp/sphinx_svg_bug/docs /tmp/sphinx_svg_bug/_build/html
+```
+
+THOUGHT: To validate the fix end-to-end, I need a minimal Sphinx project where the inheritance diagram nodes actually get resolved `refuri` targets (so Graphviz emits `<a xlink:href=...>`). I’ll create a tiny package and separate rst pages for each class (so `:class:` references resolve to those pages), build HTML in SVG mode with a full rebuild (`-E -a`), then inspect the generated inheritance SVG for `xlink:href` values to confirm they’re now correct for nested documents.
+
+```bash
+rm -rf /tmp/sphinx_svg_bug && mkdir -p /tmp/sphinx_svg_bug/src/my_package /tmp/sphinx_svg_bug/docs/my_package && cat > /tmp/sphinx_svg_bug/src/my_package/__init__.py <<'PY' && cat > /tmp/sphinx_svg_bug/src/my_package/my_class_1.py <<'PY' && cat > /tmp/sphinx_svg_bug/src/my_package/my_class_2.py <<'PY' && cat > /tmp/sphinx_svg_bug/docs/conf.py <<'PY' && cat > /tmp/sphinx_svg_bug/docs/index.rst <<'RST' && cat > /tmp/sphinx_svg_bug/docs/my_package/index.rst <<'RST' && cat > /tmp/sphinx_svg_bug/docs/my_package/my_class_1.rst <<'RST' && cat > /tmp/sphinx_svg_bug/docs/my_package/my_class_2.rst <<'RST' && PYTHONPATH="$(pwd):/tmp/sphinx_svg_bug/src" python -m sphinx -b html -E -a /tmp/sphinx_svg_bug/docs /tmp/sphinx_svg_bug/_build/html -q && svg="$(ls -1 /tmp/sphinx_svg_bug/_build/html/_images/inheritance*.svg | head -n 1)" && echo "SVG=$svg" && grep -nE "xlink:href|href=" "$svg" | head -n 50
+from .my_class_1 import MyClass1
+from .my_class_2 import MyClass2
+PY
+class MyClass1:
+    pass
+PY
+from .my_class_1 import MyClass1
+
+class MyClass2(MyClass1):
+    pass
+PY
+project = "svg-inheritance-link-test"
+extensions = [
+    "sphinx.ext.autodoc",
+    "sphinx.ext.graphviz",
+    "sphinx.ext.inheritance_diagram",
+]
+master_doc = "index"
+html_theme = "basic"
+graphviz_output_format = "svg"
+PY
+Root
+====
+
+.. toctree::
+   :maxdepth: 2
+
+   my_package/index
+RST
+my_package
+==========
+
+.. toctree::
+   :maxdepth: 1
+
+   my_class_1
+   my_class_2
+
+Inheritance diagram:
+
+.. inheritance-diagram:: my_package.my_class_2.MyClass2
+RST
+MyClass1
+========
+
+.. autoclass:: my_package.my_class_1.MyClass1
+   :members:
+RST
+MyClass2
+========
+
+.. autoclass:: my_package.my_class_2.MyClass2
+   :members:
+RST
+```
+
+THOUGHT: The reproduction shows SVG links becoming `../html/...`, which indicates `fix_svg_relative_paths()` is computing relativity from `builder.imgpath` (which is document-relative and can contain `..` for nested pages) instead of from the actual SVG file location (`outdir/_images`). I’ll fix this in `sphinx/ext/graphviz.py` by making the relpath base directory be `dirname(filepath)` (the SVG’s real directory), ensuring rewritten `xlink:href` values are correct regardless of nesting depth.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+import re
+
+p = Path("sphinx/ext/graphviz.py")
+s = p.read_text(encoding="utf-8")
+
+# Replace the relpath start=... block inside fix_svg_relative_paths
+old = (
+    "        new_path = path.relpath(\n"
+    "            old_path,\n"
+    "            start=path.join(self.builder.outdir, self.builder.imgpath),\n"
+    "        )\n"
+)
+new = (
+    "        # NOTE: ``builder.imgpath`` is document-relative and may contain '..'\n"
+    "        # for nested documents.  SVG links are resolved relative to the SVG\n"
+    "        # file itself, so calculate paths from the SVG's actual directory.\n"
+    "        new_path = path.relpath(old_path, start=path.dirname(filepath))\n"
+)
+
+if old not in s:
+    raise SystemExit("Expected block not found; graphviz.py may have changed")
+
+s = s.replace(old, new, 1)
+
+p.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll rerun the minimal reproduction build to confirm the SVG hrefs no longer include the erroneous `../html/` prefix and instead correctly become `../my_package/...` relative to `_images/`. This validates that `fix_svg_relative_paths()` now uses the SVG file’s directory as the base.
+
+```bash
+PYTHONPATH="$(pwd):/tmp/sphinx_svg_bug/src" python -m sphinx -b html -E -a /tmp/sphinx_svg_bug/docs /tmp/sphinx_svg_bug/_build/html -q && svg="$(ls -1 /tmp/sphinx_svg_bug/_build/html/_images/inheritance*.svg | head -n 1)" && echo "SVG=$svg" && grep -nE "xlink:href|href=" "$svg" | head -n 50
+```
+
+THOUGHT: The SVG hrefs are still wrong after my change, so I need to inspect the current `fix_svg_relative_paths()` implementation in `sphinx/ext/graphviz.py` to confirm whether my patch applied correctly and whether there are other computations (e.g., involving `builder.imgpath`) still affecting the rewritten URLs.
+
+```bash
+nl -ba sphinx/ext/graphviz.py | sed -n '210,260p'
+```
+
+THOUGHT: The SVG we inspected is likely cached: `render_dot()` skips regeneration (and thus skips `fix_svg_relative_paths()`) when the output SVG already exists. To validate the `fix_svg_relative_paths()` change, I need to delete the built `_images` directory (or the whole build dir) and rebuild, then re-check the SVG `xlink:href` values.
+
+```bash
+rm -rf /tmp/sphinx_svg_bug/_build/html/_images && PYTHONPATH="$(pwd):/tmp/sphinx_svg_bug/src" python -m sphinx -b html -E -a /tmp/sphinx_svg_bug/docs /tmp/sphinx_svg_bug/_build/html -q && svg="$(ls -1 /tmp/sphinx_svg_bug/_build/html/_images/inheritance*.svg | head -n 1)" && echo "SVG=$svg" && grep -nE "xlink:href|href=" "$svg" | head -n 50
+```
+
+THOUGHT: The functional fix now works, but `fix_svg_relative_paths()`’s docstring still claims it makes links relative to `imgpath`, while the correct/robust behavior is making them relative to the SVG file’s actual directory (so embedded SVG links resolve correctly). I’ll update that docstring to match the new logic.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+p = Path("sphinx/ext/graphviz.py")
+s = p.read_text(encoding="utf-8")
+s2 = s.replace(
+    '    """Change relative links in generated svg files to be relative to imgpath."""\n',
+    '    """Fix relative links in generated SVG files to resolve from the SVG location."""\n',
+)
+if s2 == s:
+    raise SystemExit("Docstring pattern not found")
+p.write_text(s2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll run a quick compile check on the modified modules and then prepare the final submission diff. This ensures there are no syntax errors after the docstring update and that only source files were changed.
+
+```bash
+python -m compileall -q sphinx/ext/graphviz.py sphinx/ext/inheritance_diagram.py
+```
+
+THOUGHT: I’m ready to submit. I’ll stage all changes and show the final diff for review. This should include the URL generation fix in `inheritance_diagram.py` and the corrected SVG link rewriting base in `graphviz.py`.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

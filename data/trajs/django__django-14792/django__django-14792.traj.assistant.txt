@@ -1,0 +1,286 @@
+THOUGHT: I need to locate where Django’s timezone name handling and the Postgres `_prepare_tzname_delta()` logic live in this codebase. First, I’ll inspect the repository structure to find the relevant source files (likely under something like `django/` or `db/backends/`), then I can drill into the exact functions mentioned in the PR description.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I should find the exact implementations mentioned: `TimezoneMixin.get_tzname()`, `timezone._get_timezone_name()`, and Postgres `DatabaseOperations._prepare_tzname_delta()`. I’ll use ripgrep to locate these symbols across the Django source tree so I can inspect and adjust the logic causing the `Etc/GMT-10` sign flip.
+
+```bash
+cd /testbed && rg -n "class TimezoneMixin|get_tzname\(|_get_timezone_name\(|_prepare_tzname_delta" django
+```
+
+THOUGHT: ripgrep isn’t available in this environment, so I’ll switch to `grep -R` to locate the relevant functions (`TimezoneMixin`, `_get_timezone_name`, and Postgres `_prepare_tzname_delta`) in the Django source tree. Once I find the file paths and line numbers, I can open them and adjust the logic causing the reversed sign for `Etc/GMT-10`.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class TimezoneMixin|get_tzname\\(|_get_timezone_name\\(|_prepare_tzname_delta" django
+```
+
+THOUGHT: I’ve located the relevant files. Next I need to read the current implementations of `_get_timezone_name()`, `TimezoneMixin.get_tzname()`, and Postgres `_prepare_tzname_delta()` to understand exactly where the sign reversal is happening for `Etc/GMT-10`. I’ll print those sections with line numbers for context.
+
+```bash
+cd /testbed && nl -ba django/utils/timezone.py | sed -n '1,140p' && echo '---' && nl -ba django/db/models/functions/datetime.py | sed -n '1,120p' && echo '---' && nl -ba django/db/backends/postgresql/operations.py | sed -n '1,120p'
+```
+
+THOUGHT: The key bug seems to be Postgres `_prepare_tzname_delta()` flipping `+`/`-` in any tzname string, which corrupts named zones like `Etc/GMT-10`. Before changing anything, I need to inspect how other backends implement `_prepare_tzname_delta()` and also confirm how `TimezoneMixin.get_tzname()` passes tzname through, so we can craft a consistent fix (likely “only flip for numeric offsets, not for IANA names”). I’ll view the relevant slices in MySQL/Oracle operations and the TimezoneMixin code.
+
+```bash
+cd /testbed && nl -ba django/db/models/functions/datetime.py | sed -n '1,90p' && echo '---' && nl -ba django/db/backends/mysql/operations.py | sed -n '60,120p' && echo '---' && nl -ba django/db/backends/oracle/operations.py | sed -n '90,160p'
+```
+
+THOUGHT: The Postgres bug is likely in `_prepare_tzname_delta()` flipping `+/-` anywhere in the string, which breaks IANA names like `Etc/GMT-10`. Before editing, I need to inspect how MySQL implements `_prepare_tzname_delta()` (and its expectations), so we can align Postgres behavior with the general pattern: manipulate numeric offsets but leave zone names intact.
+
+```bash
+cd /testbed && nl -ba django/db/backends/mysql/operations.py | sed -n '70,110p'
+```
+
+THOUGHT: The Postgres backend’s `_prepare_tzname_delta()` is currently flipping every `+`/`-` anywhere in the tzname string, which corrupts IANA zone names like `Etc/GMT-10` into `Etc/GMT+10`. The correct behavior is to only reverse the sign for *numeric UTC offsets* (e.g. `+10`, `+1030`, `+10:00`) where PostgreSQL’s offset sign convention differs, and leave named zones untouched. I’ll patch `django/db/backends/postgresql/operations.py` accordingly by rewriting `_prepare_tzname_delta()` to flip only a leading sign when the remainder is digits/colons.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/backends/postgresql/operations.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"(?ms)^(\s*)def _prepare_tzname_delta\(self, tzname\):\n"
+    r"(?:\1\s+.*\n)+?"
+    r"(\1\s*return tzname\n)"
+)
+
+replacement = (
+    r"\1def _prepare_tzname_delta(self, tzname):\n"
+    r"\1    # PostgreSQL uses the opposite sign convention for numeric UTC offsets\n"
+    r"\1    # compared to the ISO 8601 convention used by Python.\n"
+    r"\1    #\n"
+    r"\1    # Only flip the sign for *numeric offsets* (e.g. \"+10\", \"-0330\",\n"
+    r"\1    # \"+10:00\"). Do not alter IANA time zone names such as\n"
+    r"\1    # \"Etc/GMT-10\" or \"America/Port-au-Prince\".\n"
+    r"\1    if tzname and tzname[0] in '+-' and all(c.isdigit() or c == ':' for c in tzname[1:]):\n"
+    r"\1        return ('-' if tzname[0] == '+' else '+') + tzname[1:]\n"
+    r"\1    return tzname\n"
+)
+
+new_s, n = pattern.subn(replacement, s, count=1)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 _prepare_tzname_delta() definition, replaced {n}.")
+path.write_text(new_s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: The timeout likely came from an expensive regex over a large file. I’ll patch `django/db/backends/postgresql/operations.py` using a deterministic line-based edit: find the `_prepare_tzname_delta()` method block and replace it up to the next method definition at the same indentation. Then I’ll run a quick import-time sanity check by calling the method unbound to ensure numeric offsets are flipped while IANA names like `Etc/GMT-10` are left unchanged.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/postgresql/operations.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+start = None
+indent = None
+for i, line in enumerate(lines):
+    if line.lstrip().startswith("def _prepare_tzname_delta") or line.lstrip().startswith("def _prepare_tzname_delta("):
+        # Ensure we're matching the method definition (likely indented).
+        if line.strip().startswith("def _prepare_tzname_delta"):
+            start = i
+            indent = line[: len(line) - len(line.lstrip())]
+            break
+if start is None:
+    raise SystemExit("Couldn't find _prepare_tzname_delta() definition to patch.")
+
+end = None
+for j in range(start + 1, len(lines)):
+    line = lines[j]
+    if line.startswith(indent + "def ") and not line.startswith(indent + "def _prepare_tzname_delta"):
+        end = j
+        break
+if end is None:
+    end = len(lines)
+
+new_block = [
+    indent + "def _prepare_tzname_delta(self, tzname):\n",
+    indent + "    # PostgreSQL uses the opposite sign convention for numeric UTC offsets\n",
+    indent + "    # compared to the ISO 8601 convention used by Python.\n",
+    indent + "    #\n",
+    indent + "    # Only flip the sign for *numeric offsets* (e.g. \"+10\", \"-0330\", \"+10:00\").\n",
+    indent + "    # Do not alter IANA time zone names such as \"Etc/GMT-10\".\n",
+    indent + "    if tzname and tzname[0] in '+-' and all(c.isdigit() or c == ':' for c in tzname[1:]):\n",
+    indent + "        return ('-' if tzname[0] == '+' else '+') + tzname[1:]\n",
+    indent + "    return tzname\n",
+    "\n",
+]
+
+lines[start:end] = new_block
+path.write_text("".join(lines), encoding="utf-8")
+print(f"Patched {path} (lines {start+1}-{end})")
+
+# Quick sanity check without needing a DB connection.
+from django.db.backends.postgresql.operations import DatabaseOperations
+prep = DatabaseOperations._prepare_tzname_delta
+assert prep(None, "+10") == "-10"
+assert prep(None, "-10") == "+10"
+assert prep(None, "+10:00") == "-10:00"
+assert prep(None, "Etc/GMT-10") == "Etc/GMT-10"
+assert prep(None, "America/Port-au-Prince") == "America/Port-au-Prince"
+print("Sanity checks passed.")
+PY
+```
+
+THOUGHT: The patch was written, but my quick sanity check failed because importing the Postgres backend requires `psycopg2`, which isn’t installed in this environment. I’ll instead verify the actual patched source by printing the relevant section of `django/db/backends/postgresql/operations.py` around `_prepare_tzname_delta()` to confirm indentation and logic are correct.
+
+```bash
+cd /testbed && nl -ba django/db/backends/postgresql/operations.py | sed -n '35,75p'
+```
+
+THOUGHT: We fixed PostgreSQL to stop corrupting IANA zone names, but other backends (MySQL/Oracle) have similarly unsafe logic: they slice on the first “-” anywhere, which would break real zone names containing hyphens (e.g. `America/Port-au-Prince`) and also mishandle `Etc/GMT-10`. Also, PostgreSQL should still flip offsets for strings like `UTC+10:00` (from `datetime.timezone` without a custom name). I’ll patch `_prepare_tzname_delta()` in Postgres/MySQL/Oracle to (a) only treat numeric offsets as offsets, (b) support `UTC±...`/`GMT±...` formats, and (c) leave IANA names untouched.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def replace_method_block(path_str, method_name, new_block_lines):
+    path = Path(path_str)
+    lines = path.read_text(encoding="utf-8").splitlines(True)
+
+    start = None
+    indent = None
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(f"def {method_name}("):
+            if line.strip().startswith(f"def {method_name}("):
+                start = i
+                indent = line[: len(line) - len(line.lstrip())]
+                break
+    if start is None:
+        raise SystemExit(f"Couldn't find {method_name}() in {path_str}")
+
+    end = None
+    for j in range(start + 1, len(lines)):
+        if lines[j].startswith(indent + "def ") and not lines[j].startswith(indent + f"def {method_name}("):
+            end = j
+            break
+    if end is None:
+        end = len(lines)
+
+    block = [indent + l if l else l for l in new_block_lines]
+    if block and not block[-1].endswith("\n"):
+        block[-1] += "\n"
+    if block[-1] != "\n":
+        block.append("\n")
+
+    lines[start:end] = block
+    path.write_text("".join(lines), encoding="utf-8")
+    print(f"Patched {path_str}:{start+1}-{end}")
+
+# PostgreSQL: flip sign for numeric offsets and for UTC±.../GMT±..., but don't touch IANA names.
+replace_method_block(
+    "django/db/backends/postgresql/operations.py",
+    "_prepare_tzname_delta",
+    [
+        "def _prepare_tzname_delta(self, tzname):\n",
+        "    # PostgreSQL uses the opposite sign convention for numeric UTC offsets\n",
+        "    # compared to the ISO 8601 convention used by Python.\n",
+        "    #\n",
+        "    # Only flip the sign for *numeric offsets* (e.g. \"+10\", \"-0330\", \"+10:00\")\n",
+        "    # or their \"UTC±…\"/\"GMT±…\" forms. Do not alter IANA time zone names such\n",
+        "    # as \"Etc/GMT-10\" or \"America/Port-au-Prince\".\n",
+        "    if not tzname:\n",
+        "        return tzname\n",
+        "    if tzname[0] in '+-' and all(c.isdigit() or c == ':' for c in tzname[1:]):\n",
+        "        return ('-' if tzname[0] == '+' else '+') + tzname[1:]\n",
+        "    for prefix in ('UTC', 'GMT'):\n",
+        "        if tzname.startswith(prefix) and len(tzname) > len(prefix):\n",
+        "            sign = tzname[len(prefix)]\n",
+        "            rest = tzname[len(prefix) + 1:]\n",
+        "            if sign in '+-' and all(c.isdigit() or c == ':' for c in rest):\n",
+        "                return prefix + ('-' if sign == '+' else '+') + rest\n",
+        "    return tzname\n",
+    ],
+)
+
+# MySQL: return an offset suitable for CONVERT_TZ() when tzname is an offset or UTC±.../GMT±..., else keep name.
+replace_method_block(
+    "django/db/backends/mysql/operations.py",
+    "_prepare_tzname_delta",
+    [
+        "def _prepare_tzname_delta(self, tzname):\n",
+        "    # MySQL's CONVERT_TZ() accepts either a time zone name (when time zone\n",
+        "    # tables are installed) or a numeric offset (e.g. \"+10:00\").\n",
+        "    #\n",
+        "    # Only extract a numeric offset from strings like \"+10:00\" or \"UTC+10:00\".\n",
+        "    # Do not slice IANA names containing '-' (e.g. \"America/Port-au-Prince\")\n",
+        "    # or \"Etc/GMT-10\".\n",
+        "    if not tzname:\n",
+        "        return tzname\n",
+        "    if tzname[0] in '+-' and all(c.isdigit() or c == ':' for c in tzname[1:]):\n",
+        "        return tzname\n",
+        "    for prefix in ('UTC', 'GMT'):\n",
+        "        if tzname.startswith(prefix) and len(tzname) > len(prefix):\n",
+        "            sign = tzname[len(prefix)]\n",
+        "            rest = tzname[len(prefix) + 1:]\n",
+        "            if sign in '+-' and all(c.isdigit() or c == ':' for c in rest):\n",
+        "                return sign + rest\n",
+        "    return tzname\n",
+    ],
+)
+
+# Oracle: similar to MySQL; keep valid IANA names intact, only extract numeric offsets when present.
+replace_method_block(
+    "django/db/backends/oracle/operations.py",
+    "_prepare_tzname_delta",
+    [
+        "def _prepare_tzname_delta(self, tzname):\n",
+        "    # Oracle accepts either a region name (e.g. \"Europe/Paris\") or a numeric\n",
+        "    # offset (e.g. \"+10:00\").\n",
+        "    #\n",
+        "    # Only extract a numeric offset from strings like \"+10:00\" or \"UTC+10:00\".\n",
+        "    # Do not slice IANA names containing '-' (e.g. \"America/Port-au-Prince\")\n",
+        "    # or \"Etc/GMT-10\".\n",
+        "    if not tzname:\n",
+        "        return tzname\n",
+        "    if tzname[0] in '+-' and all(c.isdigit() or c == ':' for c in tzname[1:]):\n",
+        "        return tzname\n",
+        "    for prefix in ('UTC', 'GMT'):\n",
+        "        if tzname.startswith(prefix) and len(tzname) > len(prefix):\n",
+        "            sign = tzname[len(prefix)]\n",
+        "            rest = tzname[len(prefix) + 1:]\n",
+        "            if sign in '+-' and all(c.isdigit() or c == ':' for c in rest):\n",
+        "                return sign + rest\n",
+        "    return tzname\n",
+    ],
+)
+PY
+```
+
+THOUGHT: Now I should confirm the patched method bodies look correct in all three backends and didn’t break surrounding code/indentation. I’ll print the relevant sections with line numbers. This keeps output small and lets me spot any syntax issues.
+
+```bash
+cd /testbed && nl -ba django/db/backends/postgresql/operations.py | sed -n '40,80p' && echo '---' && nl -ba django/db/backends/mysql/operations.py | sed -n '70,105p' && echo '---' && nl -ba django/db/backends/oracle/operations.py | sed -n '100,140p'
+```
+
+THOUGHT: The core fix is in backend operations methods, so I should now review the actual changes staged in the working tree to ensure only the intended non-test files were modified and the patch matches the PR’s goal (don’t flip signs inside IANA tz names like `Etc/GMT-10`). I’ll show a concise git diff of the working directory.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The full `git diff` likely timed out due to repo size or environment constraints. Since I only changed three backend operation files, I’ll limit the diff to those paths so we can quickly verify the intended modifications without producing excessive output.
+
+```bash
+cd /testbed && git diff -- django/db/backends/postgresql/operations.py django/db/backends/mysql/operations.py django/db/backends/oracle/operations.py
+```
+
+THOUGHT: The diff looks good and limited. Since we can’t run DB-specific tests here due to missing drivers, the best final step is to ensure the codebase still parses and that no syntax errors were introduced. A quick `python -m compileall` over the modified files will validate syntax without importing psycopg2. Then we can stage and submit.
+
+```bash
+cd /testbed && python -m compileall -q django/db/backends/postgresql/operations.py django/db/backends/mysql/operations.py django/db/backends/oracle/operations.py
+```
+
+THOUGHT: Syntax checks passed. I’m ready to submit the changes by staging all modifications and showing the cached diff as required by the task instructions.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

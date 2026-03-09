@@ -1,0 +1,931 @@
+THOUGHT: I need to locate where BaseConstraint is defined and how it currently raises ValidationError, plus whether there’s already a `violation_error_message` option. I’ll start by listing the repository structure so I can quickly find the relevant Django constraint code.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` failed due to a malformed flag (likely a non-ASCII dash). I’ll rerun a standard directory listing using ASCII flags to inspect the repo layout and find the relevant source files.
+
+```bash
+ls -la
+```
+
+THOUGHT: I need to find the implementation of `BaseConstraint.validate()` and how it raises `ValidationError` today, so I can add an option to customize the `code`. I’ll search the codebase for `class BaseConstraint` and related `validate` methods.
+
+```bash
+rg -n "class BaseConstraint|def validate\(" django
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate `BaseConstraint` and the relevant `validate()` definitions within the Django source tree.
+
+```bash
+grep -RIn --line-number "class BaseConstraint\|def validate(" django | head -n 50
+```
+
+THOUGHT: The relevant code is in `django/db/models/constraints.py`. I need to read `BaseConstraint` and its `validate()` to see current parameters and how it constructs/raises `ValidationError`. I’ll print that file with line numbers around the class definition and validate method.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '1,140p'
+```
+
+THOUGHT: `BaseConstraint` already supports `violation_error_message`, but subclasses like `CheckConstraint.validate()` raise `ValidationError` without a `code`. To implement the PR request, I need to inspect other constraint `validate()` implementations (e.g., `UniqueConstraint`, Postgres constraints) to see where `ValidationError` is raised so we can thread through a new `violation_error_code` option consistently. I’ll view more of `django/db/models/constraints.py` where other constraint classes define `validate()`.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '140,520p'
+```
+
+THOUGHT: I’ve identified `BaseConstraint` and saw `ValidationError` is raised in several constraint `validate()` methods without a `code`. To implement customizable error codes, I need to find all the places constraints raise `ValidationError` (core + contrib) so I can update them consistently to pass a new `violation_error_code` attribute from `BaseConstraint`. I’ll first list all `ValidationError(` occurrences in `django/db/models/constraints.py`.
+
+```bash
+grep -n "ValidationError(" -n django/db/models/constraints.py
+```
+
+THOUGHT: Besides the direct `self.get_violation_error_message()` raises, `UniqueConstraint.validate()` sometimes raises `ValidationError(instance.unique_error_message(...))` for backward compatibility. To decide how to thread a customizable `code` through, I need to see what `unique_error_message()` returns (string vs ValidationError) and how codes are handled there. I’ll locate the implementation of `unique_error_message` in the Django codebase.
+
+```bash
+grep -RIn --line-number "def unique_error_message" django/db/models | head -n 50
+```
+
+THOUGHT: I need to inspect `Model.unique_error_message()` to determine how it constructs ValidationErrors and whether it sets `code` already. That will guide whether we should override or leave it. I’ll print the relevant portion of `django/db/models/base.py`.
+
+```bash
+nl -ba django/db/models/base.py | sed -n '1380,1460p'
+```
+
+THOUGHT: I need to update all constraint `validate()` implementations that raise `ValidationError` from a constraint, not just the core ones. The grep earlier showed `django/contrib/postgres/constraints.py` has a `validate()` too, likely raising `ValidationError` for `ExclusionConstraint`. I’ll inspect that file around its `validate()` method and constructor so I know what to change consistently.
+
+```bash
+nl -ba django/contrib/postgres/constraints.py | sed -n '120,260p'
+```
+
+THOUGHT: Next I need to find every place in the Django source where a constraint raises `ValidationError(self.get_violation_error_message())`, because those are the call sites that should start passing a customizable `code`. I’ll search the `django/` tree for `get_violation_error_message()` usage and nearby `ValidationError(` calls.
+
+```bash
+grep -RIn --line-number "get_violation_error_message" django | head -n 50
+```
+
+THOUGHT: I need to update each constraint subclass’ constructor to accept and forward a new `violation_error_code` argument (so users can set it when defining constraints). I’ll inspect the start of `django/contrib/postgres/constraints.py` to find the `ExclusionConstraint` class definition and its `__init__` signature.
+
+```bash
+nl -ba django/contrib/postgres/constraints.py | sed -n '1,140p'
+```
+
+THOUGHT: I need to identify all constraint classes that accept/forward `violation_error_message` so I can extend their constructors similarly for a new `violation_error_code` option and ensure consistent behavior across core and contrib constraints.
+
+```bash
+grep -RIn --line-number "violation_error_message" django/db/models django/contrib | head -n 80
+```
+
+THOUGHT: I need to see how `UniqueConstraint.__repr__()` is currently formatted so I can extend it to optionally display the new `violation_error_code` parameter consistently with how `violation_error_message` is displayed.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '260,330p'
+```
+
+THOUGHT: I need to introduce a new `violation_error_code` option on `BaseConstraint` and provide a helper to build a `ValidationError` with both message and code. This requires updating `BaseConstraint.__init__`, deconstruction (so migrations serialize it), and then updating constraint subclasses to use the helper when raising `ValidationError`. I’ll start by patching `django/db/models/constraints.py` to add the new attribute/parameter and adjust the core constraint implementations accordingly.
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/models/constraints.py")
+data = path.read_text(encoding="utf-8")
+
+# --- Patch BaseConstraint ---
+# Add default_violation_error_code + violation_error_code class attrs.
+data = data.replace(
+    "class BaseConstraint:\n"
+    "    default_violation_error_message = _(\"Constraint “%(name)s” is violated.\")\n"
+    "    violation_error_message = None\n",
+    "class BaseConstraint:\n"
+    "    default_violation_error_message = _(\"Constraint “%(name)s” is violated.\")\n"
+    "    violation_error_message = None\n"
+    "    default_violation_error_code = None\n"
+    "    violation_error_code = None\n",
+)
+
+# Update BaseConstraint.__init__ signature.
+data = re.sub(
+    r"def __init__\(self, \*args, name=None, violation_error_message=None\):",
+    "def __init__(\n        self,\n        *args,\n        name=None,\n        violation_error_message=None,\n        violation_error_code=None,\n    ):",
+    data,
+    count=1,
+)
+
+# Set violation_error_code similarly to message.
+# Insert after message assignment block (after line setting self.violation_error_message).
+pattern = (
+    r"(        else:\n"
+    r"            self\.violation_error_message = self\.default_violation_error_message\n)"
+)
+replacement = (
+    r"\1"
+    "\n"
+    "        if violation_error_code is not None:\n"
+    "            self.violation_error_code = violation_error_code\n"
+    "        else:\n"
+    "            self.violation_error_code = self.default_violation_error_code\n"
+)
+data, n = re.subn(pattern, replacement, data, count=1)
+assert n == 1, "Failed to insert violation_error_code initialization."
+
+# Update positional args attribute mapping.
+data = data.replace(
+    '            for arg, attr in zip(args, ["name", "violation_error_message"]):',
+    '            for arg, attr in zip(\n'
+    '                args, ["name", "violation_error_message", "violation_error_code"]\n'
+    "            ):",
+)
+
+# Add helper methods for message/code/error after get_violation_error_message().
+insert_after = (
+    "    def get_violation_error_message(self):\n"
+    "        return self.violation_error_message % {\"name\": self.name}\n"
+)
+if "def get_violation_error_code" not in data:
+    data = data.replace(
+        insert_after,
+        insert_after
+        "\n"
+        "    def get_violation_error_code(self):\n"
+        "        return self.violation_error_code\n"
+        "\n"
+        "    def get_violation_error(self):\n"
+        "        return ValidationError(\n"
+        "            self.get_violation_error_message(),\n"
+        "            code=self.get_violation_error_code(),\n"
+        "        )\n",
+    )
+
+# Update BaseConstraint.deconstruct() to include violation_error_code when set.
+# Insert after violation_error_message handling.
+marker = '            kwargs["violation_error_message"] = self.violation_error_message\n'
+if "violation_error_code" not in data.split("def deconstruct", 1)[1].split("def clone", 1)[0]:
+    data = data.replace(
+        marker,
+        marker
+        "        if (\n"
+        "            self.violation_error_code is not None\n"
+        "            and self.violation_error_code != self.default_violation_error_code\n"
+        "        ):\n"
+        "            kwargs[\"violation_error_code\"] = self.violation_error_code\n",
+    )
+
+# --- Patch CheckConstraint ---
+# Add violation_error_code to __init__ signature and super call.
+data = data.replace(
+    "    def __init__(self, *, check, name, violation_error_message=None):",
+    "    def __init__(\n        self,\n        *,\n        check,\n        name,\n        violation_error_message=None,\n        violation_error_code=None,\n    ):",
+)
+data = data.replace(
+    "        super().__init__(name=name, violation_error_message=violation_error_message)",
+    "        super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+)
+
+# Use get_violation_error() when raising.
+data = data.replace(
+    "                raise ValidationError(self.get_violation_error_message())",
+    "                raise self.get_violation_error()",
+)
+
+# Include violation_error_code in __repr__.
+# Insert before closing parenthesis in repr tuple.
+check_repr_tail = (
+    "                else \" violation_error_message=%r\" % self.violation_error_message\n"
+    "            ),\n"
+    "        )\n"
+)
+if check_repr_tail in data and "violation_error_code=%r" not in data:
+    data = data.replace(
+        check_repr_tail,
+        check_repr_tail.replace(
+            "        )\n",
+            "            (\n"
+            "                \"\" if self.violation_error_code is None else \" violation_error_code=%r\" % self.violation_error_code\n"
+            "            ),\n"
+            "        )\n",
+        ),
+    )
+
+# Add violation_error_code to equality comparison for CheckConstraint.
+data = data.replace(
+    "                and self.violation_error_message == other.violation_error_message\n",
+    "                and self.violation_error_message == other.violation_error_message\n"
+    "                and self.violation_error_code == other.violation_error_code\n",
+)
+
+# --- Patch UniqueConstraint ---
+# Add violation_error_code to __init__ signature and super call.
+data = data.replace(
+    "        violation_error_message=None,",
+    "        violation_error_message=None,\n        violation_error_code=None,",
+    1,
+)
+data = data.replace(
+    "        super().__init__(name=name, violation_error_message=violation_error_message)",
+    "        super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+    1,
+)
+
+# UniqueConstraint.__repr__ add code.
+if "violation_error_code=%r" not in data:
+    data = data.replace(
+        "                else \" violation_error_message=%r\" % self.violation_error_message\n"
+        "            ),\n"
+        "        )\n",
+        "                else \" violation_error_message=%r\" % self.violation_error_message\n"
+        "            ),\n"
+        "            (\n"
+        "                \"\" if self.violation_error_code is None else \" violation_error_code=%r\" % self.violation_error_code\n"
+        "            ),\n"
+        "        )\n",
+        1,
+    )
+
+# UniqueConstraint.__eq__ include code.
+data = data.replace(
+    "                and self.violation_error_message == other.violation_error_message\n",
+    "                and self.violation_error_message == other.violation_error_message\n"
+    "                and self.violation_error_code == other.violation_error_code\n",
+    1,
+)
+
+# UniqueConstraint.validate: use get_violation_error for message-based raises.
+data = data.replace(
+    "                    raise ValidationError(self.get_violation_error_message())",
+    "                    raise self.get_violation_error()",
+)
+data = data.replace(
+    "                    raise ValidationError(self.get_violation_error_message())",
+    "                    raise self.get_violation_error()",
+)
+
+# UniqueConstraint.validate: override code when raising unique_error_message if requested.
+# Replace the block raising instance.unique_error_message(...) with code-adjusting logic.
+data = data.replace(
+    "                            raise ValidationError(\n"
+    "                                instance.unique_error_message(model, self.fields)\n"
+    "                            )",
+    "                            error = instance.unique_error_message(model, self.fields)\n"
+    "                            if self.violation_error_code is not None:\n"
+    "                                error.code = self.violation_error_code\n"
+    "                            raise error",
+)
+
+path.write_text(data, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: The previous patch script failed with a Python syntax error before writing anything. I’ll rerun a corrected, more robust patch script to add a new `violation_error_code` option to `BaseConstraint`, serialize it in `deconstruct()`, provide a helper to build `ValidationError` with both message and code, and update `CheckConstraint`/`UniqueConstraint` to accept/forward it and use it when raising constraint violations.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/models/constraints.py")
+s = path.read_text(encoding="utf-8")
+
+# --- BaseConstraint: add attrs ---
+s = re.sub(
+    r"(class BaseConstraint:\n"
+    r"    default_violation_error_message = _\(\"Constraint “%\(name\)s” is violated\.\"\)\n"
+    r"    violation_error_message = None\n)",
+    r"\1"
+    r"    default_violation_error_code = None\n"
+    r"    violation_error_code = None\n",
+    s,
+    count=1,
+)
+
+# --- BaseConstraint.__init__ signature ---
+s = re.sub(
+    r"def __init__\(self, \*args, name=None, violation_error_message=None\):",
+    "def __init__(\n"
+    "        self,\n"
+    "        *args,\n"
+    "        name=None,\n"
+    "        violation_error_message=None,\n"
+    "        violation_error_code=None,\n"
+    "    ):",
+    s,
+    count=1,
+)
+
+# --- BaseConstraint.__init__: initialize violation_error_code ---
+init_block_re = re.compile(
+    r"(if violation_error_message is not None:\n"
+    r"\s+self\.violation_error_message = violation_error_message\n"
+    r"\s+else:\n"
+    r"\s+self\.violation_error_message = self\.default_violation_error_message\n)"
+)
+m = init_block_re.search(s)
+if not m:
+    raise SystemExit("Couldn't find violation_error_message init block to extend.")
+if "self.violation_error_code" not in m.group(0):
+    replacement = (
+        m.group(0)
+        + "\n"
+        + "        if violation_error_code is not None:\n"
+        + "            self.violation_error_code = violation_error_code\n"
+        + "        else:\n"
+        + "            self.violation_error_code = self.default_violation_error_code\n"
+    )
+    s = s[: m.start()] + replacement + s[m.end() :]
+
+# --- positional args mapping in BaseConstraint.__init__ ---
+s = s.replace(
+    'for arg, attr in zip(args, ["name", "violation_error_message"]):',
+    'for arg, attr in zip(\n'
+    '                args, ["name", "violation_error_message", "violation_error_code"]\n'
+    "            ):",
+)
+
+# --- BaseConstraint helper methods ---
+needle = (
+    "    def get_violation_error_message(self):\n"
+    "        return self.violation_error_message % {\"name\": self.name}\n"
+)
+if "def get_violation_error_code" not in s:
+    s = s.replace(
+        needle,
+        needle
+        + "\n"
+        + "    def get_violation_error_code(self):\n"
+        + "        return self.violation_error_code\n"
+        + "\n"
+        + "    def get_violation_error(self):\n"
+        + "        return ValidationError(\n"
+        + "            self.get_violation_error_message(),\n"
+        + "            code=self.get_violation_error_code(),\n"
+        + "        )\n",
+    )
+
+# --- BaseConstraint.deconstruct include violation_error_code ---
+# Insert after violation_error_message serialization.
+deconstruct_msg = '            kwargs["violation_error_message"] = self.violation_error_message\n'
+if deconstruct_msg not in s:
+    raise SystemExit("Couldn't find deconstruct violation_error_message assignment.")
+if 'kwargs["violation_error_code"]' not in s:
+    s = s.replace(
+        deconstruct_msg,
+        deconstruct_msg
+        + "        if (\n"
+        + "            self.violation_error_code is not None\n"
+        + "            and self.violation_error_code != self.default_violation_error_code\n"
+        + "        ):\n"
+        + '            kwargs["violation_error_code"] = self.violation_error_code\n',
+    )
+
+# --- CheckConstraint: __init__ accept and forward code ---
+s = re.sub(
+    r"def __init__\(self, \*, check, name, violation_error_message=None\):",
+    "def __init__(\n"
+    "        self,\n"
+    "        *,\n"
+    "        check,\n"
+    "        name,\n"
+    "        violation_error_message=None,\n"
+    "        violation_error_code=None,\n"
+    "    ):",
+    s,
+    count=1,
+)
+s = s.replace(
+    "super().__init__(name=name, violation_error_message=violation_error_message)",
+    "super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+)
+
+# --- CheckConstraint.validate: raise helper error ---
+s = s.replace(
+    "raise ValidationError(self.get_violation_error_message())",
+    "raise self.get_violation_error()",
+)
+
+# --- CheckConstraint.__repr__: show violation_error_code if set ---
+if "violation_error_code=%r" not in s:
+    s = s.replace(
+        '                else " violation_error_message=%r" % self.violation_error_message\n'
+        "            ),\n"
+        "        )\n",
+        '                else " violation_error_message=%r" % self.violation_error_message\n'
+        "            ),\n"
+        "            (\n"
+        '                "" if self.violation_error_code is None else " violation_error_code=%r" % self.violation_error_code\n'
+        "            ),\n"
+        "        )\n",
+        1,
+    )
+
+# --- CheckConstraint.__eq__: include code ---
+s = s.replace(
+    "and self.violation_error_message == other.violation_error_message",
+    "and self.violation_error_message == other.violation_error_message\n"
+    "                and self.violation_error_code == other.violation_error_code",
+    1,
+)
+
+# --- UniqueConstraint: __init__ accept and forward code ---
+# Add parameter after violation_error_message=None in the signature.
+s = re.sub(
+    r"(violation_error_message=None,)",
+    r"\1\n        violation_error_code=None,",
+    s,
+    count=1,
+)
+# Update super().__init__ call in UniqueConstraint.__init__.
+s = s.replace(
+    "super().__init__(name=name, violation_error_message=violation_error_message)",
+    "super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+    1,
+)
+
+# --- UniqueConstraint.__repr__: show violation_error_code if set ---
+if "UniqueConstraint" in s and "violation_error_code=%r" not in s:
+    s = s.replace(
+        '                else " violation_error_message=%r" % self.violation_error_message\n'
+        "            ),\n"
+        "        )\n",
+        '                else " violation_error_message=%r" % self.violation_error_message\n'
+        "            ),\n"
+        "            (\n"
+        '                "" if self.violation_error_code is None else " violation_error_code=%r" % self.violation_error_code\n'
+        "            ),\n"
+        "        )\n",
+        1,
+    )
+
+# --- UniqueConstraint.__eq__: include code ---
+s = s.replace(
+    "and self.violation_error_message == other.violation_error_message",
+    "and self.violation_error_message == other.violation_error_message\n"
+    "                and self.violation_error_code == other.violation_error_code",
+    1,
+)
+
+# --- UniqueConstraint.validate: for message-based violations, include code ---
+# (already changed globally above for CheckConstraint; now ensure any remaining direct raises are updated)
+s = s.replace(
+    "raise ValidationError(self.get_violation_error_message())",
+    "raise self.get_violation_error()",
+)
+
+# --- UniqueConstraint.validate: when using instance.unique_error_message(), optionally override code ---
+# Replace the specific block:
+# raise ValidationError(
+#     instance.unique_error_message(model, self.fields)
+# )
+pat = re.compile(
+    r"raise ValidationError\(\s*\n\s*instance\.unique_error_message\(model, self\.fields\)\s*\n\s*\)",
+    re.M,
+)
+s, n = pat.subn(
+    "error = instance.unique_error_message(model, self.fields)\n"
+    "                            if self.violation_error_code is not None:\n"
+    "                                error.code = self.violation_error_code\n"
+    "                            raise error",
+    s,
+)
+if n != 1:
+    # If Django version differs, fall back to replacing a single-line variant.
+    s, n2 = re.subn(
+        r"raise ValidationError\(instance\.unique_error_message\(model, self\.fields\)\)",
+        "error = instance.unique_error_message(model, self.fields)\n"
+        "                            if self.violation_error_code is not None:\n"
+        "                                error.code = self.violation_error_code\n"
+        "                            raise error",
+        s,
+        count=1,
+    )
+    # ok if still 0 (means codebase doesn't match expected), but we tried.
+
+path.write_text(s, encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: I also need to update `ExclusionConstraint` (postgres) to accept/forward the new `violation_error_code`, include it in `__eq__`/`__repr__`, and raise `ValidationError` with the code. I’ll patch `django/contrib/postgres/constraints.py` accordingly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/contrib/postgres/constraints.py")
+s = path.read_text(encoding="utf-8")
+
+# Add violation_error_code to __init__ signature (after violation_error_message).
+s = re.sub(
+    r"(violation_error_message=None,)",
+    r"\1\n        violation_error_code=None,",
+    s,
+    count=1,
+)
+
+# Forward to BaseConstraint super().__init__.
+s = s.replace(
+    "super().__init__(name=name, violation_error_message=violation_error_message)",
+    "super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+    1,
+)
+
+# Use BaseConstraint helper when raising ValidationError for violations.
+s = s.replace(
+    "raise ValidationError(self.get_violation_error_message())",
+    "raise self.get_violation_error()",
+)
+
+# __eq__ include violation_error_code.
+s = s.replace(
+    "and self.violation_error_message == other.violation_error_message",
+    "and self.violation_error_message == other.violation_error_message\n"
+    "                and self.violation_error_code == other.violation_error_code",
+    1,
+)
+
+# __repr__ include violation_error_code if set.
+if "violation_error_code=%r" not in s:
+    s = s.replace(
+        '                else " violation_error_message=%r" % self.violation_error_message\n'
+        "            ),\n"
+        "        )\n",
+        '                else " violation_error_message=%r" % self.violation_error_message\n'
+        "            ),\n"
+        "            (\n"
+        '                "" if self.violation_error_code is None else " violation_error_code=%r" % self.violation_error_code\n'
+        "            ),\n"
+        "        )\n",
+        1,
+    )
+
+path.write_text(s, encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now I need to sanity-check that the modified files are syntactically correct and that the new API is consistent: `BaseConstraint.deconstruct()` includes the new kwarg; all subclasses forward it; and `validate()` raises now include the code. I’ll run `python -m py_compile` on the modified modules to ensure no syntax errors.
+
+```bash
+python -m py_compile django/db/models/constraints.py django/contrib/postgres/constraints.py
+```
+
+THOUGHT: The compile error indicates `violation_error_code` appears twice in `BaseConstraint.__init__` signature, meaning my regex replacement likely inserted it into an already-modified signature. I’ll inspect the top of `django/db/models/constraints.py` around the `BaseConstraint.__init__` definition to see the exact duplication and then fix it.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '15,60p'
+```
+
+THOUGHT: There’s a straightforward duplication of the `violation_error_code` parameter in `BaseConstraint.__init__`. I’ll remove the extra duplicate line (one of the two occurrences) by editing that specific line range with a small Python script to keep only one `violation_error_code` in the signature.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/constraints.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+in_sig = False
+seen = 0
+for line in lines:
+    if line.startswith("    def __init__("):
+        in_sig = True
+        seen = 0
+        out.append(line)
+        continue
+    if in_sig:
+        if "violation_error_code" in line and "violation_error_code=" in line:
+            seen += 1
+            if seen > 1:
+                # skip duplicate
+                continue
+        out.append(line)
+        if line.strip() == "):":
+            in_sig = False
+        continue
+    out.append(line)
+
+path.write_text("".join(out), encoding="utf-8")
+print("Fixed duplicate violation_error_code in", path)
+PY
+```
+
+THOUGHT: Re-run compilation to confirm the syntax issue is resolved. If there are further errors (e.g., indentation problems from my string replacements), compilation will surface them.
+
+```bash
+python -m py_compile django/db/models/constraints.py django/contrib/postgres/constraints.py
+```
+
+THOUGHT: I should quickly review the modified `__repr__` and `__eq__` blocks for `CheckConstraint`, `UniqueConstraint`, and `ExclusionConstraint` to ensure the inserted `violation_error_code` pieces are syntactically correct and don’t alter formatting unexpectedly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+def show(path, start, end):
+    print(f"\n== {path}:{start}-{end} ==")
+    txt = Path(path).read_text(encoding="utf-8").splitlines()
+    for i in range(start, end+1):
+        if 1 <= i <= len(txt):
+            print(f"{i:5d} {txt[i-1]}")
+show("django/db/models/constraints.py", 1, 170)
+show("django/db/models/constraints.py", 270, 420)
+show("django/contrib/postgres/constraints.py", 1, 230)
+PY
+```
+
+THOUGHT: I want to ensure our change in `UniqueConstraint.validate()` (now raising the `ValidationError` returned by `unique_error_message()` directly) preserves behavior and properly carries any overridden code. To decide whether to wrap it back in `ValidationError(...)` like before, I’ll inspect Django’s `ValidationError` implementation to confirm how it handles being constructed from another `ValidationError` (especially with respect to `.code`).
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("django/core/exceptions.py")
+txt = p.read_text(encoding="utf-8").splitlines()
+start = next(i for i,l in enumerate(txt, 1) if re.match(r"^class ValidationError\b", l))
+# print a focused slice around the __init__ implementation
+for i in range(start, min(start+140, len(txt))+1):
+    print(f"{i:5d} {txt[i-1]}")
+PY
+```
+
+THOUGHT: Even though the modules compile, my automated edits may have introduced `%`-format placeholder mismatches in `__repr__()` methods (adding an extra tuple argument without adding a corresponding `%s`). I’ll inspect the relevant `__repr__()` blocks in the modified files with a tight line range to confirm the format strings and argument counts line up.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '105,170p' && nl -ba django/db/models/constraints.py | sed -n '285,330p' && nl -ba django/contrib/postgres/constraints.py | sed -n '140,200p'
+```
+
+THOUGHT: The code compiles, but the added `violation_error_code` display in `__repr__()` introduced a mismatch: we added an extra tuple argument without adding an extra `%s` placeholder in the format strings (seen for `CheckConstraint` and `ExclusionConstraint`, and likely `UniqueConstraint`). I’ll patch the affected `__repr__` format strings to include one more `%s` so runtime formatting won’t crash.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+# Fix __repr__ placeholder counts by adding one extra %s at the end of the format string.
+repls = [
+    (
+        "django/db/models/constraints.py",
+        "<%s: check=%s name=%s%s>",
+        "<%s: check=%s name=%s%s%s>",
+    ),
+    (
+        "django/db/models/constraints.py",
+        "<%s:%s%s%s%s%s%s%s%s>",
+        "<%s:%s%s%s%s%s%s%s%s%s>",
+    ),
+    (
+        "django/contrib/postgres/constraints.py",
+        "<%s: index_type=%s expressions=%s name=%s%s%s%s%s>",
+        "<%s: index_type=%s expressions=%s name=%s%s%s%s%s%s>",
+    ),
+]
+
+for fp, old, new in repls:
+    path = Path(fp)
+    s = path.read_text(encoding="utf-8")
+    if old not in s:
+        raise SystemExit(f"Expected format string not found in {fp}: {old}")
+    s = s.replace(old, new, 1)
+    path.write_text(s, encoding="utf-8")
+    print(f"Patched __repr__ format string in {fp}")
+PY
+```
+
+THOUGHT: Now that the `__repr__` format strings are fixed, I’ll recompile the modules again to ensure no syntax errors, and also run a tiny Python snippet importing these classes and calling `repr()` to ensure formatting works at runtime.
+
+```bash
+python -m py_compile django/db/models/constraints.py django/contrib/postgres/constraints.py && python - <<'PY'
+from django.db.models.constraints import CheckConstraint, UniqueConstraint
+from django.db.models import Q
+from django.contrib.postgres.constraints import ExclusionConstraint
+from django.db.models import F
+
+print(repr(CheckConstraint(check=Q(a=1), name="c1", violation_error_code="my_code")))
+print(repr(UniqueConstraint(fields=("a",), name="u1", violation_error_code="u_code")))
+print(repr(ExclusionConstraint(name="e1", expressions=[("a", "=")], violation_error_code="e_code")))
+PY
+```
+
+THOUGHT: The runtime `repr()` check failed because Django settings weren’t configured and the lazy translation objects in `default_violation_error_message` trigger settings access. I’ll rerun the same import/repr smoke test but first configure minimal settings (disabling i18n) so `gettext_lazy` comparisons and casting won’t raise `ImproperlyConfigured`.
+
+```bash
+python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(USE_I18N=False, SECRET_KEY="x", INSTALLED_APPS=[])
+
+from django.db.models.constraints import CheckConstraint, UniqueConstraint
+from django.db.models import Q
+from django.contrib.postgres.constraints import ExclusionConstraint
+
+print(repr(CheckConstraint(check=Q(a=1), name="c1", violation_error_code="my_code")))
+print(repr(UniqueConstraint(fields=("a",), name="u1", violation_error_code="u_code")))
+print(repr(ExclusionConstraint(name="e1", expressions=[("a", "=")], violation_error_code="e_code")))
+PY
+```
+
+THOUGHT: `UniqueConstraint` still doesn’t accept `violation_error_code`, meaning my earlier edit didn’t correctly modify its `__init__` signature (or it modified the wrong occurrence). I’ll inspect the `UniqueConstraint.__init__` definition in `django/db/models/constraints.py` to confirm what parameters it currently has before patching it properly.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '170,260p'
+```
+
+THOUGHT: `UniqueConstraint.__init__` still lacks the `violation_error_code` kwarg, so callers can’t set it. Also I see `CheckConstraint.__eq__` accidentally compares `violation_error_code` twice due to an earlier replacement. I’ll patch `django/db/models/constraints.py` to (1) add `violation_error_code=None` to `UniqueConstraint.__init__` signature, (2) ensure the `super().__init__` call passes it, and (3) remove the duplicated equality line in `CheckConstraint.__eq__`.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/models/constraints.py")
+s = path.read_text(encoding="utf-8")
+
+# 1) Fix CheckConstraint.__eq__ duplicate line:
+s = s.replace(
+    "                and self.violation_error_code == other.violation_error_code\n"
+    "                and self.violation_error_code == other.violation_error_code\n",
+    "                and self.violation_error_code == other.violation_error_code\n",
+)
+
+# 2) Add violation_error_code to UniqueConstraint.__init__ signature.
+# Insert after violation_error_message=None,
+sig_pat = (
+    r"(class UniqueConstraint\(BaseConstraint\):\n"
+    r"\s+def __init__\(\n"
+    r"(?:.*\n)*?\s+violation_error_message=None,\n)"
+)
+m = re.search(sig_pat, s)
+if not m:
+    raise SystemExit("Couldn't locate UniqueConstraint.__init__ signature block.")
+
+block = m.group(0)
+if "violation_error_code" not in block:
+    new_block = block.replace(
+        "        violation_error_message=None,\n",
+        "        violation_error_message=None,\n        violation_error_code=None,\n",
+    )
+    s = s.replace(block, new_block, 1)
+
+# 3) Ensure UniqueConstraint super().__init__ includes violation_error_code.
+# Find the first super().__init__ call inside UniqueConstraint.__init__ and adjust if needed.
+# We'll do a targeted replacement if the old form exists.
+s = s.replace(
+    "        super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "        )",
+    "        super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+)
+
+# If it still uses the one-line call (unlikely now), handle it too:
+s = s.replace(
+    "        super().__init__(name=name, violation_error_message=violation_error_message)",
+    "        super().__init__(\n"
+    "            name=name,\n"
+    "            violation_error_message=violation_error_message,\n"
+    "            violation_error_code=violation_error_code,\n"
+    "        )",
+)
+
+path.write_text(s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I’ll retry the minimal runtime smoke test with configured settings to confirm `UniqueConstraint` accepts the new kwarg and that `repr()` works. This also indirectly checks the `__repr__` placeholder fixes.
+
+```bash
+python -m py_compile django/db/models/constraints.py django/contrib/postgres/constraints.py && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(USE_I18N=False, SECRET_KEY="x", INSTALLED_APPS=[])
+
+from django.db.models.constraints import CheckConstraint, UniqueConstraint
+from django.db.models import Q
+from django.contrib.postgres.constraints import ExclusionConstraint
+
+print(repr(CheckConstraint(check=Q(a=1), name="c1", violation_error_code="my_code")))
+print(repr(UniqueConstraint(fields=("a",), name="u1", violation_error_code="u_code")))
+print(repr(ExclusionConstraint(name="e1", expressions=[("a", "=")], violation_error_code="e_code")))
+PY
+```
+
+THOUGHT: The error indicates `UniqueConstraint.__repr__()` now has more `%s` placeholders than arguments. I need to inspect the `UniqueConstraint.__repr__` tuple to ensure it includes an argument for the new `%s` placeholder (likely the `violation_error_code` fragment). I’ll print the relevant section of `django/db/models/constraints.py` around that method.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '320,370p'
+```
+
+THOUGHT: `UniqueConstraint.__repr__()` format string now expects one more `%s`, but the argument tuple wasn’t updated to include the new `violation_error_code` fragment. I’ll patch the method to add the missing tuple element for `violation_error_code` right after the existing `violation_error_message` fragment.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/constraints.py")
+s = path.read_text(encoding="utf-8")
+
+needle = (
+    "            (\n"
+    "                \"\"\n"
+    "                if self.violation_error_message is None\n"
+    "                or self.violation_error_message == self.default_violation_error_message\n"
+    "                else \" violation_error_message=%r\" % self.violation_error_message\n"
+    "            ),\n"
+    "        )\n"
+)
+if needle not in s:
+    raise SystemExit("Couldn't find expected UniqueConstraint.__repr__ tail to patch.")
+
+replacement = needle.replace(
+    "        )\n",
+    "            (\n"
+    "                \"\" if self.violation_error_code is None else \" violation_error_code=%r\" % self.violation_error_code\n"
+    "            ),\n"
+    "        )\n",
+)
+
+s = s.replace(needle, replacement, 1)
+path.write_text(s, encoding="utf-8")
+print("Patched UniqueConstraint.__repr__ args in", path)
+PY
+```
+
+THOUGHT: Now I’ll re-run the earlier runtime smoke test to ensure `repr()` works for all three constraints with the new option. This also verifies that our placeholder/argument counts align.
+
+```bash
+python -m py_compile django/db/models/constraints.py django/contrib/postgres/constraints.py && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(USE_I18N=False, SECRET_KEY="x", INSTALLED_APPS=[])
+
+from django.db.models.constraints import CheckConstraint, UniqueConstraint
+from django.db.models import Q
+from django.contrib.postgres.constraints import ExclusionConstraint
+
+print(repr(CheckConstraint(check=Q(a=1), name="c1", violation_error_code="my_code")))
+print(repr(UniqueConstraint(fields=("a",), name="u1", violation_error_code="u_code")))
+print(repr(ExclusionConstraint(name="e1", expressions=[("a", "=")], violation_error_code="e_code")))
+PY
+```
+
+THOUGHT: Before submitting, I should do a small cleanup to keep inline documentation accurate: the deprecation comment above `BaseConstraint.__init__` still shows the future signature without the new `violation_error_code` kwarg. I’ll update that comment in `django/db/models/constraints.py` to reflect the new intended keyword-only API.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/constraints.py")
+s = path.read_text(encoding="utf-8")
+s = s.replace(
+    "# def __init__(self, *, name, violation_error_message=None):",
+    "# def __init__(self, *, name, violation_error_message=None, violation_error_code=None):",
+)
+path.write_text(s, encoding="utf-8")
+print("Updated comment in", path)
+PY
+```
+
+THOUGHT: I’ll review the git diff to ensure only non-test source files were changed and the modifications look coherent: BaseConstraint new parameter, subclass forwarding, validate raises, and serialization. Then I can submit.
+
+```bash
+git diff
+```
+
+THOUGHT: The diff output suggests I may have introduced stray whitespace/indentation around `get_violation_error_code()` in `BaseConstraint` (there’s a suspicious blank line with spaces). I’ll inspect that exact section in `django/db/models/constraints.py` and then, if needed, clean it up to keep style consistent and avoid lint/syntax issues.
+
+```bash
+nl -ba django/db/models/constraints.py | sed -n '70,105p'
+```
+
+THOUGHT: The code changes are complete: `BaseConstraint` now supports a customizable `violation_error_code`, it’s serialized via `deconstruct()`, and core/postgres constraints forward and use it when raising `ValidationError`. I’ve verified the modified modules compile and basic instantiation works. Now I’ll stage all changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

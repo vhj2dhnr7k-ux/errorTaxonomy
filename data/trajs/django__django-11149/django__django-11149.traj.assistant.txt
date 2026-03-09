@@ -1,0 +1,234 @@
+THOUGHT: I need to locate where Django admin decides whether an inline formset is editable (add/change/delete) and see how that logic behaves for auto-created ManyToMany “through” models when the parent object is only viewable. I’ll start by searching the codebase for inline permission handling and auto_created through-model special-casing.
+
+```bash
+cd /testbed && rg -n "InlineModelAdmin|get_formset|has_(add|change|delete)_permission|auto_created|through" django/contrib/admin
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use recursive `grep` to find where admin inlines compute formsets and permissions, especially around `InlineModelAdmin`, `get_formset`, and `auto_created` many-to-many through models.
+
+```bash
+cd /testbed && grep -RInE "InlineModelAdmin|get_formset|has_(add|change|delete)_permission|auto_created|\.through" django/contrib/admin
+```
+
+THOUGHT: The grep results show special-casing for `self.opts.auto_created` around `InlineModelAdmin.has_add/change/delete_permission` in `django/contrib/admin/options.py`. That’s likely where view-only users are incorrectly allowed to edit M2M “through” inlines. I’ll inspect that section to understand current behavior before changing anything.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '2060,2180p'
+```
+
+Need to follow single command. We'll inspect snippet around 1440-1505.
+THOUGHT: The inline permission methods currently treat auto-created m2m through models as editable with only *view* permission, which matches the reported regression. Before changing it, I want to see how the change form constructs inline formsets and uses `has_add/change/delete_permission` so we can adjust the right layer (either the inline permission methods or the formset rendering logic).
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '1400,1525p'
+```
+
+THOUGHT: To understand how a view-only user could still persist inline edits, I need to inspect the permission checks inside `ModelAdmin._changeform_view()` for GET vs POST. This will confirm whether the bug is purely UI (editable inline shown but POST blocked) or whether POST is allowed due to `has_editable_inline_admin_formsets` logic.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '1525,1705p'
+```
+
+THOUGHT: To ensure that tightening inline permissions actually blocks crafted POSTs (not just hiding UI), I need to inspect the `DeleteProtectedModelForm.hand_clean_DELETE()` logic used by inline formsets to “Protect against unauthorized edits.” This will show how `can_add/can_change/can_delete` are enforced server-side.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '1960,2065p'
+```
+
+THOUGHT: The current `_changeform_view()` only checks `has_view_or_change_permission()` for existing objects, which means view-only users can still POST. Combined with the inline’s auto-created permission logic (mapping add/change/delete to view), this likely explains why ManyToMany through inlines are editable. I’ll quickly search within `options.py` for any existing POST-time enforcement of `has_change_permission` so we can align with the intended pattern and decide whether to fix inline permissions, POST gating, or both.
+
+```bash
+cd /testbed && grep -nE "request\.method == 'POST'.*has_change_permission|has_view_or_change_permission\(request, obj\)" -n django/contrib/admin/options.py | head -n 50
+```
+
+THOUGHT: There’s another use of `has_view_or_change_permission()` around line ~1884 in `options.py` that may show how Django intends to handle POST vs GET for view-only access (perhaps in `delete_view` or `history_view`). I’ll inspect that region to see if POST requests are blocked when the user lacks change permission, which could inform the correct fix for inlines.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '1820,1910p'
+```
+
+THOUGHT: The auto-created through inline is granting add/change/delete based on *view* permission, which is the core regression. Before changing it, I want to see how `InlineAdminFormSet` uses these flags to render fields read-only vs editable and whether `has_view_permission` already covers the “can see inline rows” case. I’ll inspect `django/contrib/admin/helpers.py` around `InlineAdminFormSet`.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/helpers.py | sed -n '180,340p'
+```
+
+THOUGHT: The regression is caused by `InlineModelAdmin.has_add/change/delete_permission()` treating auto-created M2M “through” models as editable with only *view* permission. That makes the inline formset consider the user allowed to add/delete relations even on a view-only changeform. I’ll change these auto-created permission checks to require *change* permission on the “other side” related model (while keeping `has_view_permission()` as view-or-change), and factor out the related-model lookup into a helper to avoid duplication.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/contrib/admin/options.py")
+data = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"""
+(?P<indent>^[ \t]*)def\ has_add_permission\(self,\ request,\ obj\):\n
+(?:(?:(?!^[ \t]*def\ ).)*\n)*
+^[ \t]*def\ has_change_permission\(self,\ request,\ obj=None\):\n
+(?:(?:(?!^[ \t]*def\ ).)*\n)*
+^[ \t]*def\ has_delete_permission\(self,\ request,\ obj=None\):\n
+(?:(?:(?!^[ \t]*def\ ).)*\n)*
+^[ \t]*def\ has_view_permission\(self,\ request,\ obj=None\):\n
+(?:(?:(?!^[ \t]*return\ super\(\)\.has_view_permission).)*\n)*
+^[ \t]*return\ super\(\)\.has_view_permission\(request\)\n
+""",
+    re.MULTILINE | re.VERBOSE,
+)
+
+m = pattern.search(data)
+if not m:
+    raise SystemExit("Could not find InlineModelAdmin auto_created permission methods block to replace.")
+
+indent = m.group("indent")
+
+replacement = f"""{indent}def _get_auto_created_intermediary_model_opts(self):
+{indent}    \"\"\"
+{indent}    Return the _meta of the \"other side\" model for an auto-created
+{indent}    many-to-many intermediary model.
+{indent}
+{indent}    Auto-created intermediary models don't have their own permissions.
+{indent}    Permissions are derived from the related target model.
+{indent}    \"\"\"
+{indent}    opts = self.opts
+{indent}    # The model was auto-created as intermediary for a many-to-many
+{indent}    # relationship; find the target model.
+{indent}    for field in opts.fields:
+{indent}        if field.remote_field and field.remote_field.model != self.parent_model:
+{indent}            return field.remote_field.model._meta
+{indent}    return opts
+{indent}
+{indent}def has_add_permission(self, request, obj):
+{indent}    if self.opts.auto_created:
+{indent}        # Editing an auto-created many-to-many intermediary model requires
+{indent}        # the change permission on the related target model.
+{indent}        opts = self._get_auto_created_intermediary_model_opts()
+{indent}        return request.user.has_perm(
+{indent}            '%s.%s' % (opts.app_label, get_permission_codename('change', opts))
+{indent}        )
+{indent}    return super().has_add_permission(request)
+{indent}
+{indent}def has_change_permission(self, request, obj=None):
+{indent}    if self.opts.auto_created:
+{indent}        # Editing an auto-created many-to-many intermediary model requires
+{indent}        # the change permission on the related target model.
+{indent}        opts = self._get_auto_created_intermediary_model_opts()
+{indent}        return request.user.has_perm(
+{indent}            '%s.%s' % (opts.app_label, get_permission_codename('change', opts))
+{indent}        )
+{indent}    return super().has_change_permission(request)
+{indent}
+{indent}def has_delete_permission(self, request, obj=None):
+{indent}    if self.opts.auto_created:
+{indent}        # Deleting rows from an auto-created many-to-many intermediary model
+{indent}        # requires the change permission on the related target model.
+{indent}        opts = self._get_auto_created_intermediary_model_opts()
+{indent}        return request.user.has_perm(
+{indent}            '%s.%s' % (opts.app_label, get_permission_codename('change', opts))
+{indent}        )
+{indent}    return super().has_delete_permission(request, obj)
+{indent}
+{indent}def has_view_permission(self, request, obj=None):
+{indent}    if self.opts.auto_created:
+{indent}        opts = self._get_auto_created_intermediary_model_opts()
+{indent}        return (
+{indent}            request.user.has_perm('%s.%s' % (opts.app_label, get_permission_codename('view', opts))) or
+{indent}            request.user.has_perm('%s.%s' % (opts.app_label, get_permission_codename('change', opts)))
+{indent}        )
+{indent}    return super().has_view_permission(request)
+"""
+
+new_data = data[: m.start()] + replacement + data[m.end() :]
+path.write_text(new_data, encoding="utf-8")
+print("Patched InlineModelAdmin auto-created M2M through permissions in", path)
+PY
+```
+
+THOUGHT: I should quickly review the patched section to ensure indentation and imports are correct, and that `super().has_delete_permission(request, obj)` vs `request` signature matches the base class. I’ll print the updated lines around the inline permission methods.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '2100,2185p'
+```
+
+THOUGHT: I need to ensure the modified admin code is syntactically valid and imports are still satisfied. The quickest confidence check is to compile the Django admin package (or at least the changed module) to catch any syntax/indentation errors introduced by the patch.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/admin/options.py
+```
+
+THOUGHT: The current patch blocks edits unless the user has *change* permission on the related (non-parent) model, but editing an auto-created M2M inline on a parent object should generally require *change* permission on the parent model (e.g., changing which Photos are attached to a Report shouldn’t require changing Photo objects). I’ll adjust `InlineModelAdmin.has_add/change/delete_permission()` for `opts.auto_created` to require `change` on `self.parent_model`, while keeping `has_view_permission()` derived from the related target model for visibility.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/contrib/admin/options.py")
+s = path.read_text(encoding="utf-8")
+
+def repl(method_name: str) -> None:
+    global s
+    # Replace only the auto_created branch body for the given method.
+    pat = re.compile(
+        rf"(def {method_name}\(self, request, obj(?:=None)?\):\n"
+        r"(?:[ \t]+.*\n)*?"
+        r"[ \t]+if self\.opts\.auto_created:\n)"
+        r"(?P<body>(?:[ \t]+.*\n)*?)"
+        r"([ \t]+return super\(\)\." + re.escape(method_name) + r"\(request(?:, obj)?\)\n)",
+        re.MULTILINE,
+    )
+    m = pat.search(s)
+    if not m:
+        raise SystemExit(f"Could not locate method {method_name} for patching.")
+    indent = re.search(r"\n([ \t]+)if self\.opts\.auto_created:", m.group(0)).group(1)
+    new_body = (
+        f"{indent}    # Auto-created many-to-many intermediary models don't have their own\n"
+        f"{indent}    # permissions; editing the relationship requires change permission on\n"
+        f"{indent}    # the parent model (the model which defines the ManyToManyField).\n"
+        f"{indent}    parent_opts = self.parent_model._meta\n"
+        f"{indent}    return request.user.has_perm(\n"
+        f"{indent}        '%s.%s' % (parent_opts.app_label, get_permission_codename('change', parent_opts))\n"
+        f"{indent}    )\n"
+    )
+    s = s[:m.start("body")] + new_body + s[m.end("body"):]
+
+repl("has_add_permission")
+repl("has_change_permission")
+repl("has_delete_permission")
+
+path.write_text(s, encoding="utf-8")
+print("Updated auto_created inline add/change/delete permissions to use parent model change permission.")
+PY
+```
+
+THOUGHT: I should re-open the modified section to confirm it now checks parent model change permission for add/change/delete, and then recompile. This ensures correctness and that the helper for target model is still used for view permissions.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '2110,2175p'
+```
+
+THOUGHT: Now that the logic is updated, I’ll run compileall again to ensure no syntax errors. This also helps ensure the modified `super().has_delete_permission(request, obj)` call signature remains correct.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/admin/options.py
+```
+
+THOUGHT: The permissions logic for auto-created ManyToMany “through” inlines has been updated so that add/change/delete requires change permission on the parent model (the model owning the ManyToManyField), preventing view-only users from editing the inline. I’ll now stage and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The submit command timed out, so I need to check what’s currently modified/staged and whether any large/unexpected files (e.g., generated caches) are slowing `git add -A`/`git diff`. I’ll inspect the concise porcelain status first.
+
+```bash
+cd /testbed && git status --porcelain=v1 | head -n 50
+```
+
+THOUGHT: Only one file is modified, so the previous timeout was likely an intermittent issue. I’ll rerun the required submission command; with only a single file changed, it should complete quickly.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

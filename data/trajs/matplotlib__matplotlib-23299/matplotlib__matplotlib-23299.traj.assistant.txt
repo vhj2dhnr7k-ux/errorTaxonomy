@@ -1,0 +1,228 @@
+THOUGHT: I need to locate the relevant Matplotlib source files and understand the repository layout before hunting down where `get_backend()` might be clearing `Gcf.figs`. First step is to list the contents of the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I should find where `get_backend()` is implemented in this codebase and where it might trigger backend initialization/switching that could clear `Gcf.figs`. I’ll search the source tree for `def get_backend` and inspect the surrounding code.
+
+```bash
+cd /testbed && rg -n "def get_backend\b|get_backend\(" lib/matplotlib | head -n 50
+```
+
+THOUGHT: `rg` isn't available, so I’ll use `grep -R` to locate the `get_backend` implementation in the Matplotlib sources under `lib/matplotlib`, then I can open that file to trace why it might clear `Gcf.figs`.
+
+```bash
+cd /testbed && grep -RIn "def get_backend" lib/matplotlib | head -n 50
+```
+
+THOUGHT: I should inspect the `get_backend()` implementation in `lib/matplotlib/__init__.py` around that line to see what it does (likely triggers backend resolution/initialization). I’ll print a chunk of the file around the definition.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/__init__.py | sed -n '1140,1225p'
+```
+
+THOUGHT: `get_backend()` itself just returns `rcParams['backend']`, so the side effect likely happens inside `RcParams.__getitem__` (special-casing `'backend'`) or some backend-resolution helper that runs when that key is accessed. Next I’ll locate the `RcParams` class and its `__getitem__` implementation to see if accessing `'backend'` can trigger backend initialization and clear `Gcf`.
+
+```bash
+cd /testbed && grep -RIn "class RcParams|def __getitem__" lib/matplotlib | head -n 50
+```
+
+THOUGHT: The previous grep pattern was too broad/regex-like for basic grep and returned nothing. I’ll directly search for `class RcParams` and then for `__getitem__` within the likely module (`matplotlib/__init__.py` or `matplotlib/rcsetup.py`) to find any special handling for the `'backend'` key.
+
+```bash
+cd /testbed && (grep -RIn "class RcParams" lib/matplotlib || true) && (grep -RIn "def __getitem__" lib/matplotlib | head -n 50)
+```
+
+THOUGHT: `RcParams` is in `lib/matplotlib/__init__.py` and has a `__getitem__` at line ~658. I’ll inspect that section to see what happens when `rcParams['backend']` is accessed—this is the most likely trigger for backend setup/pyplot import that might clear figures.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/__init__.py | sed -n '600,740p'
+```
+
+Need one command. We'll inspect rc_context implementation.
+THOUGHT: The side effect must come from `rcParams['backend']` triggering auto-backend resolution and calling `plt.switch_backend`, which can close existing figures. The reproduction suggests that creating a figure inside `rc_context()` resolves the backend only within the temporary rcParams, then on exit the backend key gets restored to the auto-sentinel, so later `get_backend()` re-resolves and clears `Gcf.figs`. Next I need to inspect how `rc_context` saves/restores rcParams (especially `'backend'`) to confirm this hypothesis and decide where to adjust restoration logic.
+
+```bash
+cd /testbed && grep -RIn "def rc_context|class rc_context" lib/matplotlib | head -n 50
+```
+
+THOUGHT: `rc_context` wasn’t found with the previous pattern, so I’ll search for its definition by looking for `rc_context` text across the Matplotlib library. Once located, I can inspect how it snapshots and restores `rcParams['backend']`, which is likely being reset to the auto-backend sentinel and later triggers backend re-resolution (clearing `Gcf.figs`) when `get_backend()` is called.
+
+```bash
+cd /testbed && grep -RIn "rc_context" lib/matplotlib | head -n 80
+```
+
+THOUGHT: `matplotlib.rc_context` is defined in `lib/matplotlib/__init__.py`. I need to inspect that implementation to see how it copies/restores `rcParams`, especially the `'backend'` key. If it restores `'backend'` back to the auto-sentinel after a figure was created (forcing backend resolution inside the context), then a later `get_backend()` access could re-trigger backend switching and clear `Gcf.figs`. Viewing the code will confirm the exact mechanism to fix.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/__init__.py | sed -n '1000,1125p'
+```
+
+THOUGHT: To implement a robust fix in `rc_context`, I need to know how to check whether an rc file explicitly sets the `backend` rcParam. The helper `rc_params_from_file(..., use_default_template=False)` can likely read only keys present in the file; I'll locate its definition and signature in `matplotlib/__init__.py` to ensure I call it correctly.
+```bash
+cd /testbed && grep -n "def rc_params_from_file" -n lib/matplotlib/__init__.py
+```
+
+THOUGHT: I’ll inspect `rc_params_from_file` to see how it behaves with `use_default_template=False`, so `rc_context` can detect whether the backend key came from the file and whether restoring it should avoid reverting to the auto sentinel after backend resolution. Understanding this function helps craft a fix that preserves the resolved backend across the context when appropriate.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/__init__.py | sed -n '820,910p'
+```
+
+THOUGHT: The bug stems from `rc_context` restoring `rcParams['backend']` back to the auto-backend sentinel even if the backend got resolved while inside the context (e.g., by creating the first figure). Later, `get_backend()` reads `rcParams['backend']`, sees the sentinel, and triggers backend resolution via `plt.switch_backend(...)`, which can destroy existing figures in `Gcf`. I’ll patch `matplotlib.rc_context` so that when the original backend was the auto-sentinel and the backend becomes resolved during the context (and the context didn’t explicitly set `backend`), we preserve the resolved backend instead of reverting to the sentinel.
+THOUGHT: The bug happens because `rc_context()` always restores `rcParams` from a snapshot. If the snapshot’s `backend` is the auto-backend sentinel, but a figure created inside the context forces backend resolution (changing `rcParams['backend']` to a real backend), then exiting the context resets `backend` back to the sentinel. A later `get_backend()` access re-triggers backend resolution via `plt.switch_backend(...)`, which can clear `Gcf.figs`. I’ll modify `rc_context()` so that if the backend was originally “auto” and becomes resolved during the context (and the user didn’t explicitly set `backend` in the context), we keep the resolved backend after restoring other rcParams.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+old = """\
+    orig = rcParams.copy()
+    try:
+        if fname:
+            rc_file(fname)
+        if rc:
+            rcParams.update(rc)
+        yield
+    finally:
+        dict.update(rcParams, orig)  # Revert to the original rcs.
+"""
+
+new = """\
+    orig = rcParams.copy()
+    orig_backend = dict.__getitem__(orig, "backend")
+    backend_explicit = rc is not None and "backend" in rc
+    try:
+        if fname:
+            rc_file(fname)
+        if rc:
+            rcParams.update(rc)
+        yield
+    finally:
+        backend_after = dict.__getitem__(rcParams, "backend")
+        dict.update(rcParams, orig)  # Revert to the original rcs.
+        if (not backend_explicit
+                and orig_backend is rcsetup._auto_backend_sentinel
+                and backend_after is not rcsetup._auto_backend_sentinel):
+            # Preserve the resolved backend; reverting to the auto-sentinel would
+            # later re-trigger backend resolution (via get_backend()) and can
+            # destroy existing figure managers in Gcf.
+            dict.__setitem__(rcParams, "backend", backend_after)
+"""
+
+if old not in text:
+    raise SystemExit("Target block not found; file layout changed.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: I need to ensure the fix doesn’t accidentally “leak” a backend change that was explicitly requested via `fname=` in `rc_context`. Right now I only detect explicit backend in the `rc` dict; I should also detect whether the rc file itself contains a `backend` entry (using `rc_params_from_file(..., use_default_template=False)`), and if so, avoid preserving the resolved backend on exit. I’ll patch the `backend_explicit` logic accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("lib/matplotlib/__init__.py")
+s = p.read_text(encoding="utf-8")
+
+# Replace the single line that defines backend_explicit with a block that
+# also checks fname for an explicit backend key.
+pattern = r'backend_explicit = rc is not None and "backend" in rc\n'
+replacement = (
+    'backend_explicit = rc is not None and "backend" in rc\n'
+    '    if fname:\n'
+    '        backend_explicit = backend_explicit or (\n'
+    '            "backend" in rc_params_from_file(fname, use_default_template=False))\n'
+)
+
+if not re.search(pattern, s):
+    raise SystemExit("Did not find backend_explicit assignment to patch.")
+s2 = re.sub(pattern, replacement, s, count=1)
+
+p.write_text(s2, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I should inspect the modified `rc_context` code to ensure indentation and imports are correct, and that `rcsetup` and `rc_params_from_file` are in scope (they are in the same module). I’ll print the updated section to verify it compiles and matches intent.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/__init__.py | sed -n '1045,1115p'
+```
+
+THOUGHT: With the patched `rc_context`, I should validate the original reproduction now keeps `Gcf.figs` unchanged after calling `get_backend()`. I’ll run a small Python script that mirrors the PR’s reproduction and asserts the figure registry stays intact.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib.pyplot as plt
+from matplotlib import get_backend, rc_context
+
+with rc_context():
+    fig2 = plt.figure()
+
+before = (id(plt._pylab_helpers.Gcf), repr(plt._pylab_helpers.Gcf.figs))
+get_backend()
+after = (id(plt._pylab_helpers.Gcf), repr(plt._pylab_helpers.Gcf.figs))
+
+print("before:", before[0], before[1])
+print("after: ", after[0], after[1])
+assert before == after, "\n" + str(before) + "\n" + str(after)
+
+# sanity: close works
+plt.close(fig2)
+print("close succeeded")
+PY
+```
+
+THOUGHT: The reproduction now passes; next I should ensure the modified file has no syntax/indentation errors by compiling it. I’ll run `python -m py_compile` on the edited module.
+
+```bash
+cd /testbed && python -m py_compile lib/matplotlib/__init__.py
+```
+
+THOUGHT: I’ve fixed the reported regression; now I want quick sanity checks that the new “preserve resolved backend” behavior only applies when the backend was not explicitly set by the context. I’ll run a small script that (1) sets backend explicitly via `rc` dict and confirms it restores exactly, and (2) sets backend via `fname` rc file and confirms it restores exactly, using `dict.__getitem__` to avoid triggering backend resolution.
+
+```bash
+cd /testbed && python - <<'PY'
+import tempfile, pathlib
+import matplotlib as mpl
+from matplotlib import rc_context
+
+# Case 1: explicit backend via rc dict should restore original backend value.
+orig = dict.__getitem__(mpl.rcParams, "backend")
+with rc_context({"backend": "Agg"}):
+    import matplotlib.pyplot as plt
+    plt.figure()
+after = dict.__getitem__(mpl.rcParams, "backend")
+assert after == orig, (orig, after)
+
+# Case 2: explicit backend via rc file should restore original backend value.
+with tempfile.TemporaryDirectory() as td:
+    rcfile = pathlib.Path(td) / "mplrc"
+    rcfile.write_text("backend: Agg\n", encoding="utf-8")
+    orig2 = dict.__getitem__(mpl.rcParams, "backend")
+    with rc_context(fname=str(rcfile)):
+        import matplotlib.pyplot as plt
+        plt.figure()
+    after2 = dict.__getitem__(mpl.rcParams, "backend")
+    assert after2 == orig2, (orig2, after2)
+
+print("sanity checks passed")
+PY
+```
+
+THOUGHT: Now I should review the git diff to ensure only the intended source change was made and no tests/config were altered. Then I can stage and provide the final patch output.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is minimal and only touches `lib/matplotlib/__init__.py` as intended. I’ll now stage all changes and output the cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

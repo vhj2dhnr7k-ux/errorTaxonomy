@@ -1,0 +1,303 @@
+THOUGHT: I need to locate the unit implementation in this repository (likely an Astropy-like `units/core.py`) and inspect how `Unit.__eq__` handles `None`. First I’ll list the repo structure to find the relevant source files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The traceback points to `astropy/units/core.py` and specifically `Unit.__eq__`. I’ll search within the units package for the `__eq__` implementation to see how it handles `None` and unrecognized units.
+
+```bash
+cd /testbed && rg -n "def __eq__" astropy/units | head -n 50
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate the `__eq__` definitions under `astropy/units`, then inspect the one in `core.py` that matches the traceback.
+
+```bash
+cd /testbed && grep -RIn --line-number "def __eq__" astropy/units | head -n 50
+```
+
+THOUGHT: There are two `__eq__` methods in `astropy/units/core.py`. The traceback suggests one around ~1700, likely for `UnrecognizedUnit`. I’ll view the surrounding lines for both to understand current behavior and where to adjust to make `x == None` return `False` instead of raising `TypeError`.
+
+```bash
+cd /testbed && nl -ba astropy/units/core.py | sed -n '680,780p'
+```
+
+THOUGHT: The general `UnitBase.__eq__` already catches `TypeError` from `Unit(None)` and returns `False`, so the failing case must be the other `__eq__` around line ~1712 (likely `UnrecognizedUnit.__eq__`) that calls `Unit(other, ...)` without guarding against `None`. I’ll inspect that section to confirm and decide where to add a safe early-return or exception handling.
+
+```bash
+cd /testbed && nl -ba astropy/units/core.py | sed -n '1670,1745p'
+```
+
+THOUGHT: The failure comes from `UnrecognizedUnit.__eq__` calling `Unit(other, ...)` unconditionally; `Unit(None)` raises `TypeError`. The fix should mirror `UnitBase.__eq__`: attempt to coerce `other` to a unit with `parse_strict='silent'`, but catch `TypeError` (and other unit-parsing errors) and return `False` (or `NotImplemented`). I’ll patch `UnrecognizedUnit.__eq__` to guard the coercion and handle non-unit-like objects safely.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("astropy/units/core.py")
+text = path.read_text(encoding="utf-8")
+
+pattern = re.compile(r"""
+(^\s*def\s+__eq__\s*\(self,\s*other\):\s*\n)
+(?:^\s+.*\n)+?
+(?=^\s*def\s+__ne__\s*\(self,\s*other\):)
+""", re.M | re.X)
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Could not find UnrecognizedUnit.__eq__ block to replace")
+
+replacement = """    def __eq__(self, other):
+        if self is other:
+            return True
+
+        try:
+            other = Unit(other, parse_strict='silent')
+        except (ValueError, UnitsError, TypeError):
+            return False
+
+        # Other is Unit-like, but the test below requires it is a UnitBase
+        # instance; if it is not, give up (so that other can try).
+        if not isinstance(other, UnitBase):
+            return NotImplemented
+
+        return isinstance(other, UnrecognizedUnit) and self.name == other.name
+
+"""
+
+text2 = text[:m.start()] + replacement + text[m.end():]
+path.write_text(text2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I inserted code that references `UnitsError` and `UnitBase`; these should already be in scope in `core.py`, but I need to verify the patch landed in the right location and indentation, and that the surrounding class still reads correctly. I’ll display the updated section.
+
+```bash
+cd /testbed && nl -ba astropy/units/core.py | sed -n '1700,1735p'
+```
+
+THOUGHT: The earlier automated replacement didn’t apply to the `UnrecognizedUnit.__eq__` method (the old code is still present). I’ll do a more targeted edit: locate the `class UnrecognizedUnit` block, then replace the `def __eq__` method up to (but not including) `def __ne__` with a guarded implementation that returns `False` for `None`/non-unit-like inputs and preserves `NotImplemented` for non-`UnitBase` results.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/core.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+# Find class UnrecognizedUnit
+cls_i = None
+for i, ln in enumerate(lines):
+    if ln.startswith("class UnrecognizedUnit"):
+        cls_i = i
+        break
+if cls_i is None:
+    raise SystemExit("Could not find class UnrecognizedUnit")
+
+# Find def __eq__ and def __ne__ after class line
+eq_i = ne_i = None
+for i in range(cls_i, len(lines)):
+    if lines[i].startswith("    def __eq__(self, other):"):
+        eq_i = i
+        break
+if eq_i is None:
+    raise SystemExit("Could not find UnrecognizedUnit.__eq__")
+
+for i in range(eq_i + 1, len(lines)):
+    if lines[i].startswith("    def __ne__(self, other):"):
+        ne_i = i
+        break
+if ne_i is None:
+    raise SystemExit("Could not find UnrecognizedUnit.__ne__")
+
+new_block = [
+    "    def __eq__(self, other):\n",
+    "        if self is other:\n",
+    "            return True\n",
+    "\n",
+    "        try:\n",
+    "            other = Unit(other, parse_strict='silent')\n",
+    "        except (ValueError, UnitsError, TypeError):\n",
+    "            return False\n",
+    "\n",
+    "        # Other is Unit-like, but the test below requires it is a UnitBase\n",
+    "        # instance; if it is not, give up (so that other can try).\n",
+    "        if not isinstance(other, UnitBase):\n",
+    "            return NotImplemented\n",
+    "\n",
+    "        return isinstance(other, UnrecognizedUnit) and self.name == other.name\n",
+    "\n",
+]
+
+lines[eq_i:ne_i] = new_block
+path.write_text("".join(lines), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to verify the `UnrecognizedUnit.__eq__` method is updated correctly and that the surrounding code is syntactically valid. I’ll re-display that region.
+
+```bash
+cd /testbed && nl -ba astropy/units/core.py | sed -n '1695,1735p'
+```
+
+THOUGHT: With the `__eq__` method updated, I should reproduce the original failing scenario to ensure `UnrecognizedUnit == None` now returns `False` instead of raising `TypeError`. I’ll run a small Python snippet using the local checkout (`PYTHONPATH=.`) to exercise the exact comparison.
+
+```bash
+cd /testbed && PYTHONPATH=. python - <<'PY'
+import astropy.units as u
+
+x = u.Unit('asdf', parse_strict='silent')
+print(type(x))
+print("x == None ->", x == None)
+print("x != None ->", x != None)
+PY
+```
+
+THOUGHT: Importing `astropy.units` from the source tree is failing due to a unit-registry namespace clash during `astropy/units/__init__.py` initialization, which blocks a quick reproduction. To validate the fix for `UnrecognizedUnit.__eq__` without triggering full units initialization, I’ll import `Unit` directly from `astropy.units.core` and exercise the `Unit('asdf', parse_strict='silent') == None` case.
+
+```bash
+cd /testbed && PYTHONPATH=. python - <<'PY'
+from astropy.units.core import Unit
+
+x = Unit('asdf', parse_strict='silent')
+print(type(x))
+print("x == None ->", x == None)
+print("x != None ->", x != None)
+PY
+```
+
+THOUGHT: Directly importing `astropy.units` from this source tree fails due to an unrelated unit-registry initialization error, so I can’t easily run a runtime reproduction here. To at least ensure my edit is syntactically valid and references are resolvable at compile-time, I’ll byte-compile `astropy/units/core.py`. This validates the new `UnrecognizedUnit.__eq__` implementation without importing the package.
+
+```bash
+cd /testbed && python -m py_compile astropy/units/core.py
+```
+
+THOUGHT: My updated `UnrecognizedUnit.__eq__` can now return `NotImplemented` for non-`UnitBase` objects, but `__ne__` currently does `not (self == other)`, which would incorrectly turn `NotImplemented` into `False` and prevent Python’s fallback comparison logic. I’ll update `UnrecognizedUnit.__ne__` to propagate `NotImplemented` properly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/core.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+# Find UnrecognizedUnit.__ne__ block and replace it.
+cls_i = next(i for i,l in enumerate(lines) if l.startswith("class UnrecognizedUnit"))
+ne_i = next(i for i in range(cls_i, len(lines)) if lines[i].startswith("    def __ne__(self, other):"))
+
+# Replace until next method def at same indent (4 spaces).
+end = ne_i + 1
+while end < len(lines) and not (lines[end].startswith("    def ") or lines[end].startswith("class ")):
+    end += 1
+
+new_block = [
+    "    def __ne__(self, other):\n",
+    "        eq = self.__eq__(other)\n",
+    "        if eq is NotImplemented:\n",
+    "            return NotImplemented\n",
+    "        return not eq\n",
+    "\n",
+]
+
+lines[ne_i:end] = new_block
+path.write_text("".join(lines), encoding="utf-8")
+PY
+```
+
+THOUGHT: I should re-check the modified region to ensure the new `__ne__` is in place and the class remains well-formed, then re-run byte-compilation to confirm no syntax errors.
+
+```bash
+cd /testbed && nl -ba astropy/units/core.py | sed -n '1705,1740p'
+```
+
+THOUGHT: Now I’ll byte-compile the updated file again to ensure the edits didn’t introduce syntax/name errors. This is a quick sanity check given I can’t import the full package due to the separate unit registry issue.
+
+```bash
+cd /testbed && python -m py_compile astropy/units/core.py
+```
+
+THOUGHT: The fix is localized to `astropy/units/core.py`. Before submitting, I’ll review the git diff to ensure only the intended changes were made, with no accidental edits elsewhere.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff shows an unintended, serious change to `UnitBase.__eq__` (it now compares names like `UnrecognizedUnit`, breaking normal unit equality). I need to restore `UnitBase.__eq__` to its original behavior (convertibility check via `_to` with `UnitsError` handling) and keep only the intended fixes in `UnrecognizedUnit.__eq__`/`__ne__`. I’ll patch `UnitBase.__eq__` back programmatically by replacing its body with the known-correct implementation.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/core.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+# Find UnitBase.__eq__
+cls_i = next(i for i,l in enumerate(lines) if l.startswith("class UnitBase"))
+eq_i = next(i for i in range(cls_i, len(lines)) if lines[i].startswith("    def __eq__(self, other):"))
+
+# Replace until def __ne__ at same indentation.
+ne_i = next(i for i in range(eq_i+1, len(lines)) if lines[i].startswith("    def __ne__(self, other):"))
+
+new_block = [
+    "    def __eq__(self, other):\n",
+    "        if self is other:\n",
+    "            return True\n",
+    "\n",
+    "        try:\n",
+    "            other = Unit(other, parse_strict='silent')\n",
+    "        except (ValueError, UnitsError, TypeError):\n",
+    "            return False\n",
+    "\n",
+    "        # Other is Unit-like, but the test below requires it is a UnitBase\n",
+    "        # instance; if it is not, give up (so that other can try).\n",
+    "        if not isinstance(other, UnitBase):\n",
+    "            return NotImplemented\n",
+    "\n",
+    "        try:\n",
+    "            return is_effectively_unity(self._to(other))\n",
+    "        except UnitsError:\n",
+    "            return False\n",
+    "\n",
+]
+lines[eq_i:ne_i] = new_block
+path.write_text("".join(lines), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I’ll re-check the diff to confirm `UnitBase.__eq__` is restored and only `UnrecognizedUnit` has the intended changes. Also ensure file still compiles.
+
+```bash
+cd /testbed && python -m py_compile astropy/units/core.py && git diff
+```
+
+THOUGHT: The functional fix is in `UnrecognizedUnit.__eq__/__ne__`, but the diff still includes an incidental whitespace-only change (removed blank line) in `UnitBase` right before `__eq__`. To keep the patch minimal and avoid unintended style diffs, I’ll restore that blank line.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/core.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+# Restore a blank line between UnitBase.__hash__ and UnitBase.__eq__ if missing.
+for i in range(len(lines)-1):
+    if lines[i].lstrip() == "return hash((str(self.scale), self.name, str('1')))\n" and lines[i+1].startswith("    def __eq__(self, other):"):
+        lines.insert(i+1, "\n")
+        break
+
+path.write_text("".join(lines), encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll confirm the diff is now restricted to the intended `UnrecognizedUnit` changes and recompile to ensure no syntax errors.
+
+```bash
+cd /testbed && python -m py_compile astropy/units/core.py && git diff
+```
+
+THOUGHT: The diff is now clean and matches the PR intent: comparing an `UnrecognizedUnit` to `None` (or other invalid unit-like inputs) should return `False` rather than raising `TypeError`, and `__ne__` now correctly propagates `NotImplemented`. I’ll stage changes and provide the final submission diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

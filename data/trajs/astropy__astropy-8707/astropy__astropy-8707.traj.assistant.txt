@@ -1,0 +1,199 @@
+THOUGHT: I need to locate the implementation of `Header.fromstring` and `Card.fromstring` in this codebase (likely under `astropy/io/fits/`). First, I’ll inspect the repository layout to find the relevant source files to edit.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I’ll search the source tree for `def fromstring` in the FITS header/card implementations to see how `Header.fromstring` and `Card.fromstring` currently handle Python 3 `bytes` vs `str`, so I can update them consistently.
+
+```bash
+cd /testbed && rg -n "class (Header|Card)\b|def fromstring\b" astropy/io/fits | head -n 200
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate the `fromstring` methods in the FITS code, focusing on `Header` and `Card` implementations.
+
+```bash
+cd /testbed && grep -RIn --line-number "class[[:space:]]\+\(Header\|Card\)\b\|def[[:space:]]\+fromstring\b" astropy/io/fits | head -n 200
+```
+
+THOUGHT: I’ve found likely relevant `fromstring` methods in `header.py` and `card.py`. Next I need to read the current implementations to see how they treat `data` types, where ASCII encoding is assumed, and what changes are needed to accept both `str` and `bytes` on Python 3.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/header.py | sed -n '300,430p'
+```
+
+Need single command to view card.py around fromstring.
+THOUGHT: I need to inspect `Card.fromstring` to see how it parses the card image and what assumptions it makes about `str` vs `bytes` (e.g., `.encode('ascii')`, slicing, comparisons). That will inform the best, consistent approach to accepting Python 3 `bytes` in both `Header.fromstring` and `Card.fromstring`.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '520,640p'
+```
+
+THOUGHT: To implement `Header.fromstring` accepting Python 3 `bytes`, I need to see how `Header.fromfile` handles reading from binary vs text streams, since the PR notes it already works in both cases. I’ll inspect the `Header.fromfile` implementation to mirror its decoding/normalization behavior in `fromstring`.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/header.py | sed -n '430,620p'
+```
+
+THOUGHT: `Header.fromfile` normalizes binary/text by using `encode_ascii`/`decode_ascii`, so to update `Header.fromstring` (and `Card.fromstring`) I need to understand what those helpers do (e.g., strict ASCII vs latin-1 passthrough). I’ll locate and read the implementation of `encode_ascii`/`decode_ascii` in the FITS code.
+
+```bash
+cd /testbed && grep -RIn --line-number "def (en|de)code_ascii" astropy/io/fits | head -n 50
+```
+
+THOUGHT: The helpers may be imported from another module (not defined with `def encode_ascii` under `astropy/io/fits`). I’ll search for occurrences of `encode_ascii` to find its import location or source definition, then I can use the same normalization approach in `fromstring`.
+
+```bash
+cd /testbed && grep -RIn --line-number "encode_ascii" astropy/io/fits | head -n 100
+```
+
+THOUGHT: Now I’ll inspect `encode_ascii` and `decode_ascii` in `astropy/io/fits/util.py` to understand expected behavior and ensure `Header.fromstring` accepts `bytes` by decoding consistently (likely ASCII with `surrogateescape` or strict). This will guide robust handling of both `bytes` and `str`.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/util.py | sed -n '240,320p'
+```
+
+THOUGHT: To correctly accept `bytes` in `Card.fromstring` (and consequently `Header.fromstring`), I need to see what `_pad` expects/returns and how card images are represented internally (likely as `str`). I’ll inspect the definition of `_pad` and any related constants like `BLANK_CARD`, `END_CARD` to ensure type consistency when decoding bytes to text.
+
+```bash
+cd /testbed && grep -n "def _pad\|BLANK_CARD\|END_CARD" -n astropy/io/fits/card.py | head -n 120
+```
+
+THOUGHT: I’ll read the `_pad` implementation in `card.py` to see if it assumes `str` (e.g., uses `' '`, `.ljust`, concatenation) and how it handles long inputs/CONTINUE cards. This will tell me the safest place to decode bytes to text (probably at the start of `Card.fromstring`).
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '1240,1315p'
+```
+
+Need one command; view top of card.py.
+THOUGHT: Before changing `Card.fromstring` to accept `bytes`, I need to see current imports and utilities used in `card.py` to decide the cleanest way to decode bytes (likely via `decode_ascii` from `astropy.io.fits.util`) without introducing circular imports or inconsistent behavior.
+
+```bash
+cd /testbed && nl -ba astropy/io/fits/card.py | sed -n '1,80p'
+```
+
+THOUGHT: I will implement support for Python 3 `bytes` inputs by normalizing inputs at the start of `Header.fromstring` and `Card.fromstring`. The existing FITS I/O path already uses `decode_ascii` to turn bytes into text (with warning+replacement for non-ASCII), so I’ll reuse that for consistency. This requires (1) adding `decode_ascii` import in `card.py`, and (2) decoding `data`/`sep` and `image` when they’re bytes-like, while raising a clear `TypeError` for unsupported types.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+def edit(path, transform):
+    p = Path(path)
+    old = p.read_text(encoding="utf-8")
+    new = transform(old)
+    if new == old:
+        raise RuntimeError(f"No changes made to {path}; pattern not found or already applied.")
+    p.write_text(new, encoding="utf-8")
+
+# --- Patch astropy/io/fits/card.py ---
+def patch_card(s: str) -> str:
+    # Add decode_ascii import
+    old_import = "from .util import _str_to_num, _is_int, translate, _words_group"
+    new_import = "from .util import _str_to_num, _is_int, translate, _words_group, decode_ascii"
+    if old_import in s and new_import not in s:
+        s = s.replace(old_import, new_import, 1)
+
+    # Normalize bytes-like input in Card.fromstring
+    marker = "    def fromstring(cls, image):"
+    i = s.find(marker)
+    if i < 0:
+        raise RuntimeError("Could not find Card.fromstring definition")
+
+    # Insert after docstring end and before "card = cls()"
+    target = "        card = cls()\n"
+    insert = (
+        "        if isinstance(image, (bytes, bytearray, memoryview)):\n"
+        "            image = decode_ascii(bytes(image))\n"
+        "        elif not isinstance(image, str):\n"
+        "            raise TypeError(\n"
+        "                'Card.fromstring() requires a string or bytes-like object; '\n"
+        "                f'got {type(image)!r}')\n\n"
+    )
+    if insert in s:
+        return s  # already patched
+
+    # Replace first occurrence of target within fromstring block
+    # (safe because this exact line exists once in the method)
+    s2 = s.replace(target, insert + target, 1)
+    if s2 == s:
+        raise RuntimeError("Failed to insert normalization into Card.fromstring")
+    return s2
+
+edit("astropy/io/fits/card.py", patch_card)
+
+# --- Patch astropy/io/fits/header.py ---
+def patch_header(s: str) -> str:
+    marker = "    def fromstring(cls, data, sep=''):"
+    i = s.find(marker)
+    if i < 0:
+        raise RuntimeError("Could not find Header.fromstring definition")
+
+    target = "        cards = []\n"
+    insert = (
+        "        if isinstance(data, (bytes, bytearray, memoryview)):\n"
+        "            data = decode_ascii(bytes(data))\n"
+        "        elif not isinstance(data, str):\n"
+        "            raise TypeError(\n"
+        "                'Header.fromstring() requires a string or bytes-like object; '\n"
+        "                f'got {type(data)!r}')\n\n"
+        "        if isinstance(sep, (bytes, bytearray, memoryview)):\n"
+        "            sep = decode_ascii(bytes(sep))\n"
+        "        elif not isinstance(sep, str):\n"
+        "            raise TypeError(\n"
+        "                'Header.fromstring() requires sep to be a string or bytes-like object; '\n"
+        "                f'got {type(sep)!r}')\n\n"
+    )
+    if insert in s:
+        return s  # already patched
+
+    s2 = s.replace(target, insert + target, 1)
+    if s2 == s:
+        raise RuntimeError("Failed to insert normalization into Header.fromstring")
+    return s2
+
+edit("astropy/io/fits/header.py", patch_header)
+
+print("Patched Header.fromstring and Card.fromstring to accept bytes-like inputs.")
+PY
+```
+
+THOUGHT: Now that the code is patched, I should quickly validate behavior by reproducing the original issue: calling `Header.fromstring` (and `Card.fromstring`) with Python 3 `bytes` should work. I’ll run a small Python snippet that creates a header, serializes it, passes both `str` and `bytes` into `fromstring`, and also checks newline-separated headers with `sep` as `bytes`.
+
+```bash
+cd /testbed && python - <<'PY'
+from astropy.io.fits import Header, Card
+
+h = Header()
+h["SIMPLE"] = True
+h["BITPIX"] = 8
+h["NAXIS"] = 0
+
+s = h.tostring()
+b = s.encode("ascii")
+
+h2 = Header.fromstring(b)
+assert h2["SIMPLE"] is True
+assert h2["BITPIX"] == 8
+assert h2["NAXIS"] == 0
+
+# newline-separated header with sep provided as bytes
+s_nl = "\n".join(str(c) for c in h.cards) + "\nEND" + " " * 77 + "\n"
+b_nl = s_nl.encode("ascii")
+h3 = Header.fromstring(b_nl, sep=b"\n")
+assert h3["SIMPLE"] is True
+
+# Card.fromstring with bytes
+c = Card.fromstring(str(h.cards[0]).encode("ascii"))
+assert c.keyword == "SIMPLE"
+
+print("OK: Header.fromstring/Card.fromstring accept bytes inputs.")
+PY
+```
+
+THOUGHT: The fix is implemented and a quick runtime check confirms `Header.fromstring` and `Card.fromstring` now accept `bytes`/bytes-like inputs on Python 3, decoding them via the existing `decode_ascii` helper for consistency with `fromfile`. Next I’ll stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

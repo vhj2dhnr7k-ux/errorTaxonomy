@@ -1,0 +1,61 @@
+diff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py
+index fef5532e58..9d529e654f 100644
+--- a/django/core/servers/basehttp.py
++++ b/django/core/servers/basehttp.py
+@@ -129,7 +129,12 @@ class ServerHandler(simple_server.ServerHandler):
+         )
+ 
+     def cleanup_headers(self):
+-        super().cleanup_headers()
++        # For HEAD requests, don't let wsgiref automatically add Content-Length.
++        # Its default calculation can set Content-Length to "0" before any body
++        # is written/iterated, which is misleading for typical Django responses.
++        if self.environ.get("REQUEST_METHOD") != "HEAD" or "Content-Length" in self.headers:
++            super().cleanup_headers()
++
+         # HTTP/1.1 requires support for persistent connections. Send 'close' if
+         # the content length is unknown to prevent clients from reusing the
+         # connection.
+@@ -143,6 +148,42 @@ class ServerHandler(simple_server.ServerHandler):
+         if self.headers.get("Connection") == "close":
+             self.request_handler.close_connection = True
+ 
++    def write(self, data):
++        # HEAD responses must not include a message-body (RFC 9110 Section 9.3.2).
++        if self.environ.get("REQUEST_METHOD") == "HEAD":
++            assert type(data) is bytes, "write() argument must be a bytes instance"
++            if not self.status:
++                raise AssertionError("write() before start_response()")
++            elif not self.headers_sent:
++                # Before the first output, send the stored headers.
++                self.bytes_sent = len(data)
++                self.send_headers()
++            else:
++                self.bytes_sent += len(data)
++            # Discard any body bytes for HEAD.
++            self._flush()
++            return
++        return super().write(data)
++
++    def finish_response(self):
++        # HEAD responses must not include a message-body (RFC 9110 Section 9.3.2).
++        if self.environ.get("REQUEST_METHOD") == "HEAD":
++            try:
++                # Ensure headers are sent, but don't iterate/write the body.
++                if not self.headers_sent:
++                    self.send_headers()
++            except Exception:
++                if hasattr(self.result, "close"):
++                    self.result.close()
++                raise
++            else:
++                if hasattr(self.result, "close"):
++                    self.result.close()
++                # BaseHandler.close() resets internal state.
++                self.close()
++            return
++        super().finish_response()
++
+     def close(self):
+         self.get_stdin().read()
+         super().close()

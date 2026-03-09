@@ -1,0 +1,114 @@
+THOUGHT: I need to locate the implementation of `SelectDateWidget.value_from_datadict()` in this codebase (likely under `django/forms/widgets.py`) to understand where the `datetime.date(int(y), int(m), int(d))` call happens and how best to guard against `OverflowError`. First I’ll inspect the repository structure.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command included a non-ASCII flag sequence, causing an invalid option error. I’ll rerun the directory listing with the standard `-la` flags to see the repository layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find where `SelectDateWidget` and specifically its `value_from_datadict()` method is defined so I can adjust it to safely handle `OverflowError` from `datetime.date(...)`. I'll search the Django source tree for that class and method.
+
+```bash
+cd /testbed && rg -n "class SelectDateWidget|def value_from_datadict" django/forms/widgets.py django/forms -S
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate the `SelectDateWidget` class and its `value_from_datadict()` implementation within the `django/forms` package.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class SelectDateWidget|def value_from_datadict" django/forms | head -n 50
+```
+
+THOUGHT: The class and method are in `django/forms/widgets.py` around lines ~1010 and ~1149. I’ll inspect that section to see the exact logic that constructs the date and where to catch/handle `OverflowError` (likely by returning the raw input so form validation can raise a normal `ValidationError` instead of crashing).
+
+```bash
+cd /testbed && nl -ba django/forms/widgets.py | sed -n '1000,1210p'
+```
+
+THOUGHT: The crash happens because `datetime.date(int(y), int(m), int(d))` can raise `OverflowError` for extremely large user-supplied years, but the widget only catches `ValueError`. The fix is to also catch `OverflowError` and follow the existing behavior for invalid dates (return a pseudo-ISO string) so form validation fails normally instead of crashing the server.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/widgets.py")
+text = path.read_text(encoding="utf-8")
+
+old = """            try:
+                date_value = datetime.date(int(y), int(m), int(d))
+            except ValueError:
+                # Return pseudo-ISO dates with zeros for any unselected values,
+                # e.g. '2017-0-23'.
+                return "%s-%s-%s" % (y or 0, m or 0, d or 0)
+"""
+new = """            try:
+                date_value = datetime.date(int(y), int(m), int(d))
+            except (ValueError, OverflowError):
+                # Return pseudo-ISO dates with zeros for any unselected values,
+                # e.g. '2017-0-23'.
+                return "%s-%s-%s" % (y or 0, m or 0, d or 0)
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting to avoid unintended edits.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched SelectDateWidget.value_from_datadict() to handle OverflowError.")
+PY
+```
+
+THOUGHT: Now I should quickly verify the change is present and syntactically correct by showing the modified lines around the exception handling.
+
+```bash
+cd /testbed && nl -ba django/forms/widgets.py | sed -n '1150,1166p'
+```
+
+THOUGHT: I should reproduce the prior crash path in a minimal script by calling `SelectDateWidget.value_from_datadict()` with an oversized year value and ensure it no longer raises `OverflowError` and instead returns the pseudo-ISO string. I’ll run a quick Python snippet against the modified code.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.forms.widgets import SelectDateWidget
+
+w = SelectDateWidget()
+data = {
+    "my_date_year": "1234567821345678",
+    "my_date_month": "1",
+    "my_date_day": "1",
+}
+print(w.value_from_datadict(data, {}, "my_date"))
+PY
+```
+
+THOUGHT: The widget code calls `get_format()`, which requires Django settings to be configured. To reproduce the overflow path without running a full Django project, I’ll configure minimal settings in a small script, then call `value_from_datadict()` with an oversized year to confirm it no longer raises `OverflowError` and instead returns the fallback pseudo-ISO string.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        USE_I18N=False,
+        USE_TZ=False,
+        INSTALLED_APPS=[],
+    )
+
+from django.forms.widgets import SelectDateWidget
+
+w = SelectDateWidget()
+data = {
+    "my_date_year": "1234567821345678",
+    "my_date_month": "1",
+    "my_date_day": "1",
+}
+print(w.value_from_datadict(data, {}, "my_date"))
+PY
+```
+
+THOUGHT: The fix is implemented by catching `OverflowError` alongside `ValueError` in `SelectDateWidget.value_from_datadict()`, preventing user-supplied oversized years from crashing the server. I’ll now stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

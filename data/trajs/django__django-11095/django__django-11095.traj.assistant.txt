@@ -1,0 +1,90 @@
+THOUGHT: I need to locate where `ModelAdmin.get_inline_instances()` currently lives so I can add the new `get_inlines(request, obj=None)` hook in the right place and then update `get_inline_instances()` to use it. First, I’ll inspect the repository structure and confirm this is the Django admin codebase (or a similar framework) and find the relevant module.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django codebase. The change should go into the admin `ModelAdmin` implementation, which is typically in `django/contrib/admin/options.py`. Next I’ll locate the `get_inline_instances()` method (current hook point) so I can implement the new `get_inlines(request, obj=None)` hook and refactor `get_inline_instances()` to call it.
+
+```bash
+cd /testbed && python -c "import pathlib,re; p=pathlib.Path('django/contrib/admin/options.py'); t=p.read_text(encoding='utf-8'); m=re.search(r'def get_inline_instances\\(.*?\\):', t); print(p, 'found' if m else 'not found'); print('line', t[:m.start()].count('\\n')+1 if m else '-')"
+```
+
+THOUGHT: I need to read the current implementation of `ModelAdmin.get_inline_instances()` and surrounding inline-related hooks (`get_formsets_with_inlines`, `inlines` attribute, etc.) to implement `get_inlines(request, obj=None)` in a way consistent with Django’s patterns (e.g., `get_fields`, `get_readonly_fields`, etc.). I’ll print a slice of `options.py` around that method.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '520,700p'
+```
+
+THOUGHT: The new hook should live on `ModelAdmin` and default to the existing `self.inlines` attribute to keep backwards compatibility. Then `get_inline_instances()` should iterate over `self.get_inlines(request, obj)` instead of `self.inlines`, preserving the existing permission/max_num logic. I’ll patch `django/contrib/admin/options.py` by inserting `get_inlines()` just before `get_inline_instances()` and updating the loop.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/admin/options.py")
+text = path.read_text(encoding="utf-8")
+
+needle = "    def get_inline_instances(self, request, obj=None):\n"
+if needle not in text:
+    raise SystemExit("Couldn't find get_inline_instances() definition to patch.")
+
+if "def get_inlines(self, request, obj=None):" not in text:
+    insert = (
+        "    def get_inlines(self, request, obj=None):\n"
+        "        \"\"\"\n"
+        "        Hook for specifying custom inlines.\n"
+        "\n"
+        "        Return an iterable of InlineModelAdmin classes to use in the\n"
+        "        admin add/change views.\n"
+        "        \"\"\"\n"
+        "        return self.inlines\n\n"
+    )
+    text = text.replace(needle, insert + needle, 1)
+
+# Update get_inline_instances() to use the new hook.
+text = text.replace(
+    "        for inline_class in self.inlines:\n",
+    "        for inline_class in self.get_inlines(request, obj):\n",
+    1,
+)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: I should verify the patch landed correctly: `get_inlines()` exists, `get_inline_instances()` now iterates over it, and indentation/docstring look consistent. I’ll print the updated section of `options.py` around these methods.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '560,640p'
+```
+
+THOUGHT: To ensure the new hook is actually used everywhere in the admin flow where inline classes are determined, I should search for other places in `ModelAdmin` that iterate over `self.inlines` (or rely on it) and decide whether they should instead use `get_inlines()`. At minimum, `get_inline_instances()` is the core path, but a quick scan will confirm there aren’t other loops that should be refactored for consistency.
+
+```bash
+cd /testbed && rg -n "self\.inlines|for inline_class in .*inlines" django/contrib/admin/options.py
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -n` to scan `django/contrib/admin/options.py` for other direct references to `self.inlines` or loops over inlines that might need to use the new `get_inlines()` hook for consistency.
+
+```bash
+cd /testbed && grep -nE "self\.inlines|for +inline_class +in +.*inlines" django/contrib/admin/options.py
+```
+
+THOUGHT: Now that the new `get_inlines()` hook is in place and `get_inline_instances()` uses it, I should at least ensure the module still compiles cleanly (no syntax/indentation errors). A quick `compileall` on the modified file will validate that.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/admin/options.py
+```
+
+THOUGHT: The change is implemented in the core admin source: a new `ModelAdmin.get_inlines(request, obj=None)` hook and `get_inline_instances()` now delegates to it. The file compiles cleanly. Next step is to stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The timeout likely came from `git add -A` scanning/staging the whole repo. Since we only changed `django/contrib/admin/options.py`, I’ll stage just that file and then show the cached diff, keeping the required submission marker while avoiding a long-running add.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/contrib/admin/options.py && git diff --cached
+```

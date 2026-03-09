@@ -1,0 +1,745 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/migrations/recorder.py b/django/db/migrations/recorder.py\nindex 1a37c6b7d0..9a56d92189 100644\n--- a/django/db/migrations/recorder.py\n+++ b/django/db/migrations/recorder.py\n@@ -1,5 +1,5 @@\n from django.apps.registry import Apps\n-from django.db import DatabaseError, models\n+from django.db import DatabaseError, models, router\n from django.utils.functional import classproperty\n from django.utils.timezone import now\n \n@@ -46,6 +46,10 @@ class MigrationRecorder:\n     def __init__(self, connection):\n         self.connection = connection\n \n+    def _migrations_allowed(self):\n+        \"\"\"Return True if the migration recorder may write to this connection.\"\"\"\n+        return router.allow_migrate_model(self.connection.alias, self.Migration)\n+\n     @property\n     def migration_qs(self):\n         return self.Migration.objects.using(self.connection.alias)\n@@ -57,7 +61,14 @@ class MigrationRecorder:\n         return self.Migration._meta.db_table in tables\n \n     def ensure_schema(self):\n-        \"\"\"Ensure the table exists and has the correct schema.\"\"\"\n+        \"\"\"Ensure the table exists and has the correct schema.\n+\n+        If database routers disallow migrations on this connection, do\n+        nothing. This prevents creating the django_migrations table on\n+        databases that shouldn't receive any schema changes.\n+        \"\"\"\n+        if not self._migrations_allowed():\n+            return\n         # If the table's there, that's fine - we've never changed its schema\n         # in the codebase.\n         if self.has_table():\n@@ -74,6 +85,8 @@ class MigrationRecorder:\n         Return a dict mapping (app_name, migration_name) to Migration instances\n         for all applied migrations.\n         \"\"\"\n+        if not self._migrations_allowed():\n+            return {}\n         if self.has_table():\n             return {(migration.app, migration.name): migration for migration in self.migration_qs}\n         else:\n@@ -83,14 +96,20 @@ class MigrationRecorder:\n \n     def record_applied(self, app, name):\n         \"\"\"Record that a migration was applied.\"\"\"\n+        if not self._migrations_allowed():\n+            return\n         self.ensure_schema()\n         self.migration_qs.create(app=app, name=name)\n \n     def record_unapplied(self, app, name):\n         \"\"\"Record that a migration was unapplied.\"\"\"\n+        if not self._migrations_allowed():\n+            return\n         self.ensure_schema()\n         self.migration_qs.filter(app=app, name=name).delete()\n \n     def flush(self):\n         \"\"\"Delete all migration records. Useful for testing migrations.\"\"\"\n+        if not self._migrations_allowed():\n+            return\n         self.migration_qs.all().delete()\n",
+    "model_stats": {
+      "instance_cost": 0.19689355,
+      "api_calls": 13
+    },
+    "mini_version": "1.17.2",
+    "config": {
+      "agent": {
+        "system_template": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n",
+        "instance_template": "<pr_description>\nConsider the following PR description:\n{{task}}\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>\n",
+        "timeout_template": "The last command <command>{{action['action']}}</command> timed out and has been killed.\nThe output of the command was:\n <output>\n{{output}}\n</output>\nPlease try another command and make sure to avoid those requiring interactive input.",
+        "format_error_template": "Please always provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions.\n\nPlease format your action in triple backticks as shown in <response_example>.\n\n<response_example>\nHere are some thoughts about why you want to perform the action.\n\n```bash\n<action>\n```\n</response_example>\n\nIf you have completed your assignment, please consult the first message about how to\nsubmit your solution (you will not be able to continue working on this task after that).\n",
+        "action_observation_template": "<returncode>{{output.returncode}}</returncode>\n{% if output.output | length < 10000 -%}\n<output>\n{{ output.output -}}\n</output>\n{%- else -%}\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning>\n{%- set elided_chars = output.output | length - 10000 -%}\n<output_head>\n{{ output.output[:5000] }}\n</output_head>\n<elided_chars>\n{{ elided_chars }} characters elided\n</elided_chars>\n<output_tail>\n{{ output.output[-5000:] }}\n</output_tail>\n{%- endif -%}\n",
+        "action_regex": "```bash\\s*\\n(.*?)\\n```",
+        "step_limit": 250,
+        "cost_limit": 3.0
+      },
+      "model": {
+        "model_name": "@openai/gpt-5.2-2025-12-11",
+        "model_kwargs": {
+          "reasoning_effort": "medium"
+        },
+        "litellm_model_registry": "/home/klieret/litellm_model_registry.json",
+        "litellm_model_name_override": "",
+        "set_cache_control": null,
+        "cost_tracking": "default"
+      },
+      "environment": {
+        "image": "docker.io/swebench/sweb.eval.x86_64.django_1776_django-15252:latest",
+        "cwd": "/testbed",
+        "env": {
+          "PAGER": "cat",
+          "MANPAGER": "cat",
+          "LESS": "-R",
+          "PIP_PROGRESS_BAR": "off",
+          "TQDM_DISABLE": "1"
+        },
+        "forward_env": [],
+        "timeout": 60,
+        "executable": "docker",
+        "run_args": [
+          "--rm"
+        ],
+        "container_timeout": "2h",
+        "pull_timeout": 120
+      },
+      "agent_type": "minisweagent.run.extra.swebench.ProgressTrackingAgent",
+      "model_type": "minisweagent.models.portkey_model.PortkeyModel",
+      "environment_type": "minisweagent.environments.docker.DockerEnvironment"
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.",
+      "timestamp": 1765478806.183468
+    },
+    {
+      "role": "user",
+      "content": "<pr_description>\nConsider the following PR description:\nMigrationRecorder does not obey db_router allow_migrate rules\nDescription\n\t\nHi,\nWe have a multi-db setup. We have one connection that is for the django project, and several connections that talk to other dbs for information (ie models with managed = False). Django should only create tables in the first connection, never in any of the other connections. We have a simple router that does the following: \nclass Router(object):\n\tdef allow_migrate(self, db, model):\n\t\tif db == 'default':\n\t\t\treturn True\n\t\treturn False\nCurrent Behaviour\nWe run our functional tests and the migrate command is called against each connection when the test databases are created (see django/test/runner.py, setup_databases, line 300-ish, which calls django/db/backends/creation.py, create_test_db, line 377-ish)\nWhen this migrate runs, it tries to apply our migrations, which tries to record that a migration has been applied (see django/db/migrations/executor.py, apply_migration, which has several calls to self.recorder.record_applied). \nThe first thing that record_applied does is a call to self.ensure_schema() (see django/db/migrations/recorder.py, record_applied, lien 66-ish). \nensure_schema checks to see if the Migration model is in the tables in the connection. If it does not find the table then it tries to create the table. \nI believe that this is incorrect behaviour when a db_router has been provided. If using the router above, my expectation would be that the table is not created on any connection other than the 'default' connection. Looking at the other methods on the MigrationRecorder, I would expect that there will be similar issues with applied_migrations and record_unapplied.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>",
+      "timestamp": 1765478806.1869802
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to inspect the repository layout to find where the Django migration recorder implementation lives in this codebase, so I can modify it to respect database router allow_migrate rules. I\u2019ll start by listing the project files.\n\n```bash\ncd /testbed && ls -la\n```",
+      "timestamp": 1765478808.2626698,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfyYfQT0vhqVzP2uAVXumPDdP7Xr",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to inspect the repository layout to find where the Django migration recorder implementation lives in this codebase, so I can modify it to respect database router allow_migrate rules. I\u2019ll start by listing the project files.\n\n```bash\ncd /testbed && ls -la\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478806,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1555,
+            "completion_tokens": 93,
+            "total_tokens": 1648,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 23,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00304325
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ntotal 184\ndrwxrwxrwx   1 root root  4096 Oct 24  2024 .\ndrwxr-xr-x   1 root root  4096 Dec 11 18:46 ..\n-rw-r--r--   1 root root   807 Oct 24  2024 .editorconfig\n-rw-r--r--   1 root root   120 Oct 24  2024 .eslintignore\n-rw-r--r--   1 root root  1407 Oct 24  2024 .eslintrc\ndrwxrwxrwx   8 root root  4096 Oct 24  2024 .git\n-rw-r--r--   1 root root   297 Oct 24  2024 .gitattributes\ndrwxrwxrwx   3 root root  4096 Oct 24  2024 .github\n-rw-r--r--   1 root root   353 Oct 24  2024 .gitignore\n-rw-r--r--   1 root root   281 Oct 24  2024 .pre-commit-config.yaml\n-rw-r--r--   1 root root   385 Oct 24  2024 .readthedocs.yml\ndrwxrwxrwx   2 root root  4096 Oct 24  2024 .tx\n-rw-r--r--   1 root root 39988 Oct 24  2024 AUTHORS\n-rw-r--r--   1 root root  1115 Oct 24  2024 CONTRIBUTING.rst\ndrwxr-xr-x   2 root root  4096 Oct 24  2024 Django.egg-info\n-rw-r--r--   1 root root   369 Oct 24  2024 Gruntfile.js\n-rw-r--r--   1 root root   236 Oct 24  2024 INSTALL\n-rw-r--r--   1 root root  1552 Oct 24  2024 LICENSE\n-rw-r--r--   1 root root 14377 Oct 24  2024 LICENSE.python\n-rw-r--r--   1 root root   276 Oct 24  2024 MANIFEST.in\n-rw-r--r--   1 root root  2122 Oct 24  2024 README.rst\ndrwxrwxrwx  18 root root  4096 Oct 24  2024 django\ndrwxrwxrwx  13 root root  4096 Oct 24  2024 docs\ndrwxrwxrwx   2 root root  4096 Oct 24  2024 extras\ndrwxrwxrwx   4 root root  4096 Oct 24  2024 js_tests\n-rw-r--r--   1 root root   334 Oct 24  2024 package.json\n-rw-r--r--   1 root root   109 Oct 24  2024 pyproject.toml\ndrwxrwxrwx   2 root root  4096 Oct 24  2024 scripts\n-rw-r--r--   1 root root  2167 Oct 24  2024 setup.cfg\n-rw-r--r--   1 root root  1611 Oct 24  2024 setup.py\ndrwxrwxrwx 213 root root 12288 Oct 24  2024 tests\n-rw-r--r--   1 root root  1555 Oct 24  2024 tox.ini\n</output>",
+      "timestamp": 1765478808.679368
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The issue likely originates in MigrationRecorder.ensure_schema() creating the django_migrations table regardless of routers. I\u2019ll open the migration recorder source to see how ensure_schema/applied_migrations/record_* behave and where to hook in router checks.\n\n```bash\ncd /testbed && python -c \"import inspect, django.db.migrations.recorder as r; import os; print(os.path.abspath(inspect.getsourcefile(r.MigrationRecorder)))\"\n```",
+      "timestamp": 1765478811.1429172,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfyabSBO7Etsj7Ltn8QXsdeBaLvi",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The issue likely originates in MigrationRecorder.ensure_schema() creating the django_migrations table regardless of routers. I\u2019ll open the migration recorder source to see how ensure_schema/applied_migrations/record_* behave and where to hook in router checks.\n\n```bash\ncd /testbed && python -c \"import inspect, django.db.migrations.recorder as r; import os; print(os.path.abspath(inspect.getsourcefile(r.MigrationRecorder)))\"\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478808,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2444,
+            "completion_tokens": 127,
+            "total_tokens": 2571,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 23,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.004599
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n/testbed/django/db/migrations/recorder.py\n</output>",
+      "timestamp": 1765478828.2048979
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now that I know the exact file, I need to read its contents (especially ensure_schema, applied_migrations, record_applied, record_unapplied) to understand current behavior and decide how to integrate router allow_migrate checks safely and generally.\n\n```bash\ncd /testbed && nl -ba django/db/migrations/recorder.py | sed -n '1,220p'\n```",
+      "timestamp": 1765478831.9232194,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfyvtAcRtODShHGgT4XWV21d5Mrm",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now that I know the exact file, I need to read its contents (especially ensure_schema, applied_migrations, record_applied, record_unapplied) to understand current behavior and decide how to integrate router allow_migrate checks safely and generally.\n\n```bash\ncd /testbed && nl -ba django/db/migrations/recorder.py | sed -n '1,220p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478829,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2577,
+            "completion_tokens": 97,
+            "total_tokens": 2674,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 4,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0045657499999999995
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n     1\tfrom django.apps.registry import Apps\n     2\tfrom django.db import DatabaseError, models\n     3\tfrom django.utils.functional import classproperty\n     4\tfrom django.utils.timezone import now\n     5\t\n     6\tfrom .exceptions import MigrationSchemaMissing\n     7\t\n     8\t\n     9\tclass MigrationRecorder:\n    10\t    \"\"\"\n    11\t    Deal with storing migration records in the database.\n    12\t\n    13\t    Because this table is actually itself used for dealing with model\n    14\t    creation, it's the one thing we can't do normally via migrations.\n    15\t    We manually handle table creation/schema updating (using schema backend)\n    16\t    and then have a floating model to do queries with.\n    17\t\n    18\t    If a migration is unapplied its row is removed from the table. Having\n    19\t    a row in the table always means a migration is applied.\n    20\t    \"\"\"\n    21\t    _migration_class = None\n    22\t\n    23\t    @classproperty\n    24\t    def Migration(cls):\n    25\t        \"\"\"\n    26\t        Lazy load to avoid AppRegistryNotReady if installed apps import\n    27\t        MigrationRecorder.\n    28\t        \"\"\"\n    29\t        if cls._migration_class is None:\n    30\t            class Migration(models.Model):\n    31\t                app = models.CharField(max_length=255)\n    32\t                name = models.CharField(max_length=255)\n    33\t                applied = models.DateTimeField(default=now)\n    34\t\n    35\t                class Meta:\n    36\t                    apps = Apps()\n    37\t                    app_label = 'migrations'\n    38\t                    db_table = 'django_migrations'\n    39\t\n    40\t                def __str__(self):\n    41\t                    return 'Migration %s for %s' % (self.name, self.app)\n    42\t\n    43\t            cls._migration_class = Migration\n    44\t        return cls._migration_class\n    45\t\n    46\t    def __init__(self, connection):\n    47\t        self.connection = connection\n    48\t\n    49\t    @property\n    50\t    def migration_qs(self):\n    51\t        return self.Migration.objects.using(self.connection.alias)\n    52\t\n    53\t    def has_table(self):\n    54\t        \"\"\"Return True if the django_migrations table exists.\"\"\"\n    55\t        with self.connection.cursor() as cursor:\n    56\t            tables = self.connection.introspection.table_names(cursor)\n    57\t        return self.Migration._meta.db_table in tables\n    58\t\n    59\t    def ensure_schema(self):\n    60\t        \"\"\"Ensure the table exists and has the correct schema.\"\"\"\n    61\t        # If the table's there, that's fine - we've never changed its schema\n    62\t        # in the codebase.\n    63\t        if self.has_table():\n    64\t            return\n    65\t        # Make the table\n    66\t        try:\n    67\t            with self.connection.schema_editor() as editor:\n    68\t                editor.create_model(self.Migration)\n    69\t        except DatabaseError as exc:\n    70\t            raise MigrationSchemaMissing(\"Unable to create the django_migrations table (%s)\" % exc)\n    71\t\n    72\t    def applied_migrations(self):\n    73\t        \"\"\"\n    74\t        Return a dict mapping (app_name, migration_name) to Migration instances\n    75\t        for all applied migrations.\n    76\t        \"\"\"\n    77\t        if self.has_table():\n    78\t            return {(migration.app, migration.name): migration for migration in self.migration_qs}\n    79\t        else:\n    80\t            # If the django_migrations table doesn't exist, then no migrations\n    81\t            # are applied.\n    82\t            return {}\n    83\t\n    84\t    def record_applied(self, app, name):\n    85\t        \"\"\"Record that a migration was applied.\"\"\"\n    86\t        self.ensure_schema()\n    87\t        self.migration_qs.create(app=app, name=name)\n    88\t\n    89\t    def record_unapplied(self, app, name):\n    90\t        \"\"\"Record that a migration was unapplied.\"\"\"\n    91\t        self.ensure_schema()\n    92\t        self.migration_qs.filter(app=app, name=name).delete()\n    93\t\n    94\t    def flush(self):\n    95\t        \"\"\"Delete all migration records. Useful for testing migrations.\"\"\"\n    96\t        self.migration_qs.all().delete()\n</output>",
+      "timestamp": 1765478832.441109
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: To fix MigrationRecorder in a way that matches this Django version, I need to see how database routers are consulted for migrations in this codebase (i.e., the expected allow_migrate signature and helper functions). I\u2019ll search for allow_migrate definitions/usages across the django/ package.\n\n```bash\ncd /testbed && rg -n \"def allow_migrate|allow_migrate\\(\" django/db | head -n 80\n```",
+      "timestamp": 1765478837.4089851,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clfyy2tEIdfuwe6d4S8h5vlBl5j5Q",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: To fix MigrationRecorder in a way that matches this Django version, I need to see how database routers are consulted for migrations in this codebase (i.e., the expected allow_migrate signature and helper functions). I\u2019ll search for allow_migrate definitions/usages across the django/ package.\n\n```bash\ncd /testbed && rg -n \"def allow_migrate|allow_migrate\\(\" django/db | head -n 80\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478832,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 3670,
+            "completion_tokens": 228,
+            "total_tokens": 3898,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 125,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.008172500000000001
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nbash: line 1: rg: command not found\n</output>",
+      "timestamp": 1765478837.5676043
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: ripgrep isn\u2019t available, so I\u2019ll fall back to grep to locate where allow_migrate is defined/used. This will tell me the correct router API (args/kwargs) and which helper to call from MigrationRecorder to decide whether it should create/query the django_migrations table on a given connection.\n\n```bash\ncd /testbed && grep -RIn \"allow_migrate\" django/db | head -n 120\n```",
+      "timestamp": 1765478839.3293748,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clfz39fuIcfCpBBhiQxUsj2tdGSuD",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: ripgrep isn\u2019t available, so I\u2019ll fall back to grep to locate where allow_migrate is defined/used. This will tell me the correct router API (args/kwargs) and which helper to call from MigrationRecorder to decide whether it should create/query the django_migrations table on a given connection.\n\n```bash\ncd /testbed && grep -RIn \"allow_migrate\" django/db | head -n 120\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478837,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 3801,
+            "completion_tokens": 112,
+            "total_tokens": 3913,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 10,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00679175
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndjango/db/backends/base/creation.py:128:                            router.allow_migrate_model(self.connection.alias, model)\ndjango/db/models/base.py:1700:            if not router.allow_migrate_model(db, cls):\ndjango/db/models/base.py:1924:            if not router.allow_migrate_model(db, cls):\ndjango/db/models/base.py:2004:            if not router.allow_migrate_model(db, cls):\ndjango/db/models/fields/__init__.py:344:            if router.allow_migrate(alias, app_label, model_name=self.model._meta.model_name):\ndjango/db/models/fields/__init__.py:1047:            if not router.allow_migrate_model(db, self.model):\ndjango/db/models/fields/__init__.py:2136:            if not router.allow_migrate_model(db, self.model):\ndjango/db/models/fields/json.py:45:            if not router.allow_migrate_model(db, self.model):\ndjango/db/migrations/operations/base.py:111:    def allow_migrate_model(self, connection_alias, model):\ndjango/db/migrations/operations/base.py:115:        This is a thin wrapper around router.allow_migrate_model() that\ndjango/db/migrations/operations/base.py:121:        return router.allow_migrate_model(connection_alias, model)\ndjango/db/migrations/operations/models.py:91:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:96:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:268:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:273:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:321:        if self.allow_migrate_model(schema_editor.connection.alias, new_model):\ndjango/db/migrations/operations/models.py:440:        if self.allow_migrate_model(schema_editor.connection.alias, new_model):\ndjango/db/migrations/operations/models.py:503:        if self.allow_migrate_model(schema_editor.connection.alias, new_model):\ndjango/db/migrations/operations/models.py:583:        if self.allow_migrate_model(schema_editor.connection.alias, to_model):\ndjango/db/migrations/operations/models.py:736:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:741:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:785:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:792:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:828:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:833:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:862:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/models.py:869:        if self.allow_migrate_model(schema_editor.connection.alias, model):\ndjango/db/migrations/operations/special.py:104:        if router.allow_migrate(schema_editor.connection.alias, app_label, **self.hints):\ndjango/db/migrations/operations/special.py:110:        if router.allow_migrate(schema_editor.connection.alias, app_label, **self.hints):\ndjango/db/migrations/operations/special.py:185:        if router.allow_migrate(schema_editor.connection.alias, app_label, **self.hints):\ndjango/db/migrations/operations/special.py:195:        if router.allow_migrate(schema_editor.connection.alias, app_label, **self.hints):\ndjango/db/migrations/operations/fields.py:95:        if self.allow_migrate_model(schema_editor.connection.alias, to_model):\ndjango/db/migrations/operations/fields.py:109:        if self.allow_migrate_model(schema_editor.connection.alias, from_model):\ndjango/db/migrations/operations/fields.py:161:        if self.allow_migrate_model(schema_editor.connection.alias, from_model):\ndjango/db/migrations/operations/fields.py:166:        if self.allow_migrate_model(schema_editor.connection.alias, to_model):\ndjango/db/migrations/operations/fields.py:219:        if self.allow_migrate_model(schema_editor.connection.alias, to_model):\ndjango/db/migrations/operations/fields.py:291:        if self.allow_migrate_model(schema_editor.connection.alias, to_model):\ndjango/db/migrations/operations/fields.py:301:        if self.allow_migrate_model(schema_editor.connection.alias, to_model):\ndjango/db/migrations/executor.py:302:                router.allow_migrate(\ndjango/db/utils.py:272:    def allow_migrate(self, db, app_label, **hints):\ndjango/db/utils.py:275:                method = router.allow_migrate\ndjango/db/utils.py:286:    def allow_migrate_model(self, db, model):\ndjango/db/utils.py:287:        return self.allow_migrate(\ndjango/db/utils.py:297:        return [model for model in models if self.allow_migrate_model(db, model)]\n</output>",
+      "timestamp": 1765478839.9314375
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand how the migration executor and router interact in this Django version, especially around when migrations are skipped per-database and when the recorder is asked to record them. I\u2019ll inspect django/db/utils.py (router API) and the relevant part of django/db/migrations/executor.py where router.allow_migrate is referenced.\n\n```bash\ncd /testbed && nl -ba django/db/utils.py | sed -n '240,340p' && echo \"-----\" && nl -ba django/db/migrations/executor.py | sed -n '250,360p'\n```",
+      "timestamp": 1765478848.107365,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clfz6oszI61lgvRczjXJSq8IvUxnI",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to understand how the migration executor and router interact in this Django version, especially around when migrations are skipped per-database and when the recorder is asked to record them. I\u2019ll inspect django/db/utils.py (router API) and the relevant part of django/db/migrations/executor.py where router.allow_migrate is referenced.\n\n```bash\ncd /testbed && nl -ba django/db/utils.py | sed -n '240,340p' && echo \"-----\" && nl -ba django/db/migrations/executor.py | sed -n '250,360p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478840,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 5014,
+            "completion_tokens": 490,
+            "total_tokens": 5504,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 359,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 1408
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0115829
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   240\t            for router in self.routers:\n   241\t                try:\n   242\t                    method = getattr(router, action)\n   243\t                except AttributeError:\n   244\t                    # If the router doesn't have a method, skip to the next one.\n   245\t                    pass\n   246\t                else:\n   247\t                    chosen_db = method(model, **hints)\n   248\t                    if chosen_db:\n   249\t                        return chosen_db\n   250\t            instance = hints.get('instance')\n   251\t            if instance is not None and instance._state.db:\n   252\t                return instance._state.db\n   253\t            return DEFAULT_DB_ALIAS\n   254\t        return _route_db\n   255\t\n   256\t    db_for_read = _router_func('db_for_read')\n   257\t    db_for_write = _router_func('db_for_write')\n   258\t\n   259\t    def allow_relation(self, obj1, obj2, **hints):\n   260\t        for router in self.routers:\n   261\t            try:\n   262\t                method = router.allow_relation\n   263\t            except AttributeError:\n   264\t                # If the router doesn't have a method, skip to the next one.\n   265\t                pass\n   266\t            else:\n   267\t                allow = method(obj1, obj2, **hints)\n   268\t                if allow is not None:\n   269\t                    return allow\n   270\t        return obj1._state.db == obj2._state.db\n   271\t\n   272\t    def allow_migrate(self, db, app_label, **hints):\n   273\t        for router in self.routers:\n   274\t            try:\n   275\t                method = router.allow_migrate\n   276\t            except AttributeError:\n   277\t                # If the router doesn't have a method, skip to the next one.\n   278\t                continue\n   279\t\n   280\t            allow = method(db, app_label, **hints)\n   281\t\n   282\t            if allow is not None:\n   283\t                return allow\n   284\t        return True\n   285\t\n   286\t    def allow_migrate_model(self, db, model):\n   287\t        return self.allow_migrate(\n   288\t            db,\n   289\t            model._meta.app_label,\n   290\t            model_name=model._meta.model_name,\n   291\t            model=model,\n   292\t        )\n   293\t\n   294\t    def get_migratable_models(self, app_config, db, include_auto_created=False):\n   295\t        \"\"\"Return app models allowed to be migrated on provided db.\"\"\"\n   296\t        models = app_config.get_models(include_auto_created=include_auto_created)\n   297\t        return [model for model in models if self.allow_migrate_model(db, model)]\n-----\n   250\t            for app_label, name in migration.replaces:\n   251\t                self.recorder.record_applied(app_label, name)\n   252\t        else:\n   253\t            self.recorder.record_applied(migration.app_label, migration.name)\n   254\t\n   255\t    def unapply_migration(self, state, migration, fake=False):\n   256\t        \"\"\"Run a migration backwards.\"\"\"\n   257\t        if self.progress_callback:\n   258\t            self.progress_callback(\"unapply_start\", migration, fake)\n   259\t        if not fake:\n   260\t            with self.connection.schema_editor(atomic=migration.atomic) as schema_editor:\n   261\t                state = migration.unapply(state, schema_editor)\n   262\t        # For replacement migrations, also record individual statuses.\n   263\t        if migration.replaces:\n   264\t            for app_label, name in migration.replaces:\n   265\t                self.recorder.record_unapplied(app_label, name)\n   266\t        self.recorder.record_unapplied(migration.app_label, migration.name)\n   267\t        # Report progress\n   268\t        if self.progress_callback:\n   269\t            self.progress_callback(\"unapply_success\", migration, fake)\n   270\t        return state\n   271\t\n   272\t    def check_replacements(self):\n   273\t        \"\"\"\n   274\t        Mark replacement migrations applied if their replaced set all are.\n   275\t\n   276\t        Do this unconditionally on every migrate, rather than just when\n   277\t        migrations are applied or unapplied, to correctly handle the case\n   278\t        when a new squash migration is pushed to a deployment that already had\n   279\t        all its replaced migrations applied. In this case no new migration will\n   280\t        be applied, but the applied state of the squashed migration must be\n   281\t        maintained.\n   282\t        \"\"\"\n   283\t        applied = self.recorder.applied_migrations()\n   284\t        for key, migration in self.loader.replacements.items():\n   285\t            all_applied = all(m in applied for m in migration.replaces)\n   286\t            if all_applied and key not in applied:\n   287\t                self.recorder.record_applied(*key)\n   288\t\n   289\t    def detect_soft_applied(self, project_state, migration):\n   290\t        \"\"\"\n   291\t        Test whether a migration has been implicitly applied - that the\n   292\t        tables or columns it would create exist. This is intended only for use\n   293\t        on initial migrations (as it only looks for CreateModel and AddField).\n   294\t        \"\"\"\n   295\t        def should_skip_detecting_model(migration, model):\n   296\t            \"\"\"\n   297\t            No need to detect tables for proxy models, unmanaged models, or\n   298\t            models that can't be migrated on the current database.\n   299\t            \"\"\"\n   300\t            return (\n   301\t                model._meta.proxy or not model._meta.managed or not\n   302\t                router.allow_migrate(\n   303\t                    self.connection.alias, migration.app_label,\n   304\t                    model_name=model._meta.model_name,\n   305\t                )\n   306\t            )\n   307\t\n   308\t        if migration.initial is None:\n   309\t            # Bail if the migration isn't the first one in its app\n   310\t            if any(app == migration.app_label for app, name in migration.dependencies):\n   311\t                return False, project_state\n   312\t        elif migration.initial is False:\n   313\t            # Bail if it's NOT an initial migration\n   314\t            return False, project_state\n   315\t\n   316\t        if project_state is None:\n   317\t            after_state = self.loader.project_state((migration.app_label, migration.name), at_end=True)\n   318\t        else:\n   319\t            after_state = migration.mutate_state(project_state)\n   320\t        apps = after_state.apps\n   321\t        found_create_model_migration = False\n   322\t        found_add_field_migration = False\n   323\t        fold_identifier_case = self.connection.features.ignores_table_name_case\n   324\t        with self.connection.cursor() as cursor:\n   325\t            existing_table_names = set(self.connection.introspection.table_names(cursor))\n   326\t            if fold_identifier_case:\n   327\t                existing_table_names = {name.casefold() for name in existing_table_names}\n   328\t        # Make sure all create model and add field operations are done\n   329\t        for operation in migration.operations:\n   330\t            if isinstance(operation, migrations.CreateModel):\n   331\t                model = apps.get_model(migration.app_label, operation.name)\n   332\t                if model._meta.swapped:\n   333\t                    # We have to fetch the model to test with from the\n   334\t                    # main app cache, as it's not a direct dependency.\n   335\t                    model = global_apps.get_model(model._meta.swapped)\n   336\t                if should_skip_detecting_model(migration, model):\n   337\t                    continue\n   338\t                db_table = model._meta.db_table\n   339\t                if fold_identifier_case:\n   340\t                    db_table = db_table.casefold()\n   341\t                if db_table not in existing_table_names:\n   342\t                    return False, project_state\n   343\t                found_create_model_migration = True\n   344\t            elif isinstance(operation, migrations.AddField):\n   345\t                model = apps.get_model(migration.app_label, operation.model_name)\n   346\t                if model._meta.swapped:\n   347\t                    # We have to fetch the model to test with from the\n   348\t                    # main app cache, as it's not a direct dependency.\n   349\t                    model = global_apps.get_model(model._meta.swapped)\n   350\t                if should_skip_detecting_model(migration, model):\n   351\t                    continue\n   352\t\n   353\t                table = model._meta.db_table\n   354\t                field = model._meta.get_field(operation.name)\n   355\t\n   356\t                # Handle implicit many-to-many tables created by AddField.\n   357\t                if field.many_to_many:\n   358\t                    through_db_table = field.remote_field.through._meta.db_table\n   359\t                    if fold_identifier_case:\n   360\t                        through_db_table = through_db_table.casefold()\n</output>",
+      "timestamp": 1765478848.3540783
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to see whether the migration executor already consults the router to skip migrations per database, and if not, where MigrationRecorder is invoked regardless. I\u2019ll scan executor.py for all router.allow_migrate* usage to understand the intended flow before changing MigrationRecorder.\n\n```bash\ncd /testbed && grep -n \"router\\.allow_migrate\" -n django/db/migrations/executor.py\n```",
+      "timestamp": 1765478853.4284008,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfzEZs62jlN2CKqdv5Udz2cLD0GJ",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to see whether the migration executor already consults the router to skip migrations per database, and if not, where MigrationRecorder is invoked regardless. I\u2019ll scan executor.py for all router.allow_migrate* usage to understand the intended flow before changing MigrationRecorder.\n\n```bash\ncd /testbed && grep -n \"router\\.allow_migrate\" -n django/db/migrations/executor.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478848,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7134,
+            "completion_tokens": 270,
+            "total_tokens": 7404,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 175,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0149345
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n302:                router.allow_migrate(\n</output>",
+      "timestamp": 1765478853.7613137
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The recorder currently always creates/uses the django_migrations table, even on connections where routers disallow migrations. That causes unwanted table creation on non-default DBs in multi-DB setups. I\u2019ll update MigrationRecorder to consult the global DB router (router.allow_migrate_model) for its own Migration model and, when migrations aren\u2019t allowed on that connection, make ensure_schema/record_* /applied_migrations/flush no-ops (or return empty), preventing table creation and queries.\nTHOUGHT: The recorder currently always creates/uses the django_migrations table, even on connections where routers disallow migrations. That causes unwanted table creation on non-default DBs in multi-DB setups. I\u2019ll update MigrationRecorder to consult the global DB router (router.allow_migrate_model) for its own Migration model and, when migrations aren\u2019t allowed on that connection, make ensure_schema/record_* /applied_migrations/flush no-ops (or return empty), preventing table creation and queries.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\n\npath = Path(\"django/db/migrations/recorder.py\")\ns = path.read_text()\n\n# 1) Import router.\ns = s.replace(\n    \"from django.db import DatabaseError, models\\n\",\n    \"from django.db import DatabaseError, models, router\\n\",\n)\n\n# 2) Add helper method after __init__.\nmarker = \"    def __init__(self, connection):\\n        self.connection = connection\\n\"\nif marker in s and \"def _migrations_allowed\" not in s:\n    s = s.replace(\n        marker,\n        marker\n        + \"\\n\"\n        + \"    def _migrations_allowed(self):\\n\"\n        + \"        \\\"\\\"\\\"Return True if the migration recorder may write to this connection.\\\"\\\"\\\"\\n\"\n        + \"        return router.allow_migrate_model(self.connection.alias, self.Migration)\\n\"\n    )\n\n# 3) Guard ensure_schema/applied_migrations/record_applied/record_unapplied/flush.\ns = s.replace(\n    \"    def ensure_schema(self):\\n        \\\"\\\"\\\"Ensure the table exists and has the correct schema.\\\"\\\"\\\"\\n\",\n    \"    def ensure_schema(self):\\n\"\n    \"        \\\"\\\"\\\"Ensure the table exists and has the correct schema.\\n\\n\"\n    \"        If database routers disallow migrations on this connection, do\\n\"\n    \"        nothing. This prevents creating the django_migrations table on\\n\"\n    \"        databases that shouldn't receive any schema changes.\\n\"\n    \"        \\\"\\\"\\\"\\n\"\n)\n\ns = s.replace(\n    \"        # If the table's there, that's fine - we've never changed its schema\\n\",\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        # If the table's there, that's fine - we've never changed its schema\\n\"\n)\n\ns = s.replace(\n    \"        if self.has_table():\\n            return {(migration.app, migration.name): migration for migration in self.migration_qs}\\n\",\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return {}\\n\"\n    \"        if self.has_table():\\n\"\n    \"            return {(migration.app, migration.name): migration for migration in self.migration_qs}\\n\"\n)\n\ns = s.replace(\n    \"    def record_applied(self, app, name):\\n        \\\"\\\"\\\"Record that a migration was applied.\\\"\\\"\\\"\\n        self.ensure_schema()\\n        self.migration_qs.create(app=app, name=name)\\n\",\n    \"    def record_applied(self, app, name):\\n\"\n    \"        \\\"\\\"\\\"Record that a migration was applied.\\\"\\\"\\\"\\n\"\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        self.ensure_schema()\\n\"\n    \"        self.migration_qs.create(app=app, name=name)\\n\"\n)\n\ns = s.replace(\n    \"    def record_unapplied(self, app, name):\\n        \\\"\\\"\\\"Record that a migration was unapplied.\\\"\\\"\\\"\\n        self.ensure_schema()\\n        self.migration_qs.filter(app=app, name=name).delete()\\n\",\n    \"    def record_unapplied(self, app, name):\\n\"\n    \"        \\\"\\\"\\\"Record that a migration was unapplied.\\\"\\\"\\\"\\n\"\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        self.ensure_schema()\\n\"\n    \"        self.migration_qs.filter(app=app, name=name).delete()\\n\"\n)\n\ns = s.replace(\n    \"    def flush(self):\\n        \\\"\\\"\\\"Delete all migration records. Useful for testing migrations.\\\"\\\"\\\"\\n        self.migration_qs.all().delete()\\n\",\n    \"    def flush(self):\\n\"\n    \"        \\\"\\\"\\\"Delete all migration records. Useful for testing migrations.\\\"\\\"\\\"\\n\"\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        self.migration_qs.all().delete()\\n\"\n)\n\npath.write_text(s)\nPY\n```",
+      "timestamp": 1765478923.7941368,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfzJxe2MmGAmrpfCSLdOoNnaGms9",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The recorder currently always creates/uses the django_migrations table, even on connections where routers disallow migrations. That causes unwanted table creation on non-default DBs in multi-DB setups. I\u2019ll update MigrationRecorder to consult the global DB router (router.allow_migrate_model) for its own Migration model and, when migrations aren\u2019t allowed on that connection, make ensure_schema/record_* /applied_migrations/flush no-ops (or return empty), preventing table creation and queries.\nTHOUGHT: The recorder currently always creates/uses the django_migrations table, even on connections where routers disallow migrations. That causes unwanted table creation on non-default DBs in multi-DB setups. I\u2019ll update MigrationRecorder to consult the global DB router (router.allow_migrate_model) for its own Migration model and, when migrations aren\u2019t allowed on that connection, make ensure_schema/record_* /applied_migrations/flush no-ops (or return empty), preventing table creation and queries.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\n\npath = Path(\"django/db/migrations/recorder.py\")\ns = path.read_text()\n\n# 1) Import router.\ns = s.replace(\n    \"from django.db import DatabaseError, models\\n\",\n    \"from django.db import DatabaseError, models, router\\n\",\n)\n\n# 2) Add helper method after __init__.\nmarker = \"    def __init__(self, connection):\\n        self.connection = connection\\n\"\nif marker in s and \"def _migrations_allowed\" not in s:\n    s = s.replace(\n        marker,\n        marker\n        + \"\\n\"\n        + \"    def _migrations_allowed(self):\\n\"\n        + \"        \\\"\\\"\\\"Return True if the migration recorder may write to this connection.\\\"\\\"\\\"\\n\"\n        + \"        return router.allow_migrate_model(self.connection.alias, self.Migration)\\n\"\n    )\n\n# 3) Guard ensure_schema/applied_migrations/record_applied/record_unapplied/flush.\ns = s.replace(\n    \"    def ensure_schema(self):\\n        \\\"\\\"\\\"Ensure the table exists and has the correct schema.\\\"\\\"\\\"\\n\",\n    \"    def ensure_schema(self):\\n\"\n    \"        \\\"\\\"\\\"Ensure the table exists and has the correct schema.\\n\\n\"\n    \"        If database routers disallow migrations on this connection, do\\n\"\n    \"        nothing. This prevents creating the django_migrations table on\\n\"\n    \"        databases that shouldn't receive any schema changes.\\n\"\n    \"        \\\"\\\"\\\"\\n\"\n)\n\ns = s.replace(\n    \"        # If the table's there, that's fine - we've never changed its schema\\n\",\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        # If the table's there, that's fine - we've never changed its schema\\n\"\n)\n\ns = s.replace(\n    \"        if self.has_table():\\n            return {(migration.app, migration.name): migration for migration in self.migration_qs}\\n\",\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return {}\\n\"\n    \"        if self.has_table():\\n\"\n    \"            return {(migration.app, migration.name): migration for migration in self.migration_qs}\\n\"\n)\n\ns = s.replace(\n    \"    def record_applied(self, app, name):\\n        \\\"\\\"\\\"Record that a migration was applied.\\\"\\\"\\\"\\n        self.ensure_schema()\\n        self.migration_qs.create(app=app, name=name)\\n\",\n    \"    def record_applied(self, app, name):\\n\"\n    \"        \\\"\\\"\\\"Record that a migration was applied.\\\"\\\"\\\"\\n\"\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        self.ensure_schema()\\n\"\n    \"        self.migration_qs.create(app=app, name=name)\\n\"\n)\n\ns = s.replace(\n    \"    def record_unapplied(self, app, name):\\n        \\\"\\\"\\\"Record that a migration was unapplied.\\\"\\\"\\\"\\n        self.ensure_schema()\\n        self.migration_qs.filter(app=app, name=name).delete()\\n\",\n    \"    def record_unapplied(self, app, name):\\n\"\n    \"        \\\"\\\"\\\"Record that a migration was unapplied.\\\"\\\"\\\"\\n\"\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        self.ensure_schema()\\n\"\n    \"        self.migration_qs.filter(app=app, name=name).delete()\\n\"\n)\n\ns = s.replace(\n    \"    def flush(self):\\n        \\\"\\\"\\\"Delete all migration records. Useful for testing migrations.\\\"\\\"\\\"\\n        self.migration_qs.all().delete()\\n\",\n    \"    def flush(self):\\n\"\n    \"        \\\"\\\"\\\"Delete all migration records. Useful for testing migrations.\\\"\\\"\\\"\\n\"\n    \"        if not self._migrations_allowed():\\n\"\n    \"            return\\n\"\n    \"        self.migration_qs.all().delete()\\n\"\n)\n\npath.write_text(s)\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478853,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7253,
+            "completion_tokens": 3547,
+            "total_tokens": 10800,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 2427,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.04667075
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765478924.5368302
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I\u2019ve applied code edits programmatically; now I need to inspect the updated recorder file to ensure the import and guards are correct, indentation is valid, and no unintended string replacements occurred. I\u2019ll print the file with line numbers.\n\n```bash\ncd /testbed && nl -ba django/db/migrations/recorder.py | sed -n '1,220p'\n```",
+      "timestamp": 1765478927.4026983,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg0Sjzb4RW6mqhyoiiMmHXOpHa0h",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I\u2019ve applied code edits programmatically; now I need to inspect the updated recorder file to ensure the import and guards are correct, indentation is valid, and no unintended string replacements occurred. I\u2019ll print the file with line numbers.\n\n```bash\ncd /testbed && nl -ba django/db/migrations/recorder.py | sed -n '1,220p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478924,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 8382,
+            "completion_tokens": 83,
+            "total_tokens": 8465,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0158305
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n     1\tfrom django.apps.registry import Apps\n     2\tfrom django.db import DatabaseError, models, router\n     3\tfrom django.utils.functional import classproperty\n     4\tfrom django.utils.timezone import now\n     5\t\n     6\tfrom .exceptions import MigrationSchemaMissing\n     7\t\n     8\t\n     9\tclass MigrationRecorder:\n    10\t    \"\"\"\n    11\t    Deal with storing migration records in the database.\n    12\t\n    13\t    Because this table is actually itself used for dealing with model\n    14\t    creation, it's the one thing we can't do normally via migrations.\n    15\t    We manually handle table creation/schema updating (using schema backend)\n    16\t    and then have a floating model to do queries with.\n    17\t\n    18\t    If a migration is unapplied its row is removed from the table. Having\n    19\t    a row in the table always means a migration is applied.\n    20\t    \"\"\"\n    21\t    _migration_class = None\n    22\t\n    23\t    @classproperty\n    24\t    def Migration(cls):\n    25\t        \"\"\"\n    26\t        Lazy load to avoid AppRegistryNotReady if installed apps import\n    27\t        MigrationRecorder.\n    28\t        \"\"\"\n    29\t        if cls._migration_class is None:\n    30\t            class Migration(models.Model):\n    31\t                app = models.CharField(max_length=255)\n    32\t                name = models.CharField(max_length=255)\n    33\t                applied = models.DateTimeField(default=now)\n    34\t\n    35\t                class Meta:\n    36\t                    apps = Apps()\n    37\t                    app_label = 'migrations'\n    38\t                    db_table = 'django_migrations'\n    39\t\n    40\t                def __str__(self):\n    41\t                    return 'Migration %s for %s' % (self.name, self.app)\n    42\t\n    43\t            cls._migration_class = Migration\n    44\t        return cls._migration_class\n    45\t\n    46\t    def __init__(self, connection):\n    47\t        self.connection = connection\n    48\t\n    49\t    def _migrations_allowed(self):\n    50\t        \"\"\"Return True if the migration recorder may write to this connection.\"\"\"\n    51\t        return router.allow_migrate_model(self.connection.alias, self.Migration)\n    52\t\n    53\t    @property\n    54\t    def migration_qs(self):\n    55\t        return self.Migration.objects.using(self.connection.alias)\n    56\t\n    57\t    def has_table(self):\n    58\t        \"\"\"Return True if the django_migrations table exists.\"\"\"\n    59\t        with self.connection.cursor() as cursor:\n    60\t            tables = self.connection.introspection.table_names(cursor)\n    61\t        return self.Migration._meta.db_table in tables\n    62\t\n    63\t    def ensure_schema(self):\n    64\t        \"\"\"Ensure the table exists and has the correct schema.\n    65\t\n    66\t        If database routers disallow migrations on this connection, do\n    67\t        nothing. This prevents creating the django_migrations table on\n    68\t        databases that shouldn't receive any schema changes.\n    69\t        \"\"\"\n    70\t        if not self._migrations_allowed():\n    71\t            return\n    72\t        # If the table's there, that's fine - we've never changed its schema\n    73\t        # in the codebase.\n    74\t        if self.has_table():\n    75\t            return\n    76\t        # Make the table\n    77\t        try:\n    78\t            with self.connection.schema_editor() as editor:\n    79\t                editor.create_model(self.Migration)\n    80\t        except DatabaseError as exc:\n    81\t            raise MigrationSchemaMissing(\"Unable to create the django_migrations table (%s)\" % exc)\n    82\t\n    83\t    def applied_migrations(self):\n    84\t        \"\"\"\n    85\t        Return a dict mapping (app_name, migration_name) to Migration instances\n    86\t        for all applied migrations.\n    87\t        \"\"\"\n    88\t        if not self._migrations_allowed():\n    89\t            return {}\n    90\t        if self.has_table():\n    91\t            return {(migration.app, migration.name): migration for migration in self.migration_qs}\n    92\t        else:\n    93\t            # If the django_migrations table doesn't exist, then no migrations\n    94\t            # are applied.\n    95\t            return {}\n    96\t\n    97\t    def record_applied(self, app, name):\n    98\t        \"\"\"Record that a migration was applied.\"\"\"\n    99\t        if not self._migrations_allowed():\n   100\t            return\n   101\t        self.ensure_schema()\n   102\t        self.migration_qs.create(app=app, name=name)\n   103\t\n   104\t    def record_unapplied(self, app, name):\n   105\t        \"\"\"Record that a migration was unapplied.\"\"\"\n   106\t        if not self._migrations_allowed():\n   107\t            return\n   108\t        self.ensure_schema()\n   109\t        self.migration_qs.filter(app=app, name=name).delete()\n   110\t\n   111\t    def flush(self):\n   112\t        \"\"\"Delete all migration records. Useful for testing migrations.\"\"\"\n   113\t        if not self._migrations_allowed():\n   114\t            return\n   115\t        self.migration_qs.all().delete()\n</output>",
+      "timestamp": 1765478927.8244834
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I should sanity-check that the modified source file is syntactically valid and imports resolve by compiling it (and ideally the whole django package) without touching tests. Running compileall is a quick way to catch syntax/indentation errors introduced by the edits.\n\n```bash\ncd /testbed && python -m compileall -q django/db/migrations/recorder.py\n```",
+      "timestamp": 1765478954.4860463,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg0Wni6ZVshssCD9FLAxldrXyXsK",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I should sanity-check that the modified source file is syntactically valid and imports resolve by compiling it (and ideally the whole django package) without touching tests. Running compileall is a quick way to catch syntax/indentation errors introduced by the edits.\n\n```bash\ncd /testbed && python -m compileall -q django/db/migrations/recorder.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478928,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 9666,
+            "completion_tokens": 1322,
+            "total_tokens": 10988,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1233,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0341775
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765478955.2325196
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: To verify the fix matches the PR description, I\u2019ll run a minimal Django setup in-process with two SQLite connections and a router that only allows migrations on \u201cdefault\u201d. Then I\u2019ll call MigrationRecorder.ensure_schema() on both connections and confirm the django_migrations table exists only on default and not on the other DB.\n\n```bash\ncd /testbed && python - <<'PY'\nimport os\nfrom django.conf import settings\n\nBASE = \"/testbed/.tmp_mr\"\nos.makedirs(BASE, exist_ok=True)\ndefault_db = os.path.join(BASE, \"default.sqlite3\")\nother_db = os.path.join(BASE, \"other.sqlite3\")\nfor p in (default_db, other_db):\n    try:\n        os.remove(p)\n    except FileNotFoundError:\n        pass\n\nclass Router:\n    def allow_migrate(self, db, app_label, **hints):\n        return db == \"default\"\n\nsettings.configure(\n    SECRET_KEY=\"x\",\n    INSTALLED_APPS=[],\n    DATABASES={\n        \"default\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": default_db},\n        \"other\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": other_db},\n    },\n    DATABASE_ROUTERS=[__name__ + \".Router\"],\n    USE_TZ=True,\n)\n\nimport django\ndjango.setup()\n\nfrom django.db import connections\nfrom django.db.migrations.recorder import MigrationRecorder\n\ndef table_exists(alias):\n    conn = connections[alias]\n    with conn.cursor() as cursor:\n        return \"django_migrations\" in conn.introspection.table_names(cursor)\n\nMigrationRecorder(connections[\"default\"]).ensure_schema()\nMigrationRecorder(connections[\"other\"]).ensure_schema()\n\nprint(\"default has table:\", table_exists(\"default\"))\nprint(\"other has table:\", table_exists(\"other\"))\nPY\n```",
+      "timestamp": 1765478962.4362795,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg0xj0hGowWrvYonHpc5i4bkXEei",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: To verify the fix matches the PR description, I\u2019ll run a minimal Django setup in-process with two SQLite connections and a router that only allows migrations on \u201cdefault\u201d. Then I\u2019ll call MigrationRecorder.ensure_schema() on both connections and confirm the django_migrations table exists only on default and not on the other DB.\n\n```bash\ncd /testbed && python - <<'PY'\nimport os\nfrom django.conf import settings\n\nBASE = \"/testbed/.tmp_mr\"\nos.makedirs(BASE, exist_ok=True)\ndefault_db = os.path.join(BASE, \"default.sqlite3\")\nother_db = os.path.join(BASE, \"other.sqlite3\")\nfor p in (default_db, other_db):\n    try:\n        os.remove(p)\n    except FileNotFoundError:\n        pass\n\nclass Router:\n    def allow_migrate(self, db, app_label, **hints):\n        return db == \"default\"\n\nsettings.configure(\n    SECRET_KEY=\"x\",\n    INSTALLED_APPS=[],\n    DATABASES={\n        \"default\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": default_db},\n        \"other\": {\"ENGINE\": \"django.db.backends.sqlite3\", \"NAME\": other_db},\n    },\n    DATABASE_ROUTERS=[__name__ + \".Router\"],\n    USE_TZ=True,\n)\n\nimport django\ndjango.setup()\n\nfrom django.db import connections\nfrom django.db.migrations.recorder import MigrationRecorder\n\ndef table_exists(alias):\n    conn = connections[alias]\n    with conn.cursor() as cursor:\n        return \"django_migrations\" in conn.introspection.table_names(cursor)\n\nMigrationRecorder(connections[\"default\"]).ensure_schema()\nMigrationRecorder(connections[\"other\"]).ensure_schema()\n\nprint(\"default has table:\", table_exists(\"default\"))\nprint(\"other has table:\", table_exists(\"other\"))\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478955,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 9771,
+            "completion_tokens": 508,
+            "total_tokens": 10279,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 127,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 4864
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01121645
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndefault has table: True\nother has table: False\n</output>",
+      "timestamp": 1765478973.4275167
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The fix is implemented and validated with a minimal multi-DB reproduction: the migration recorder now consults database routers and won\u2019t create/query/write the django_migrations table on connections where migrations are disallowed. Next I\u2019ll stage and show the resulting diff for submission.\n\n```bash\ncd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```",
+      "timestamp": 1765478986.162705,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg1FQoXQbnX00yeo6ypAHpJyFAl5",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The fix is implemented and validated with a minimal multi-DB reproduction: the migration recorder now consults database routers and won\u2019t create/query/write the django_migrations table on connections where migrations are disallowed. Next I\u2019ll stage and show the resulting diff for submission.\n\n```bash\ncd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478973,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 10180,
+            "completion_tokens": 739,
+            "total_tokens": 10919,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 645,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.026845
+      }
+    },
+    {
+      "role": "user",
+      "content": "The last command <command>cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached</command> timed out and has been killed.\nThe output of the command was:\n <output>\nCOMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n\n</output>\nPlease try another command and make sure to avoid those requiring interactive input.",
+      "timestamp": 1765479046.239137
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The timeout likely came from staging/diffing the entire repo. I\u2019ll stage only the modified source file and show the cached diff just for that file to keep the command fast and non-interactive.\n\n```bash\ncd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/db/migrations/recorder.py && git diff --cached -- django/db/migrations/recorder.py\n```",
+      "timestamp": 1765479049.700439,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2QN3tO5sxPmOltUt05fJSkBx7n",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The timeout likely came from staging/diffing the entire repo. I\u2019ll stage only the modified source file and show the cached diff just for that file to keep the command fast and non-interactive.\n\n```bash\ncd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/db/migrations/recorder.py && git diff --cached -- django/db/migrations/recorder.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479046,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 10350,
+            "completion_tokens": 170,
+            "total_tokens": 10520,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 74,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 6784
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0084637
+      }
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/migrations/recorder.py b/django/db/migrations/recorder.py\nindex 1a37c6b7d0..9a56d92189 100644\n--- a/django/db/migrations/recorder.py\n+++ b/django/db/migrations/recorder.py\n@@ -1,5 +1,5 @@\n from django.apps.registry import Apps\n-from django.db import DatabaseError, models\n+from django.db import DatabaseError, models, router\n from django.utils.functional import classproperty\n from django.utils.timezone import now\n \n@@ -46,6 +46,10 @@ class MigrationRecorder:\n     def __init__(self, connection):\n         self.connection = connection\n \n+    def _migrations_allowed(self):\n+        \"\"\"Return True if the migration recorder may write to this connection.\"\"\"\n+        return router.allow_migrate_model(self.connection.alias, self.Migration)\n+\n     @property\n     def migration_qs(self):\n         return self.Migration.objects.using(self.connection.alias)\n@@ -57,7 +61,14 @@ class MigrationRecorder:\n         return self.Migration._meta.db_table in tables\n \n     def ensure_schema(self):\n-        \"\"\"Ensure the table exists and has the correct schema.\"\"\"\n+        \"\"\"Ensure the table exists and has the correct schema.\n+\n+        If database routers disallow migrations on this connection, do\n+        nothing. This prevents creating the django_migrations table on\n+        databases that shouldn't receive any schema changes.\n+        \"\"\"\n+        if not self._migrations_allowed():\n+            return\n         # If the table's there, that's fine - we've never changed its schema\n         # in the codebase.\n         if self.has_table():\n@@ -74,6 +85,8 @@ class MigrationRecorder:\n         Return a dict mapping (app_name, migration_name) to Migration instances\n         for all applied migrations.\n         \"\"\"\n+        if not self._migrations_allowed():\n+            return {}\n         if self.has_table():\n             return {(migration.app, migration.name): migration for migration in self.migration_qs}\n         else:\n@@ -83,14 +96,20 @@ class MigrationRecorder:\n \n     def record_applied(self, app, name):\n         \"\"\"Record that a migration was applied.\"\"\"\n+        if not self._migrations_allowed():\n+            return\n         self.ensure_schema()\n         self.migration_qs.create(app=app, name=name)\n \n     def record_unapplied(self, app, name):\n         \"\"\"Record that a migration was unapplied.\"\"\"\n+        if not self._migrations_allowed():\n+            return\n         self.ensure_schema()\n         self.migration_qs.filter(app=app, name=name).delete()\n \n     def flush(self):\n         \"\"\"Delete all migration records. Useful for testing migrations.\"\"\"\n+        if not self._migrations_allowed():\n+            return\n         self.migration_qs.all().delete()\n",
+      "timestamp": 1765479050.156977
+    }
+  ],
+  "trajectory_format": "mini-swe-agent-1",
+  "instance_id": "django__django-15252"
+}

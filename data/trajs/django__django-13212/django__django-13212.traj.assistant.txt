@@ -1,0 +1,349 @@
+THOUGHT: I need to locate where validators and ValidationError are implemented/used in this codebase so I can adjust built-in validators to pass the failing value into ValidationError (enabling %(value)s in messages). First I’ll inspect the repository structure to find the relevant module(s).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The PR is about built-in validators passing the input value into ValidationError so custom messages can use a %(value)s placeholder. In Django this is typically handled in django/core/validators.py. Next I’ll inspect that module to see how built-in validators currently raise ValidationError and where to inject params={"value": value} (or merge into existing params).
+
+```bash
+cd /testbed && sed -n '1,220p' django/core/validators.py
+```
+
+THOUGHT: I’ve seen several ValidationError raises without including params/value. I need to scan the rest of django/core/validators.py to identify all built-in validators and the specific raise sites that should include params={'value': value} (or merge). Next I’ll view the remainder of the file.
+
+```bash
+cd /testbed && sed -n '220,520p' django/core/validators.py
+```
+
+THOUGHT: To implement this consistently, I need an inventory of every place built-in validators raise ValidationError without including the offending input. I’ll grep within django/core/validators.py for all `raise ValidationError` sites so I can update them to pass params including `value`.
+
+```bash
+cd /testbed && rg -n "raise ValidationError" django/core/validators.py
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use grep to list all `raise ValidationError` occurrences in the validators module. This will guide the changes needed to include `params={'value': value}` (or merge with existing params) everywhere appropriate.
+
+```bash
+cd /testbed && grep -n "raise ValidationError" -n django/core/validators.py
+```
+
+THOUGHT: I need to see the exact code around each `raise ValidationError(...)` in validators.py so I can update them to include `params={'value': value}` (and merge with any existing params) without breaking behavior. I’ll print the file with line numbers around the early validator classes where most raises occur.
+
+```bash
+cd /testbed && nl -ba django/core/validators.py | sed -n '35,170p'
+```
+
+THOUGHT: There are more `raise ValidationError` sites later in the file (DecimalValidator, FileExtensionValidator, etc.). I need to view the remaining section with line numbers to see exact contexts for the remaining raises so I can correctly merge `params={'value': value}` with existing params.
+
+```bash
+cd /testbed && nl -ba django/core/validators.py | sed -n '170,620p'
+```
+
+THOUGHT: I now know all the `raise ValidationError(...)` call sites in `django/core/validators.py` that need to include the provided input value via `params={'value': value}` (merging with any existing params). Before editing, I’ll inspect the exact current code around the later raises (DecimalValidator, FileExtensionValidator, ProhibitNullCharactersValidator) so replacements are precise and don’t introduce syntax/style issues.
+
+```bash
+cd /testbed && nl -ba django/core/validators.py | sed -n '400,575p'
+```
+
+THOUGHT: Now I should implement the core change: ensure every built-in validator in `django/core/validators.py` includes the provided input in `ValidationError.params` under the key `value`, merging with any existing params. I’ll make targeted edits programmatically (non-interactive) using a small Python script that rewrites the specific raise sites conservatively to avoid breaking formatting or logic.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/core/validators.py")
+src = path.read_text()
+
+repls = {
+    # RegexValidator
+    "raise ValidationError(self.message, code=self.code)":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})",
+
+    # URLValidator (initial type/scheme checks and other direct raises)
+    "raise ValidationError(self.message, code=self.code, params={'value': value})":  # no-op guard if already replaced
+        "raise ValidationError(self.message, code=self.code, params={'value': value})",
+    "raise ValidationError(self.message, code=self.code)\n        # Check if the scheme is valid.":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n        # Check if the scheme is valid.",
+    "raise ValidationError(self.message, code=self.code)\n\n        # Then check full URL":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n\n        # Then check full URL",
+    "raise ValidationError(self.message, code=self.code)\n                try:":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n                try:",
+    "raise ValidationError(self.message, code=self.code)\n\n        # The maximum length of a full host name is 253 characters per RFC 1034":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n\n        # The maximum length of a full host name is 253 characters per RFC 1034",
+
+    # EmailValidator
+    "raise ValidationError(self.message, code=self.code)\n\n        user_part, domain_part = value.rsplit('@', 1)":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n\n        user_part, domain_part = value.rsplit('@', 1)",
+    "raise ValidationError(self.message, code=self.code)\n\n        if (domain_part not in self.domain_allowlist and":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n\n        if (domain_part not in self.domain_allowlist and",
+    "raise ValidationError(self.message, code=self.code)\n\n    def validate_domain_part":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n\n    def validate_domain_part",
+
+    # IP validators
+    "raise ValidationError(_('Enter a valid IPv4 address.'), code='invalid')":
+        "raise ValidationError(_('Enter a valid IPv4 address.'), code='invalid', params={'value': value})",
+    "raise ValidationError(_('Enter a valid IPv6 address.'), code='invalid')":
+        "raise ValidationError(_('Enter a valid IPv6 address.'), code='invalid', params={'value': value})",
+    "raise ValidationError(_('Enter a valid IPv4 or IPv6 address.'), code='invalid')":
+        "raise ValidationError(_('Enter a valid IPv4 or IPv6 address.'), code='invalid', params={'value': value})",
+
+    # DecimalValidator invalid
+    "raise ValidationError(self.messages['invalid'])":
+        "raise ValidationError(self.messages['invalid'], params={'value': value})",
+
+    # DecimalValidator params merges
+    "params={'max': self.max_digits},":
+        "params={'max': self.max_digits, 'value': value},",
+    "params={'max': self.decimal_places},":
+        "params={'max': self.decimal_places, 'value': value},",
+    "params={'max': (self.max_digits - self.decimal_places)},":
+        "params={'max': (self.max_digits - self.decimal_places), 'value': value},",
+
+    # FileExtensionValidator params merge
+    "'allowed_extensions': ', '.join(self.allowed_extensions)\n                }":
+        "'allowed_extensions': ', '.join(self.allowed_extensions),\n                    'value': value,\n                }",
+
+    # ProhibitNullCharactersValidator
+    "raise ValidationError(self.message, code=self.code)\n\n    def __eq__(self, other):":
+        "raise ValidationError(self.message, code=self.code, params={'value': value})\n\n    def __eq__(self, other):",
+}
+
+new = src
+for old, newfrag in repls.items():
+    if old in new:
+        new = new.replace(old, newfrag)
+
+# URLValidator: ensure errors during second-stage IDN regex validation carry original input value.
+needle = "url = urlunsplit((scheme, netloc, path, query, fragment))\n                super().__call__(url)"
+if needle in new:
+    new = new.replace(
+        needle,
+        "url = urlunsplit((scheme, netloc, path, query, fragment))\n                try:\n                    super().__call__(url)\n                except ValidationError:\n                    raise ValidationError(self.message, code=self.code, params={'value': value})"
+    )
+
+# URLValidator: IPv6 validation failure should include original value.
+new = new.replace(
+    "except ValidationError:\n                    raise ValidationError(self.message, code=self.code)",
+    "except ValidationError:\n                    raise ValidationError(self.message, code=self.code, params={'value': value})",
+)
+
+# URLValidator: ValueError when parsing should include params value too.
+new = new.replace(
+    "except ValueError:  # for example, \"Invalid IPv6 URL\"\n                    raise ValidationError(self.message, code=self.code)",
+    "except ValueError:  # for example, \"Invalid IPv6 URL\"\n                    raise ValidationError(self.message, code=self.code, params={'value': value})",
+)
+
+path.write_text(new)
+PY
+```
+
+THOUGHT: The previous edit script failed because Python tried to read the file as ASCII (this repo has Unicode quotes). I’ll rerun a safer UTF‑8 based rewrite: (1) globally add `params={'value': value}` to the common `raise ValidationError(self.message, code=self.code)` pattern in this module, (2) add/merge `value` into params for other validators (IP/Decimal/FileExtension), and (3) fix the URLValidator IDN retry path so errors from the punycoded URL still report the *original* provided value.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/core/validators.py")
+src = path.read_text(encoding="utf-8")
+new = src
+
+# 1) Common pattern used by several validators (RegexValidator, URLValidator, EmailValidator, ProhibitNullCharactersValidator)
+new = new.replace(
+    "raise ValidationError(self.message, code=self.code)",
+    "raise ValidationError(self.message, code=self.code, params={'value': value})",
+)
+
+# 2) IP address validators.
+new = new.replace(
+    "raise ValidationError(_('Enter a valid IPv4 address.'), code='invalid')",
+    "raise ValidationError(_('Enter a valid IPv4 address.'), code='invalid', params={'value': value})",
+)
+new = new.replace(
+    "raise ValidationError(_('Enter a valid IPv6 address.'), code='invalid')",
+    "raise ValidationError(_('Enter a valid IPv6 address.'), code='invalid', params={'value': value})",
+)
+new = new.replace(
+    "raise ValidationError(_('Enter a valid IPv4 or IPv6 address.'), code='invalid')",
+    "raise ValidationError(_('Enter a valid IPv4 or IPv6 address.'), code='invalid', params={'value': value})",
+)
+
+# 3) DecimalValidator should include provided value in all its errors.
+new = new.replace(
+    "raise ValidationError(self.messages['invalid'])",
+    "raise ValidationError(self.messages['invalid'], params={'value': value})",
+)
+new = new.replace(
+    "params={'max': self.max_digits},",
+    "params={'max': self.max_digits, 'value': value},",
+)
+new = new.replace(
+    "params={'max': self.decimal_places},",
+    "params={'max': self.decimal_places, 'value': value},",
+)
+new = new.replace(
+    "params={'max': (self.max_digits - self.decimal_places)},",
+    "params={'max': (self.max_digits - self.decimal_places), 'value': value},",
+)
+
+# 4) FileExtensionValidator params should include provided value.
+fileext_old = """params={
+                    'extension': extension,
+                    'allowed_extensions': ', '.join(self.allowed_extensions)
+                }"""
+fileext_new = """params={
+                    'extension': extension,
+                    'allowed_extensions': ', '.join(self.allowed_extensions),
+                    'value': value,
+                }"""
+new = new.replace(fileext_old, fileext_new)
+
+# 5) URLValidator: the IDN retry validates a transformed URL; ensure errors still reference the original provided value.
+needle = "url = urlunsplit((scheme, netloc, path, query, fragment))\n                super().__call__(url)"
+replacement = (
+    "url = urlunsplit((scheme, netloc, path, query, fragment))\n"
+    "                try:\n"
+    "                    super().__call__(url)\n"
+    "                except ValidationError:\n"
+    "                    raise ValidationError(self.message, code=self.code, params={'value': value})"
+)
+new = new.replace(needle, replacement)
+
+if new == src:
+    raise SystemExit("No changes made; expected at least one replacement.")
+
+path.write_text(new, encoding="utf-8")
+PY
+```
+
+THOUGHT: I need to verify the edits are correct and didn’t accidentally over-replace in contexts where `value` isn’t in scope or where different params are required. I’ll inspect the modified sections (RegexValidator, URLValidator, EmailValidator, IP validators, DecimalValidator, FileExtensionValidator, ProhibitNullCharactersValidator) with line numbers.
+
+```bash
+cd /testbed && nl -ba django/core/validators.py | sed -n '35,175p'
+```
+
+THOUGHT: The early changes look correct. Next I must confirm EmailValidator and the lower validators (IP/Decimal/FileExtension/ProhibitNullCharacters) now include params={'value': value} and that no replacement broke formatting/indentation. I’ll inspect the next relevant ranges with line numbers.
+
+```bash
+cd /testbed && nl -ba django/core/validators.py | sed -n '200,330p'
+```
+
+THOUGHT: Email and IP validators now include params with value. Next I’ll check the rest (BaseValidator already has value; DecimalValidator and FileExtensionValidator should merge value; ProhibitNullCharactersValidator should pass value). I’ll view those sections with line numbers to ensure correctness and no syntax issues.
+
+```bash
+cd /testbed && nl -ba django/core/validators.py | sed -n '360,565p'
+```
+
+THOUGHT: I’ve updated `django/core/validators.py`, but Django has additional built-in validators elsewhere (e.g., contrib apps). To make this change general and consistent, I should find other non-test validator implementations that raise `ValidationError` without passing the provided `value` in `params`, so they can also support a `%(value)s` placeholder.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=tests --exclude-dir=.git "raise ValidationError" django | head -n 80
+```
+
+THOUGHT: The grep shows other validator-like modules that raise ValidationError without including the provided input. To align “built-in validators” across Django, I should inspect the non-test validator modules starting with `django/utils/ipv6.py` and `django/contrib/postgres/validators.py` to see where to add `params={'value': value}` (or merge) safely.
+
+```bash
+cd /testbed && nl -ba django/utils/ipv6.py | sed -n '1,120p'
+```
+
+THOUGHT: `clean_ipv6_address()` is a built-in validation helper that raises ValidationError without including the provided input; adding `params={'value': ip_str}` will align with the goal and enables `%(value)s` in overridden messages. Next I’ll patch this raise site in-place with a small Python edit to keep changes minimal and consistent.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/utils/ipv6.py")
+src = path.read_text(encoding="utf-8")
+old = "raise ValidationError(error_message, code='invalid')"
+new = "raise ValidationError(error_message, code='invalid', params={'value': ip_str})"
+if old not in src:
+    raise SystemExit("Target text not found")
+path.write_text(src.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: Next I’ll update other built-in validator modules. `django/contrib/postgres/validators.py` likely contains validators that raise ValidationError with params but might omit the original value. I’ll inspect that file to determine the safest minimal changes.
+
+```bash
+cd /testbed && nl -ba django/contrib/postgres/validators.py | sed -n '1,220p'
+```
+
+THOUGHT: In `django/contrib/postgres/validators.py`, `KeysValidator` raises ValidationError with params that include only `'keys'`. To support `%(value)s` in overridden messages, it should also include the provided `value` in params. I’ll update both raise sites to add `'value': value` while preserving existing params.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/postgres/validators.py")
+src = path.read_text(encoding="utf-8")
+
+src2 = src.replace(
+    "params={'keys': ', '.join(missing_keys)},",
+    "params={'keys': ', '.join(missing_keys), 'value': value},",
+).replace(
+    "params={'keys': ', '.join(extra_keys)},",
+    "params={'keys': ', '.join(extra_keys), 'value': value},",
+)
+
+if src2 == src:
+    raise SystemExit("No changes made; expected to update KeysValidator params.")
+path.write_text(src2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I should sanity-check the behavioral change by running a small Python snippet that overrides a built-in validator message with a %(value)s placeholder and confirms the resulting ValidationError can interpolate it (i.e., it has params['value']). I’ll run a short script importing the modified validators.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.core.validators import EmailValidator, URLValidator
+from django.core.exceptions import ValidationError
+
+v = EmailValidator(message='"%(value)s" is not a valid email.')
+try:
+    v("not-an-email")
+except ValidationError as e:
+    print("email message:", e.messages[0])
+    print("email params:", e.params)
+
+u = URLValidator(message='"%(value)s" is not a valid URL.')
+try:
+    u("http://☃.com")  # IDN path triggers punycode branch in some cases
+except ValidationError as e:
+    print("url message:", e.messages[0])
+    print("url params:", e.params)
+PY
+```
+
+THOUGHT: The EmailValidator now correctly interpolates %(value)s. I still need to confirm URLValidator raises include params['value'] in a straightforward failing case (e.g., missing/invalid scheme). I’ll run a minimal script that triggers the scheme check and prints the resulting message and params.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.core.validators import URLValidator
+from django.core.exceptions import ValidationError
+
+u = URLValidator(message='"%(value)s" is not a valid URL.')
+try:
+    u("notaurl")
+except ValidationError as e:
+    print("url message:", e.messages[0])
+    print("url params:", e.params)
+PY
+```
+
+THOUGHT: Before submitting, I should ensure the modified source files are syntactically valid across the repo. Running Python’s bytecode compilation on the touched modules is a quick non-test sanity check.
+
+```bash
+cd /testbed && python -m py_compile django/core/validators.py django/utils/ipv6.py django/contrib/postgres/validators.py
+```
+
+THOUGHT: I’ll review the git diff to ensure changes are limited to non-test source files and match the intended behavior (validators include provided value in ValidationError params). Then I’ll stage and submit.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff matches the requirement: built-in validators now attach the provided input value under `params['value']`. I’ll stage all changes and output the final cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

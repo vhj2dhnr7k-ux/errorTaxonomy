@@ -1,0 +1,210 @@
+THOUGHT: I need to inspect the repository to locate the relevant Django schema/migration code that handles dropping `unique_together` constraints, so I can understand where it incorrectly assumes only one unique constraint exists on the column.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command used non-ASCII flags due to a copy/encoding issue. I’ll rerun a standard `ls -la` in the working directory to inspect the repository layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django codebase. The failure likely occurs in the schema editor logic that deletes composed unique constraints (used for `unique_together`), which probably introspects constraint names for a column set and assumes exactly one match. I need to locate the code path that drops `unique_together`/unique constraints and see how it filters out primary keys vs. unique constraints.
+
+```bash
+cd /testbed && rg -n "_delete_composed_index|unique_together|constraint_names\(|_constraint_names" django/db/backends | head -n 50
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to find where Django deletes composed unique constraints/`unique_together`, especially looking for `constraint_names()` and `_delete_composed_index()` which are common in the schema editor.
+
+```bash
+cd /testbed && grep -RIn --line-number "unique_together\|_delete_composed_index\|constraint_names(" django/db/backends | head -n 80
+```
+
+THOUGHT: The bug likely lives in `BaseDatabaseSchemaEditor._delete_composed_index()` and/or `_constraint_names()` where Django collects constraints matching a set of columns and expects a single result. I need to read the implementation around those functions to see why a `unique_together` on a primary key column yields two “unique” constraints (PK + unique index) and causes the drop migration to fail.
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/schema.py | sed -n '520,620p'
+```
+
+THOUGHT: The failure arises because `_delete_composed_index()` calls `_constraint_names(..., unique=True)` for `unique_together` removal, and that likely returns both the primary key constraint and the unique constraint created by `unique_together` when the columns are just `id`. I need to inspect `_constraint_names()` to see how it treats primary keys vs. unique constraints, and then adjust the logic so dropping a `unique_together` never targets the primary key (i.e., exclude primary key constraints when deleting a unique constraint).
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/schema.py | sed -n '1600,1735p'
+```
+
+THOUGHT: The error happens because `_delete_composed_index()` looks up constraints with `unique=True`, and on PostgreSQL the primary key constraint is also reported as `unique=True`. When `unique_together=('id',)` exists, introspection returns both the PK and the extra UNIQUE constraint, so Django finds 2 and raises. Fix: when deleting a composed UNIQUE constraint (e.g., from `unique_together`), explicitly exclude primary-key constraints by adding `primary_key=False` unless the caller already specified otherwise.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/base/schema.py")
+text = path.read_text(encoding="utf-8")
+
+needle = "        columns = [model._meta.get_field(field).column for field in fields]\n"
+insert = (
+    "        columns = [model._meta.get_field(field).column for field in fields]\n"
+    "        # A primary key constraint is also a unique constraint on most\n"
+    "        # backends (e.g. PostgreSQL reports primary keys as unique=True).\n"
+    "        # When removing a composed unique constraint (e.g. from\n"
+    "        # unique_together), don't match the primary key.\n"
+    "        constraint_kwargs = dict(constraint_kwargs)\n"
+    "        if constraint_kwargs.get(\"unique\") and constraint_kwargs.get(\"primary_key\") is None:\n"
+    "            constraint_kwargs[\"primary_key\"] = False\n"
+)
+
+if insert not in text:
+    if needle not in text:
+        raise SystemExit("Expected location not found; schema.py changed?")
+    text = text.replace(needle, insert, 1)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to verify the patch landed in the right place and that `_delete_composed_index()` still reads cleanly and uses the updated `constraint_kwargs` when calling `_constraint_names()`.
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/schema.py | sed -n '550,590p'
+```
+
+THOUGHT: The fix is correct but the new `if` line exceeds Django’s usual line-length/style. I’ll reformat that conditional using parentheses so it stays readable and consistent with the codebase without changing behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/base/schema.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+i = 0
+while i < len(lines):
+    line = lines[i]
+    if line.strip() == 'if constraint_kwargs.get("unique") and constraint_kwargs.get("primary_key") is None:':
+        indent = line[:len(line) - len(line.lstrip())]
+        out.append(
+            indent
+            + 'if (\n'
+            + indent
+            + '    constraint_kwargs.get("unique")\n'
+            + indent
+            + '    and constraint_kwargs.get("primary_key") is None\n'
+            + indent
+            + '):\n'
+        )
+        i += 1
+        continue
+    out.append(line)
+    i += 1
+
+path.write_text("".join(out), encoding="utf-8")
+PY
+```
+
+THOUGHT: Confirm the formatting change and ensure `_delete_composed_index()` remains syntactically correct.
+
+```bash
+cd /testbed && python -m compileall -q django/db/backends/base/schema.py && nl -ba django/db/backends/base/schema.py | sed -n '560,585p'
+```
+
+THOUGHT: The current fix handles the PK-vs-unique_together collision, but the PR title also mentions a “single field with its own unique=True constraint”. To see whether Django can/should disambiguate in that case too, I need to inspect how Django *names* unique constraints created for `unique_together` vs. `Field(unique=True)` by reading `_create_unique_sql()` and related helpers.
+
+```bash
+cd /testbed && grep -n "def _create_unique_sql" -n django/db/backends/base/schema.py && nl -ba django/db/backends/base/schema.py | sed -n '1320,1515p'
+```
+
+THOUGHT: I need to inspect `_unique_sql()` / `_create_unique_sql()` to understand naming and how single-column unique constraints are handled; this will inform whether there’s a second ambiguity (field `unique=True` vs `unique_together` on same single column) and whether our PK exclusion is sufficient or we should further disambiguate.
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/schema.py | sed -n '1509,1605p'
+```
+
+THOUGHT: Our current fix excludes the primary-key constraint when dropping a composed unique, but there’s still a general ambiguity when multiple non-PK unique constraints exist on the same single column (e.g., `unique_together=('field',)` plus `unique=True` on `field`). Django can disambiguate by preferring the deterministically generated name for the composed index/unique (the same naming scheme used when creating `unique_together`/`index_together`). I’ll update `_delete_composed_index()` to, when multiple matches are found, select the expected generated name (suffix `_uniq` or `_idx`) if present.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/backends/base/schema.py")
+s = path.read_text(encoding="utf-8")
+
+old = """\
+        constraint_names = self._constraint_names(
+            model,
+            columns,
+            exclude=meta_constraint_names | meta_index_names,
+            **constraint_kwargs,
+        )
+        if len(constraint_names) != 1:
+            raise ValueError(
+                "Found wrong number (%s) of constraints for %s(%s)"
+                % (
+                    len(constraint_names),
+                    model._meta.db_table,
+                    ", ".join(columns),
+                )
+            )
+        self.execute(self._delete_constraint_sql(sql, model, constraint_names[0]))
+"""
+
+new = """\
+        constraint_names = self._constraint_names(
+            model,
+            columns,
+            exclude=meta_constraint_names | meta_index_names,
+            **constraint_kwargs,
+        )
+        if len(constraint_names) != 1:
+            # If there's more than one matching constraint (e.g. a UNIQUE
+            # constraint from unique=True plus a UNIQUE constraint from
+            # unique_together on the same single column), prefer the constraint
+            # name generated for the composed constraint/index.
+            suffix = None
+            if constraint_kwargs.get("unique"):
+                suffix = "_uniq"
+            elif constraint_kwargs.get("index"):
+                suffix = "_idx"
+            if suffix:
+                expected_name = self._create_index_name(
+                    model._meta.db_table, columns, suffix=suffix
+                )
+                if expected_name in constraint_names:
+                    constraint_names = [expected_name]
+        if len(constraint_names) != 1:
+            raise ValueError(
+                "Found wrong number (%s) of constraints for %s(%s)"
+                % (
+                    len(constraint_names),
+                    model._meta.db_table,
+                    ", ".join(columns),
+                )
+            )
+        self.execute(self._delete_constraint_sql(sql, model, constraint_names[0]))
+"""
+
+if old not in s:
+    raise SystemExit("Expected block not found; refusing to patch.")
+path.write_text(s.replace(old, new, 1), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now verify the updated logic is in place and the file still compiles. I’ll also review the modified block for style and correctness.
+
+```bash
+cd /testbed && python -m compileall -q django/db/backends/base/schema.py && nl -ba django/db/backends/base/schema.py | sed -n '558,610p'
+```
+
+THOUGHT: I’ve implemented the fix in Django’s base schema editor so that when dropping a composed unique constraint (like `unique_together`), it won’t accidentally match the primary key (which PostgreSQL reports as `unique=True`), and if multiple matching unique constraints exist on a single column it prefers the deterministic auto-generated composed constraint name. Now I’ll stage and show the final diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command likely timed out due to generating a large diff output across the whole repository. Since we only changed one file, I’ll rerun the submission while restricting the cached diff to that file to keep output small and finish within the time limit.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached -- django/db/backends/base/schema.py
+```

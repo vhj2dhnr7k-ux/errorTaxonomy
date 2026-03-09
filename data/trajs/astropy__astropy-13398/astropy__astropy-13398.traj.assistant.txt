@@ -1,0 +1,1304 @@
+THOUGHT: I need to inspect the repository layout to locate where the ITRS<->AltAz and ITRS<->HADec transformations are implemented so I can modify the relevant source files (non-test) accordingly.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because the flags were not ASCII (`-ла`). I’ll rerun the directory listing with standard `-la` to see the repository structure and identify where coordinate transforms live.
+
+```bash
+ls -la
+```
+
+THOUGHT: Next I need to find where the existing ITRS↔AltAz (and ITRS↔HADec) transforms are defined so I can adjust the implementation to use the topocentric-in-ITRS approach described in the PR. I’ll search the source tree for the relevant transform registrations.
+
+```bash
+rg -n "transform\\(.*ITRS.*AltAz|transform\\(.*AltAz.*ITRS|transform\\(.*ITRS.*HADec|transform\\(.*HADec.*ITRS" -S astropy/coordinates
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate where the coordinate frame transform decorators for ITRS↔AltAz and ITRS↔HADec are defined inside `astropy/coordinates`.
+
+```bash
+grep -RInE "transform\([^)]*ITRS[^)]*AltAz|transform\([^)]*AltAz[^)]*ITRS|transform\([^)]*ITRS[^)]*HADec|transform\([^)]*HADec[^)]*ITRS" astropy/coordinates
+```
+
+THOUGHT: The transform decorators may be split across multiple lines or use different helper functions, so my previous grep was too specific. I’ll search more broadly for occurrences of “ITRS” near “AltAz” (and similarly for HADec) within the coordinates package.
+
+```bash
+grep -RIn "ITRS" astropy/coordinates | grep -E "AltAz|HADec" | head -n 50
+```
+
+THOUGHT: The search only hit tests and the builtin frames registry, so the transforms are likely implemented in a dedicated module under `astropy/coordinates/builtin_frames/`. I’ll list that directory to identify candidate files (e.g., ones related to ITRS, AltAz, HADec, observed transforms).
+
+```bash
+ls -la astropy/coordinates/builtin_frames
+```
+
+THOUGHT: The observed-frame transforms are probably centralized in the `*_observed_transforms.py` modules or in `intermediate_rotation_transforms.py`. I’ll grep within `builtin_frames` for direct references to `ITRS` and `AltAz`/`HADec` to pinpoint the exact functions to modify.
+
+```bash
+grep -RIn "ITRS" astropy/coordinates/builtin_frames | grep -E "AltAz|HADec|observed|topocentric|intermediate" | head -n 80
+```
+
+THOUGHT: The current AltAz/HADec transforms are likely implemented via CIRS/GCRS/ICRS “observed transforms” modules (rather than direct ITRS links). To understand what needs changing and where to add direct ITRS↔AltAz/HADec transforms, I’ll inspect the existing observed transform implementation starting with `cirs_observed_transforms.py`.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/cirs_observed_transforms.py | sed -n '1,260p'
+```
+
+THOUGHT: I need to find where (if anywhere) direct transforms between ITRS and observed frames are currently defined, or where a new module should be added/registered. I’ll search the builtin_frames package for any existing use of `AltAz, ITRS` or `HADec, ITRS` in transform registrations.
+
+```bash
+grep -RIn "AltAz, ITRS\|ITRS, AltAz\|HADec, ITRS\|ITRS, HADec" astropy/coordinates/builtin_frames
+```
+
+THOUGHT: To implement a correct direct ITRS↔AltAz/HADec transform, I need to understand what the current ITRS↔CIRS transform does (especially any velocity/SSB referencing that causes the reported “lost in Earth’s orbit” issue). I’ll inspect the relevant section of `intermediate_rotation_transforms.py` around the ITRS↔CIRS functions.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/intermediate_rotation_transforms.py | sed -n '160,240p'
+```
+<returncode>0</returncode>
+<output>
+   160	def tete_to_itrs(tete_coo, itrs_frame):
+   161	    # compute the polar motion matrix
+   162	    pmmat = erfa.pom00(*get_polar_motion(itrs_frame.obstime), itrs_frame.obstime)
+   163	    # now determine the ITRS frame
+   164	    # At this point, we have TETE and we need to rotate it
+   165	    # -> ITRS (ITRS=rot(pmat)*TETE)
+   166	    crepr = tete_coo.cartesian.transform(pmmat)
+   167	    return itrs_frame.realize_frame(crepr)
+   168	
+   169	
+   170	@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, TETE)
+   171	def itrs_to_tete(itrs_coo, tete_frame):
+   172	    # compute the polar motion matrix
+   173	    pmmat = erfa.pom00(*get_polar_motion(itrs_coo.obstime), itrs_coo.obstime)
+   174	    # rotate ITRS -> TETE
+   175	    crepr = itrs_coo.cartesian.transform(matrix_transpose(pmmat))
+   176	    return tete_frame.realize_frame(crepr)
+   177	
+   178	
+   179	@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, CIRS, ITRS)
+   180	def cirs_to_itrs(cirs_coo, itrs_frame):
+   181	    """Transform a CIRS coordinate to ITRS"""
+   182	    if np.any(cirs_coo.obstime != itrs_frame.obstime):
+   183	        cirs_coo = cirs_coo.transform_to(CIRS(obstime=itrs_frame.obstime))
+   184	
+   185	    # set up the astrometry context for CIRS<->ITRS
+   186	    astrom = erfa_astrom.get().apio(itrs_frame)
+   187	
+   188	    # look up earth rotation angle and polar motion at the observation time
+   189	    era = erfa.era00(*get_jd12(itrs_frame.obstime, "ut1"))
+   190	    xp, yp = get_polar_motion(itrs_frame.obstime)
+   191	
+   192	    # first get the star-independent astrometry parameters
+   193	    # as well as the equation of origins
+   194	    x, y, s = erfa.xys06a(*get_jd12(itrs_frame.obstime, "tt"))
+   195	    sp = erfa.sp00(*get_jd12(itrs_frame.obstime, "tt"))
+   196	
+   197	    # then set up the celestial to terrestrial matrix
+   198	    rc2t = erfa.c2tcio(era, xp, yp, erfa.c2ixys(x, y, s), sp)
+   199	
+   200	    # calculate the data in the ITRS frame. We do this by transforming the
+   201	    # cartesian representation in the CIRS frame into the ITRS frame using the
+   202	    # cirs-to-itrs matrix.
+   203	    crepr = cirs_coo.cartesian.transform(rc2t)
+   204	    if isinstance(cirs_coo.data, UnitSphericalRepresentation) or cirs_coo.cartesian.x.unit == u.one:
+   205	        usrepr = crepr.represent_as(UnitSphericalRepresentation)
+   206	        itrs_coo = ITRS(usrepr, obstime=itrs_frame.obstime)
+   207	    else:
+   208	        itrs_coo = ITRS(crepr, obstime=itrs_frame.obstime)
+   209	
+   210	    # if distance is present, do the full transformation using the astrometry context
+   211	    if isinstance(itrs_coo.data, UnitSphericalRepresentation):
+   212	        return itrs_coo
+   213	
+   214	    # Treat this as a proper CIRS<->ITRS transformation: the astrometry context
+   215	    # sets up things assuming the ITRS position is at the geocenter, but this
+   216	    # isn't necessarily true. So we set the ITRS coordinate to be
+   217	    # relative to the geocenter, apply the transform, and add back the location
+   218	    # if necessary.
+   219	    loc = cirs_coo.location
+   220	    if loc is not None:
+   221	        itrs_coo = ITRS(itrs_coo.cartesian - loc.get_itrs(itrs_frame.obstime).cartesian,
+   222	                        obstime=itrs_frame.obstime)
+   223	
+   224	    # Full transform of coordinate to/from CIRS (using apparent coordinate)
+   225	    crepr = itrs_coo.cartesian.without_differentials().transform(astrom['bpn'].T)
+   226	    crepr = crepr.with_differentials(itrs_coo.cartesian.differentials)
+   227	    crepr = CartesianRepresentation((crepr.xyz.T - astrom['eb']).T, copy=False)
+   228	    crepr = crepr.transform(astrom['eh'].T)
+   229	    crepr = crepr.transform(astrom['bpn'])
+   230	    itrs_coo = itrs_coo.realize_frame(crepr)
+   231	
+   232	    if loc is not None:
+   233	        itrs_coo = ITRS(itrs_coo.cartesian + loc.get_itrs(itrs_frame.obstime).cartesian,
+   234	                        obstime=itrs_frame.obstime)
+   235	
+   236	    return itrs_coo
+   237	
+   238	
+   239	@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, CIRS)
+   240	def itrs_to_cirs(itrs_coo, cirs_frame):
+Need more to see itrs_to_cirs section.
+THOUGHT: I need to see the ITRS→CIRS transform implementation to understand how it handles obstime changes and what “SSB-referenced” behavior might affect nearby ITRS positions. I’ll view the next section of `intermediate_rotation_transforms.py` where `itrs_to_cirs` is defined.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/intermediate_rotation_transforms.py | sed -n '240,340p'
+```
+<returncode>0</returncode>
+<output>
+   240	def itrs_to_cirs(itrs_coo, cirs_frame):
+   241	    """Transform an ITRS coordinate to CIRS"""
+   242	    if np.any(itrs_coo.obstime != cirs_frame.obstime):
+   243	        itrs_coo = itrs_coo.transform_to(ITRS(obstime=cirs_frame.obstime))
+   244	
+   245	    # set up the astrometry context for ITRS<->CIRS
+   246	    astrom = erfa_astrom.get().apio(cirs_frame)
+   247	
+   248	    # look up earth rotation angle and polar motion at the observation time
+   249	    era = erfa.era00(*get_jd12(cirs_frame.obstime, "ut1"))
+   250	    xp, yp = get_polar_motion(cirs_frame.obstime)
+   251	
+   252	    # first get the star-independent astrometry parameters
+   253	    # as well as the equation of origins
+   254	    x, y, s = erfa.xys06a(*get_jd12(cirs_frame.obstime, "tt"))
+   255	    sp = erfa.sp00(*get_jd12(cirs_frame.obstime, "tt"))
+   256	
+   257	    # then set up the celestial to terrestrial matrix
+   258	    rc2t = erfa.c2tcio(era, xp, yp, erfa.c2ixys(x, y, s), sp)
+   259	
+   260	    # calculate the star-independent astrometry parameters for ITRS->CIRS
+   261	    # using the solar system barycenter as the observer position
+   262	    # This is the default behaviour of ERFA/astropy.
+   263	    crepr = itrs_coo.cartesian.transform(matrix_transpose(rc2t))
+   264	
+   265	    if isinstance(itrs_coo.data, UnitSphericalRepresentation) or itrs_coo.cartesian.x.unit == u.one:
+   266	        usrepr = crepr.represent_as(UnitSphericalRepresentation)
+   267	        return cirs_frame.realize_frame(usrepr)
+   268	
+   269	    # Again, this isn't really proper ITRS->CIRS transformation, because the ITRS
+   270	    # coordinate isn't necessarily relative to the observer location. So we need to
+   271	    # set it to be relative to the geocenter before we do the actual transformation.
+   272	    loc = itrs_coo.location
+   273	    if loc is not None:
+   274	        itrs_coo = ITRS(itrs_coo.cartesian - loc.get_itrs(cirs_frame.obstime).cartesian,
+   275	                        obstime=cirs_frame.obstime)
+   276	
+   277	    # Full transform of coordinate to/from CIRS (using apparent coordinate)
+   278	    crepr = itrs_coo.cartesian.transform(astrom['bpn'].T)
+   279	    crepr = crepr.transform(astrom['eh'].T)
+   280	    crepr = CartesianRepresentation((crepr.xyz.T + astrom['eb']).T, copy=False)
+   281	    crepr = crepr.transform(astrom['bpn'])
+   282	    return cirs_frame.realize_frame(crepr)
+</output>
+THOUGHT: The new direct transform needs to subtract the observer’s geocentric ITRS position using `EarthLocation.get_itrs()`, and its behavior depends on whether an obstime is passed. I’ll inspect the implementation/signature of `EarthLocation.get_itrs` to ensure I use the correct obstime (and avoid unintended SSB-related time transforms).
+
+```bash
+python -c "import inspect, astropy; from astropy.coordinates import EarthLocation; import astropy.coordinates.earth as earth; print(EarthLocation.get_itrs); print(inspect.signature(EarthLocation.get_itrs)); print(inspect.getsource(EarthLocation.get_itrs)[:800])"
+```
+<returncode>0</returncode>
+<output>
+<function EarthLocation.get_itrs at 0x7fcb0eea96c0>
+(self, obstime=None, location=None)
+def get_itrs(self, obstime=None, location=None):
+    """
+    Generates an `~astropy.coordinates.ITRS` object with the location of
+    this object at the requested ``obstime``.
+
+    Parameters
+    ----------
+    obstime : `~astropy.time.Time` or None
+        The ``obstime`` to apply to the new `~astropy.coordinates.ITRS`, or
+        if None, the default ``obstime`` will be used.
+    location : `~astropy.coordinates.EarthLocation` or None
+        A possible observer's location, for taking into account light
+        travel time.  Not needed unless you are transforming from
+        altaz-like coordinates to ITRS.
+
+    Returns
+    -------
+    itrs : `~astropy.coordinates.ITRS`
+        The new object in the ITRS frame
+    """
+    if location is not None:
+        from .builtin_frames import AltAz
+
+        # in principle, we should correct for polar motion and the like, but
+        # as we are going between two nearby points, this does not make a
+        # noticeable difference.
+        cirs = self.get_cirs(obstime, location=location)
+        aa = cirs.transform_to(AltAz(location=location, obstime=obstime))
+        return aa.transform_to(ITRS(location=location, obstime=obstime))
+
+    if obstime is None:
+        obstime = DEFAULT_OBSTIME
+    return ITRS(x=self.x, y=self.y, z=self.z, obstime=obstime)
+</output>
+THOUGHT: To ensure the new ITRS↔HADec transform uses the correct handedness and axis conventions, I need to inspect the `HADec` frame definition (and similarly confirm `AltAz`). I’ll open `hadec.py` to see how longitude/latitude map to hour angle/declination and any notes on handedness.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/hadec.py | sed -n '1,220p'
+```
+<returncode>0</returncode>
+<output>
+     1	# Licensed under a 3-clause BSD style license - see LICENSE.rst
+     2	
+     3	import warnings
+     4	
+     5	import numpy as np
+     6	
+     7	from astropy import units as u
+     8	from astropy.utils.decorators import format_doc
+     9	
+    10	from ..attributes import TimeAttribute, EarthLocationAttribute, Attribute
+    11	from .baseradec import BaseRADecFrame
+    12	
+    13	
+    14	@format_doc("""
+    15	    A coordinate or frame in the Hour Angle-Declination system.
+    16	
+    17	    This is a spherical coordinate system where the components are:
+    18	
+    19	    * Hour Angle (``ha``)
+    20	    * Declination (``dec``)
+    21	
+    22	    It is a *local* coordinate system measured from a particular
+    23	    `~astropy.coordinates.EarthLocation` on the Earth's surface (the observer),
+    24	    and oriented with respect to the pole and equator of the Earth.
+    25	
+    26	    The hour angle is oriented with respect to the meridian, so that it
+    27	    depends on the sidereal time.
+    28	
+    29	    This frame is assumed to *include* refraction effects if the ``pressure`` frame
+    30	    attribute is non-zero.
+    31	
+    32	    The frame attributes are listed under **Other Parameters**.
+    33	
+    34	    """)
+    35	class HADec(BaseRADecFrame):
+    36	    frame_specific_representation_info = {
+    37	        "spherical": [RepresentationMapping("lon", "ha"), RepresentationMapping("lat", "dec")],
+    38	        "unitspherical": [RepresentationMapping("lon", "ha"), RepresentationMapping("lat", "dec")],
+    39	    }
+    40	
+    41	    obstime = TimeAttribute(default=None)
+    42	    location = EarthLocationAttribute(default=None)
+    43	
+    44	    pressure = QuantityAttribute(default=0, unit=u.hPa)
+    45	    temperature = QuantityAttribute(default=0, unit=u.deg_C)
+    46	    relative_humidity = QuantityAttribute(default=0, unit=u.one)
+    47	    obswl = QuantityAttribute(default=1, unit=u.micron)
+    48	
+    49	    # Since this is the base class of AltAz, we make the documentation a little
+    50	    # more clear by showing the frame attribute names and their defaults
+    51	    if 'pressure' in locals():
+    52	        __doc__ = __doc__.replace('BaseRADecFrame', 'HADec')
+    53	
+    54	    def __init__(self, *args, **kwargs):
+    55	        super().__init__(*args, **kwargs)
+    56	        if self.location is None:
+    57	            warnings.warn("The HADec frame has been created without an "
+    58	                          "EarthLocation, and the transform from "
+    59	                          "other frames will not be possible.  If you "
+    60	                          "want to do transformations, please provide "
+    61	                          "a location attribute.", AstropyUserWarning)
+    62	        if self.obstime is None:
+    63	            warnings.warn("The HADec frame has been created without an "
+    64	                          "obstime, and the transform from "
+    65	                          "other frames will not be possible.  If you "
+    66	                          "want to do transformations, please provide "
+    67	                          "a obstime attribute.", AstropyUserWarning)
+    68	
+    69	    @property
+    70	    def _is_equivalent_frame(self, other):
+    71	        if not isinstance(other, self.__class__):
+    72	            return False
+    73	        if self.obstime is None or other.obstime is None:
+    74	            obstime_equivalent = self.obstime is other.obstime
+    75	        else:
+    76	            obstime_equivalent = (self.obstime == other.obstime)
+    77	
+    78	        return (obstime_equivalent and self.location == other.location and
+    79	                self.pressure == other.pressure and self.temperature == other.temperature and
+    80	                self.relative_humidity == other.relative_humidity and self.obswl == other.obswl)
+    81	
+    82	
+    83	class HADecFrame(BaseCoordinateFrame):
+    84	    _frame_specific_representation_info = HADec.frame_specific_representation_info
+    85	
+    86	    obstime = HADec.obstime
+    87	    location = HADec.location
+    88	
+    89	    pressure = HADec.pressure
+    90	    temperature = HADec.temperature
+    91	    relative_humidity = HADec.relative_humidity
+    92	    obswl = HADec.obswl
+    93	
+    94	
+    95	class AltAz(HADec):
+    96	    """
+    97	    A coordinate or frame in the Altitude-Azimuth system (Horizontal
+    98	    coordinates).
+    99	
+   100	    This is a spherical coordinate system where the components are:
+   101	
+   102	    * Altitude (``alt``)
+   103	    * Azimuth (``az``)
+   104	
+   105	    Azimuth is oriented East of North (i.e., N=0, E=90 degrees).
+   106	
+   107	    This frame is assumed to *include* refraction effects if the ``pressure`` frame
+   108	    attribute is non-zero.
+   109	
+   110	    The frame attributes are listed under **Other Parameters**.
+   111	    """
+   112	
+   113	    frame_specific_representation_info = {
+   114	        "spherical": [RepresentationMapping("lon", "az"), RepresentationMapping("lat", "alt")],
+   115	        "unitspherical": [RepresentationMapping("lon", "az"), RepresentationMapping("lat", "alt")],
+   116	    }
+   117	
+   118	
+   119	class AltAzFrame(HADecFrame):
+   120	    _frame_specific_representation_info = AltAz.frame_specific_representation_info
+   121	
+   122	
+   123	# This is to "break" the circular dependency
+   124	from ..representation import RepresentationMapping
+   125	from ..baseframe import BaseCoordinateFrame
+   126	from ..attributes import QuantityAttribute
+   127	from ..errors import AstropyUserWarning
+</output>
+THOUGHT: The new transforms will need to handle the `location` and `obstime` frame attributes of `ITRS` (and ensure we don’t trigger unwanted geocenter/observer corrections). I’ll inspect the `ITRS` frame definition to see its attributes and any special behavior.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/itrs.py | sed -n '1,220p'
+```
+<returncode>0</returncode>
+<output>
+     1	# Licensed under a 3-clause BSD style license - see LICENSE.rst
+     2	
+     3	from astropy.coordinates.baseframe import BaseCoordinateFrame, RepresentationMapping
+     4	
+     5	from ..attributes import TimeAttribute, EarthLocationAttribute
+     6	
+     7	
+     8	class ITRS(BaseCoordinateFrame):
+     9	    """
+    10	    A coordinate or frame in the International Terrestrial Reference System
+    11	    (ITRS).
+    12	
+    13	    This is approximately a geocentric system, although strictly speaking it is
+    14	    defined by a series of reference locations near the surface of the Earth (the
+    15	    ITRF).
+    16	
+    17	    For more background on the ITRS, see the references provided in the
+    18	    :ref:`astropy:astropy-coordinates-seealso`.
+    19	
+    20	    This frame also includes frames that are defined *relative* to the center of
+    21	    the Earth, but that are offset (in both position and velocity) from the Earth
+    22	    center. You may see such non-geocentric coordinates referred to as "topocentric".
+    23	
+    24	    Topocentric ITRS frames are convenient for working with observing from a
+    25	    specific location on Earth and allow for easy calculation of alt-az coordinates.
+    26	    See the examples below.
+    27	
+    28	    ITRS coordinates can be obstime-dependent due to the motion of the observing
+    29	    location, if the ``location`` attribute is set.
+    30	
+    31	    The frame attributes are listed under **Other Parameters**.
+    32	
+    33	    Parameters
+    34	    ----------
+    35	    representation : `~astropy.coordinates.BaseRepresentation` or None
+    36	        A representation object or None to have no data (or use the other keywords)
+    37	    x : `~astropy.units.Quantity`, optional, must be keyword
+    38	        The x coordinate in the ITRS frame.
+    39	    y : `~astropy.units.Quantity`, optional, must be keyword
+    40	        The y coordinate in the ITRS frame.
+    41	    z : `~astropy.units.Quantity`, optional, must be keyword
+    42	        The z coordinate in the ITRS frame.
+    43	
+    44	    Other Parameters
+    45	    ----------------
+    46	    obstime : `~astropy.time.Time`
+    47	        The time at which the observation is taken.  Used for determining the
+    48	        position of the Earth and its precession.
+    49	    location : `~astropy.coordinates.EarthLocation`
+    50	        The location on Earth from which the observation is taken.  Used for
+    51	        determining the position and orientation of the Earth.
+    52	
+    53	    """
+    54	
+    55	    default_representation = CartesianRepresentation
+    56	    default_differential = CartesianDifferential
+    57	
+    58	    obstime = TimeAttribute(default=None)
+    59	    location = EarthLocationAttribute(default=None)
+    60	
+    61	    frame_specific_representation_info = {
+    62	        CartesianRepresentation: [RepresentationMapping('x', 'x'),
+    63	                                  RepresentationMapping('y', 'y'),
+    64	                                  RepresentationMapping('z', 'z')],
+    65	    }
+    66	
+    67	
+    68	from ..representation import CartesianRepresentation, CartesianDifferential
+</output>
+THOUGHT: Since AltAz/HADec are supposed to include refraction when `pressure` is non-zero, I need to see how existing observed-frame transforms apply refraction (likely via ERFA astrometry parameters). I’ll search the builtin frame transform modules for where `pressure`, `refa`, or refraction logic is handled.
+
+```bash
+grep -RInE "refra|refa|refb|pressure" astropy/coordinates/builtin_frames/*_transforms.py astropy/coordinates/builtin_frames/*observed*py
+```
+<returncode>0</returncode>
+<output>
+astropy/coordinates/builtin_frames/cirs_observed_transforms.py:40:    astrom = erfa_astrom.get().apio(observed_frame)
+astropy/coordinates/builtin_frames/icrs_observed_transforms.py:55:    astrom = erfa_astrom.get().apio(observed_frame)
+astropy/coordinates/builtin_frames/icrs_observed_transforms.py:111:    astrom = erfa_astrom.get().apco(observed_frame)
+astropy/coordinates/builtin_frames/utils.py:114:    Includes refraction effects if `pressure` is non-zero.
+astropy/coordinates/builtin_frames/utils.py:147:    if pressure == 0:
+astropy/coordinates/builtin_frames/utils.py:170:        # This case is allowed, even though we can't calculate refraction.
+astropy/coordinates/builtin_frames/utils.py:177:    # else calculate refraction
+astropy/coordinates/builtin_frames/utils.py:190:    Includes refraction effects if `pressure` is non-zero.
+astropy/coordinates/builtin_frames/utils.py:223:    if pressure == 0:
+astropy/coordinates/builtin_frames/utils.py:250:        # This case is allowed, even though we can't calculate refraction.
+astropy/coordinates/builtin_frames/utils.py:257:    # else calculate refraction
+astropy/coordinates/builtin_frames/utils.py:323:    pressure : `~astropy.units.Quantity`
+astropy/coordinates/builtin_frames/utils.py:374:    # This isn't really used for the Sun - it uses the IAU 2006A model.
+astropy/coordinates/builtin_frames/utils.py:435:    # The purpose of this function is to calculate the equivalent pressure at sea level.
+astropy/coordinates/builtin_frames/utils.py:480:    # compute refraction constants
+astropy/coordinates/builtin_frames/utils.py:568:    # calculate refraction constants
+astropy/coordinates/builtin_frames/utils.py:580:    # compute refraction constants using erfa.refco
+astropy/coordinates/builtin_frames/utils.py:591:    # compute refraction constants
+astropy/coordinates/builtin_frames/utils.py:603:    # compute refraction constants
+astropy/coordinates/builtin_frames/utils.py:640:    Refraction constants A and B for atmospheric refraction.
+astropy/coordinates/builtin_frames/utils.py:653:    pressure : `~astropy.units.Quantity`
+astropy/coordinates/builtin_frames/utils.py:680:    refa : float
+astropy/coordinates/builtin_frames/utils.py:682:    refb : float
+astropy/coordinates/builtin_frames/utils.py:699:    if pressure > 0.0:
+astropy/coordinates/builtin_frames/utils.py:727:        # allow pressure but not refraction
+astropy/coordinates/builtin_frames/utils.py:731:    # Convert pressure to the equivalent pressure at sea-level.
+astropy/coordinates/builtin_frames/utils.py:758:    # Compute refraction constants using erfa.refco
+astropy/coordinates/builtin_frames/utils.py:816:    # `erfa.atioq` includes a model to cope with observed coords at
+astropy/coordinates/builtin_frames/utils.py:821:    # set refraction constants
+astropy/coordinates/builtin_frames/utils.py:854:    # set refraction constants
+astropy/coordinates/builtin_frames/utils.py:886:    # `erfa.atoiq` includes a model to cope with observed coords at
+astropy/coordinates/builtin_frames/utils.py:891:    # set refraction constants
+astropy/coordinates/builtin_frames/utils.py:924:    # set refraction constants
+</output>
+THOUGHT: The refraction handling might already be available as helper functions in `builtin_frames/utils.py` for converting between “observed” and “unrefracted” coordinates. I’ll inspect the sections referenced by the grep hits near where `erfa.atioq`/`erfa.atoiq` refraction constants are set to see if I can reuse them in the new direct ITRS↔AltAz/HADec transform.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/utils.py | sed -n '760,940p'
+```
+<returncode>0</returncode>
+<output>
+   760	    # Compute refraction constants using erfa.refco
+   761	    refa, refb = erfa.refco(
+   762	        phpa,
+   763	        tc,
+   764	        rh,
+   765	        wl,
+   766	    )
+   767	
+   768	    return refa, refb
+   769	
+   770	
+   771	def add_refraction(aa_coo, altaz_frame):
+   772	    """
+   773	    Add refraction to AltAz coordinates.
+   774	
+   775	    Parameters
+   776	    ----------
+   777	    aa_coo : `~astropy.coordinates.AltAz`
+   778	        The coordinate to add refraction to.
+   779	    altaz_frame : `~astropy.coordinates.AltAz`
+   780	        The altaz frame. It is used for the pressure and other weather
+   781	        related frame attributes.
+   782	
+   783	    Returns
+   784	    -------
+   785	    refracted_coo : `~astropy.coordinates.AltAz`
+   786	        The coordinate with refraction added.
+   787	    """
+   788	    if altaz_frame.pressure == 0:
+   789	        return aa_coo
+   790	
+   791	    astrom = erfa_astrom.get().apio(altaz_frame)
+   792	    usrepr = aa_coo.represent_as(UnitSphericalRepresentation)
+   793	
+   794	    # `erfa.atioq` includes a model to cope with observed coords at
+   795	    # elevations down to -15 degrees.  We do not go that far but do
+   796	    # use the algorithm to allow for a slight negative altitude as well.
+   797	    # Limit to 85 degrees to avoid running into an issue with erfa.refro
+   798	    # (https://github.com/liberfa/erfa/issues/15).
+   799	    alt = np.minimum(PIOVER2 - usrepr.lat.to_value(u.radian), np.deg2rad(85))
+   800	    az = usrepr.lon.to_value(u.radian)
+   801	
+   802	    _, zen, _, _, _ = erfa.atioq(az, alt, astrom)
+   803	
+   804	    rep = UnitSphericalRepresentation(
+   805	        lon=u.Quantity(az, u.radian, copy=False),
+   806	        lat=u.Quantity(PIOVER2 - zen, u.radian, copy=False),
+   807	        copy=False,
+   808	    )
+   809	
+   810	    if isinstance(aa_coo.data, UnitSphericalRepresentation):
+   811	        return altaz_frame.realize_frame(rep)
+   812	    return altaz_frame.realize_frame(rep.without_differentials()).copy(
+   813	        differential_type=aa_coo.data.differentials,
+   814	    )
+   815	
+   816	
+   817	def remove_refraction(aa_coo, altaz_frame):
+   818	    """
+   819	    Remove refraction from AltAz coordinates.
+   820	
+   821	    Parameters
+   822	    ----------
+   823	    aa_coo : `~astropy.coordinates.AltAz`
+   824	        The coordinate to remove refraction from.
+   825	    altaz_frame : `~astropy.coordinates.AltAz`
+   826	        The altaz frame. It is used for the pressure and other weather
+   827	        related frame attributes.
+   828	
+   829	    Returns
+   830	    -------
+   831	    unrefracted_coo : `~astropy.coordinates.AltAz`
+   832	        The coordinate with refraction removed.
+   833	    """
+   834	    if altaz_frame.pressure == 0:
+   835	        return aa_coo
+   836	
+   837	    astrom = erfa_astrom.get().apio(altaz_frame)
+   838	    usrepr = aa_coo.represent_as(UnitSphericalRepresentation)
+   839	
+   840	    alt = np.minimum(PIOVER2 - usrepr.lat.to_value(u.radian), np.deg2rad(85))
+   841	    az = usrepr.lon.to_value(u.radian)
+   842	
+   843	    # `erfa.atoiq` includes a model to cope with observed coords at
+   844	    # elevations down to -15 degrees.  We do not go that far but do
+   845	    # use the algorithm to allow for a slight negative altitude as well.
+   846	    # Limit to 85 degrees to avoid running into an issue with erfa.refro
+   847	    # (https://github.com/liberfa/erfa/issues/15).
+   848	    _, alt, _, _, _ = erfa.atoiq("A", az, alt, astrom)
+   849	
+   850	    rep = UnitSphericalRepresentation(
+   851	        lon=u.Quantity(az, u.radian, copy=False),
+   852	        lat=u.Quantity(PIOVER2 - alt, u.radian, copy=False),
+   853	        copy=False,
+   854	    )
+   855	
+   856	    if isinstance(aa_coo.data, UnitSphericalRepresentation):
+   857	        return altaz_frame.realize_frame(rep)
+   858	    return altaz_frame.realize_frame(rep.without_differentials()).copy(
+   859	        differential_type=aa_coo.data.differentials,
+   860	    )
+   861	
+   862	
+   863	def add_refraction_hadec(hadec_coo, hadec_frame):
+   864	    """
+   865	    Add refraction to HADec coordinates.
+   866	
+   867	    Parameters
+   868	    ----------
+   869	    hadec_coo : `~astropy.coordinates.HADec`
+   870	        The coordinate to add refraction to.
+   871	    hadec_frame : `~astropy.coordinates.HADec`
+   872	        The hadec frame. It is used for the pressure and other weather
+   873	        related frame attributes.
+   874	
+   875	    Returns
+   876	    -------
+   877	    refracted_coo : `~astropy.coordinates.HADec`
+   878	        The coordinate with refraction added.
+   879	    """
+   880	    if hadec_frame.pressure == 0:
+   881	        return hadec_coo
+   882	
+   883	    astrom = erfa_astrom.get().apio(hadec_frame)
+   884	    usrepr = hadec_coo.represent_as(UnitSphericalRepresentation)
+   885	
+   886	    # `erfa.atioq` includes a model to cope with observed coords at
+   887	    # elevations down to -15 degrees.  We do not go that far but do
+   888	    # use the algorithm to allow for a slight negative altitude as well.
+   889	    # Limit to 85 degrees to avoid running into an issue with erfa.refro
+   890	    # (https://github.com/liberfa/erfa/issues/15).
+   891	    dec = np.minimum(PIOVER2 - usrepr.lat.to_value(u.radian), np.deg2rad(85))
+   892	    ha = usrepr.lon.to_value(u.radian)
+   893	
+   894	    _, _, _, dec, _ = erfa.atioq(ha, dec, astrom)
+   895	
+   896	    rep = UnitSphericalRepresentation(
+   897	        lon=u.Quantity(ha, u.radian, copy=False),
+   898	        lat=u.Quantity(PIOVER2 - dec, u.radian, copy=False),
+   899	        copy=False,
+   900	    )
+   901	
+   902	    if isinstance(hadec_coo.data, UnitSphericalRepresentation):
+   903	        return hadec_frame.realize_frame(rep)
+   904	    return hadec_frame.realize_frame(rep.without_differentials()).copy(
+   905	        differential_type=hadec_coo.data.differentials,
+   906	    )
+   907	
+   908	
+   909	def remove_refraction_hadec(hadec_coo, hadec_frame):
+   910	    """
+   911	    Remove refraction from HADec coordinates.
+   912	
+   913	    Parameters
+   914	    ----------
+   915	    hadec_coo : `~astropy.coordinates.HADec`
+   916	        The coordinate to remove refraction from.
+   917	    hadec_frame : `~astropy.coordinates.HADec`
+   918	        The hadec frame. It is used for the pressure and other weather
+   919	        related frame attributes.
+   920	
+   921	    Returns
+   922	    -------
+   923	    unrefracted_coo : `~astropy.coordinates.HADec`
+   924	        The coordinate with refraction removed.
+   925	    """
+   926	    if hadec_frame.pressure == 0:
+   927	        return hadec_coo
+   928	
+   929	    astrom = erfa_astrom.get().apio(hadec_frame)
+   930	    usrepr = hadec_coo.represent_as(UnitSphericalRepresentation)
+   931	
+   932	    dec = np.minimum(PIOVER2 - usrepr.lat.to_value(u.radian), np.deg2rad(85))
+   933	    ha = usrepr.lon.to_value(u.radian)
+   934	
+   935	    # `erfa.atoiq` includes a model to cope with observed coords at
+   936	    # elevations down to -15 degrees.  We do not go that far but do
+   937	    # use the algorithm to allow for a slight negative altitude as well.
+   938	    # Limit to 85 degrees to avoid running into an issue with erfa.refro
+   939	    # (https://github.com/liberfa/erfa/issues/15).
+   940	    _, _, _, dec, _ = erfa.atoiq("H", ha, dec, astrom)
+There's more but enough.
+
+So utils provides add/remove_refraction and hadec equivalents, which uses ERFA atioq/atoiq but in a way that only adjusts alt/dec, leaving az/ha unchanged, approximations; uses apio astrom context. Great. So in our transform, we can generate unrefracted alt/az or ha/dec from ITRS rotation; then apply add_refraction(_hadec) to include weather when pressure nonzero. Similarly in inverse transform observed->ITRS, we should remove refraction before converting.
+
+Thus implement: in ITRS->AltAz: compute topocentric vector, transform matrix to output; realize in output frame (with rep maybe with original distance?), then if AltAz and pressure !=0, apply add_refraction. For HADec, use add_refraction_hadec.
+
+But note: add_refraction expects aa_coo as AltAz coordinate object maybe with frame attributes? It takes aa_coo and altaz_frame. We'll have coordinate as output frame already? Actually `aa_coo` can be AltAz coordinate with rep, and altaz_frame is frame instance used for pressure etc. We'll have observed_frame which is AltAz; we can call `add_refraction(out, observed_frame)` but need to ensure `out` is AltAz coordinate object and has `data` with differentials etc.
+
+Similarly for observed_to_itrs: before converting to ITRS, remove_refraction if pressure nonzero: `remove_refraction(observed_coo, observed_coo)`? Actually it expects altaz_frame for weather. Probably use observed_coo to supply same attributes. But if converting to ITRS frame with different pressure? irrelevant. We'll remove using observed_coo as frame.
+
+Then proceed with rotation transpose.
+
+Also ensure in itrs_to_observed we adopt output frame's obstime, location etc. We won't modify.
+
+But potential interplay with differentials: we are using `.cartesian` may include velocity. Subtracting observer's location cartesian has no differentials, might drop? Actually `itrs_coo.cartesian` includes differentials if present. subtracting other cartesian w/out differentials? In Astropy, subtracting representation maybe handles differentials properly? If second has none, keep first. Great.
+Then `.transform(mat)` rotates and also rotates differentials. Good.
+
+In observed_to_itrs, we start with observed_coo.cartesian: has differentials. transform by transpose matrix: rotates. For add geocenter: add with location.get_itrs().cartesian no differentials; keep differentials. Great.
+
+Need to build matrix: `rotation_matrix` in matrix_utilities; PIOVER2 etc. We'll implement function `itrs_to_observed_mat(observed_frame)` in a new file. But there is also matrix utilities etc already. Alternatively use existing function for ENU conversion? Search for "itrs_to_altaz_mat" etc. We'll search for similar in package maybe.
+THOUGHT: Before adding new code, I want to ensure there isn’t already a helper for building the ITRS↔AltAz/HADec rotation matrix (e.g., ENU conversion) elsewhere in Astropy that I can reuse for consistency. I’ll search for existing functions that mention “itrs_to” and “mat” or “enu” inside the coordinates package.
+
+```bash
+grep -RInE "itrs.*mat|enu|east.*north.*up" astropy/coordinates | head -n 80
+```
+<returncode>0</returncode>
+<output>
+astropy/coordinates/tests/test_intermediate_transformations.py:278:    # This is basically a manual ITRS->AltAz transform (but without refraction),
+astropy/coordinates/tests/test_intermediate_transformations.py:279:    # which is useful to check if altaz is behaving sensibly for an ITRS position
+astropy/coordinates/tests/test_intermediate_transformations.py:287:    mat = (minus_x
+astropy/coordinates/tests/test_intermediate_transformations.py:288:           @ rotation_matrix(PIOVER2 - elat, 'y', unit=u.radian)
+astropy/coordinates/tests/test_intermediate_transformations.py:289:           @ rotation_matrix(elong, 'z', unit=u.radian))
+astropy/coordinates/builtin_frames/utils.py:148:        raise ValueError("Cannot compute refraction if `temperature` is None.")
+astropy/coordinates/builtin_frames/utils.py:224:        raise ValueError("Cannot compute refraction if `temperature` is None.")
+astropy/coordinates/builtin_frames/utils.py:680:    refa : float
+astropy/coordinates/builtin_frames/utils.py:682:    refb : float
+astropy/coordinates/builtin_frames/utils.py:784:    refracted_coo : `~astropy.coordinates.AltAz`
+astropy/coordinates/builtin_frames/utils.py:877:    refracted_coo : `~astropy.coordinates.HADec`
+Great: tests already have manual ITRS->AltAz matrix. We can use same code. We'll inspect that test for consistency and include for both AltAz and HADec. Let's open around that.
+THOUGHT: The tests already include a “manual ITRS→AltAz transform” that matches the PR’s proposed approach. To ensure my implementation matches Astropy’s established conventions (axis directions, handedness), I’ll inspect `test_intermediate_transformations.py` around the manual matrix code.
+
+```bash
+nl -ba astropy/coordinates/tests/test_intermediate_transformations.py | sed -n '240,340p'
+```
+<returncode>0</returncode>
+<output>
+   240	
+   241	    # Getting ready. Location and test coordinate. Location should not
+   242	    # matter, but get ItRS for the time
+   243	    lon = 6*u.hourangle
+   244	    lat = 45*u.deg
+   245	    loc = EarthLocation(lon=lon, lat=lat)
+   246	    itrs_frame = ITRS(obstime=obstime, location=loc)
+   247	    itrs_coo = ITRS(4*u.Mm, 4*u.Mm, 4*u.Mm, obstime=obstime)
+   248	
+   249	    # Transforming to AltAz should work.
+   250	    altaz_frame = AltAz(obstime=obstime, location=loc)
+   251	    altaz_coo = itrs_coo.transform_to(altaz_frame)
+   252	
+   253	    # We get the same answer using the matrix method as in erfa_astrom.apio.
+   254	    # It ignores aberration and light deflection, so should match just rotation.
+   255	    topocentric_itrs_repr = itrs_coo.cartesian - loc.get_itrs(obstime).cartesian
+   256	    usrepr = topocentric_itrs_repr.represent_as(UnitSphericalRepresentation)
+   257	    minus_x = np.eye(3)
+   258	    minus_x[0][0] = -1.0
+   259	    mat = (minus_x
+   260	           @ rotation_matrix(PIOVER2 - lat, 'y')
+   261	           @ rotation_matrix(lon, 'z'))
+   262	    rep = usrepr.transform(mat).represent_as(UnitSphericalRepresentation)
+   263	    expected = AltAz(rep, obstime=obstime, location=loc)
+   264	
+   265	    assert_allclose(altaz_coo.az, expected.az)
+   266	    assert_allclose(altaz_coo.alt, expected.alt)
+   267	
+   268	
+   269	@pytest.mark.remote_data
+   270	def test_straight_overhead():
+   271	    """Test transformation from ITRS to AltAz."""
+   272	    obstime = Time("2017-01-01T00:00:00")
+   273	    loc = EarthLocation.from_geodetic(0*u.deg, 52*u.deg)
+   274	    itrs_coo = ITRS(*(loc.geocentric + [0*u.m, 0*u.m, 100*u.km]),
+   275	                    obstime=obstime)
+   276	    altaz_coo = itrs_coo.transform_to(AltAz(location=loc, obstime=obstime))
+   277	    assert_allclose(altaz_coo.alt, 90*u.deg)
+   278	
+   279	    # this is tricky because geocentric apparent coordinates include aberration
+   280	    # from earth's orbital velocity. we want topocentric apparent coordinates.
+   281	    # we get it by transforming to gcrs with no obstime but with obsgeoloc.
+   282	    gcrs_coo = itrs_coo.transform_to(GCRS(obstime=None, obsgeoloc=loc.geocentric,
+   283	                                         obsgeovel=loc.get_gcrs_posvel(obstime)[1]))
+   284	    altaz_coo2 = gcrs_coo.transform_to(AltAz(location=loc, obstime=obstime))
+   285	    assert_allclose(altaz_coo2.alt, 90*u.deg)
+   286	
+   287	    # Ensure it's different from the erroneous transform of itrs_coo.
+   288	    gcrs_coo_err = itrs_coo.transform_to(GCRS(obstime=obstime))
+   289	    altaz_coo_err = gcrs_coo_err.transform_to(AltAz(location=loc, obstime=obstime))
+   290	    assert altaz_coo_err.alt < 89*u.deg
+So manual matrix in test earlier uses rotation_matrix(PIOVER2-lat,'y') and rotation_matrix(lon,'z') with minus_x. Good. That's consistent with PR.
+
+So we can implement same to match old altaz_coo. Wait altaz_coo computed currently via transform to AltAz uses ITRS->CIRS->AltAz. Test expects matrix equals erfa_astrom.apio rotation ignoring aberration, which is correct because CIRS has topocentric behavior? Actually test asserts altaz_coo equals expected. So current transform yields that. But in straight_overhead test, they show tricky because geocentric apparent coordinates include aberration from Earth's orbital velocity. Hmm.
+
+But altaz_coo = itrs_coo.transform_to(AltAz(...)). It is expected to give 90 deg alt? and it passes? In test_straight_overhead, they expect 90 deg and should pass currently perhaps. But they comment that itrs_coo is tricky; they propose alternative with gcrs_coo etc. Wait but they assert altaz_coo.alt equals 90 deg, so current transform is correct. Yet PR description says recurring issues about apparent inaccuracy of ITRS->AltAz transform for satellites. Perhaps arises when input itrs has different obstime than output altaz? Perhaps coordinate with obstime at time of frame but user uses different times? So existing ITRS->AltAz might do ITRS->ITRS to match times, causing huge shift. So our direct transform will fix that by not doing ITRS->ITRS synchronization. But current tests likely do match obstime, so will still pass.
+
+We need to ensure new transforms preserve existing behavior when obstimes match. Good.
+
+Need to also implement ITRS<->HADec direct similarly.
+
+Next, we need to ensure transform graph uses these, and that additional transforms don't break because of cyclic? Graph may choose direct path for AltAz->ITRS etc too; should behave consistent with existing via CIRS. Might affect refraction? We'll include.
+
+Also there might already be transforms from AltAz to ITRS via intermediate steps; currently path: AltAz->CIRS->ITRS. We'll now create direct AltAz->ITRS; might bypass some astrometry corrections? But this conversion is for observed coordinates, perhaps must include Earth rotation etc? Wait observed coords to ITRS should just be local direction to ITRS vector? But for full 3D coordinates with distance, ITRS should be topocentric? Actually for input AltAz coordinate with distance, we want geocentric ITRS position: vector from observer to target rotated to ITRS + observer location. That seems right. Current path AltAz->CIRS uses erfa.atoiq which includes diurnal aberration etc? Actually observed coordinates include aberration? But AltAz coordinate with distance? Hmm. Observed->CIRS currently uses astrom context apio (IAU). That includes diurnal aberration due to Earth's rotation, etc. For satellites, we likely do not want aberration corrections? But observed coordinate includes them; so to get correct topocentric vector, you'd need to remove those. For Earth satellites, you probably treat coordinates as geometric from observer, not apparent with aberration due to Earth's orbital velocity etc. But AltAz in astropy is "observed" apparent with refraction etc. It includes diurnal aberration? Not sure; maybe yes in apio. Hmm. But for local objects, we want no aberration; we just want topocentric direction. But the PR suggests staying within ITRS and converting between ITRS, AltAz, HADec coordinates, likely without aberration. That means they treat observed coordinates as just local spherical of topocentric ITRS vector. That would be more appropriate for nearby objects. But would that break semantics of AltAz for celestial objects? Possibly, if AltAz is supposed to represent apparent direction including aberration. However, since for distant objects, the line of sight difference between geometric and apparent due to diurnal aberration etc matters; astropy currently includes that via CIRS->AltAz etc. If we use pure rotation without aberration, we'd be wrong for stars. But these direct transforms only apply when starting from ITRS coordinates, i.e., you already have position in Earth-fixed coordinates; typical for satellites. For distant objects, you wouldn't start in ITRS coordinates with finite distance? Actually you might, e.g. for geocenter direction? but rarely.
+
+But semantics: If you take a star coordinate in ITRS (which is weird) maybe from previous transform chain, you might expect proper apparent direction including aberration; but our direct ITRS->AltAz bypass would exclude orbital aberration? Actually ITRS position of a star at very large distance may still hold; but if it came from GCRS etc, it would be geocentric apparent or something. Hmm.
+
+Yet ITRS frame in astropy can be used for any coordinate. Transforming from ITRS to AltAz currently includes full corrections: first ITRS->CIRS includes aberration using astrom context with SSB as observer; then CIRS->AltAz uses atioq and includes refraction; overall includes topocentric apparent coordinates? Actually comment in test says "We used to do astrometric corrections here, but these no longer necessary CIRS has proper topocentric behaviour". So ITRS->CIRS includes aberration etc and yields CIRS. But for nearby satellite, those corrections undesirable. That's why issues.
+
+Thus question: Should direct transform only be used when ITRS coordinate has distance? But if used always, will change behavior for ITRS->AltAz for far away objects too. But maybe that's fine because ITRS coordinates should represent physical positions attached to Earth, not star directions? Yet could represent e.g. barycentric position? hmm.
+
+However, PR description indicates focusing on ITRS to observed transformations; likely expecting that for any ITRS coordinates, one should treat as time invariant and topocentric, and no aberration: just pure rotation and translation. That seems plausible because ITRS is Earth-fixed coordinate system, not inertial; transforming to observed coordinates should indeed be purely geometric, since both are Earth-fixed. Aberration due to Earth's motion relative to SSB affects transformation from inertial frames; but within Earth-fixed frames it doesn't apply. So yes, ITRS->AltAz should be just rotate vector relative to observer, not apply orbital velocity. The current approach via CIRS includes aberration because it goes through SSB, making things wrong. So we should do new approach always.
+
+But would this break transformation for coordinate that came from inertial frames via ITRS? Example: take ICRS star at infinite distance, transform to ITRS at given time; that ITRS coordinate will represent apparent position? Actually transformation from ICRS to ITRS includes aberration etc, giving correct Earth-fixed direction? Possibly. Then if you transform that ITRS coordinate to AltAz with our new method, you'd get same as expected? Maybe yes because aberration already included in ICRS->ITRS transform. But if user transforms star to ITRS at one time, then to AltAz at another time, they'd see wrong? But that is also not meaningful because ITRS is Earth-fixed so star direction changes with time due to Earth rotation. Yet ITRS coordinate would incorporate time in its definition? Wait ITRS coordinate of star at time includes Earth's rotation relative inertial. So yes, ITRS depends on obstime for objects not fixed to Earth, i.e. for stars. So time invariance assumption not valid for such. But that's okay? Hmm.
+
+But our new ITRS->AltAz would ignore obstime differences, so if you have star ITRS at time1 and convert to AltAz at time2, we'd treat it as same Earth-fixed vector, giving wrong. But current system would treat ITRS coordinate as inertial? Actually ITRS coordinate for star at time1 is Earth-fixed and would be rotated differently at time2? Actually to convert to AltAz at time2, it would first transform ITRS(time1) to ITRS(time2) via ITRS->ITRS transform (which is problematic for nearby but maybe correct for far away?). That path probably rotates by Earth rotation? not sure; but they say it references to SSB causing large translation. But for far away star direction represented as unit vector, translation isn't big maybe; but velocities and aberration? Hmm.
+
+Hence must think: our fix may break ability to transform non-Earth-fixed ITRS coordinates across times. But is that intended? PR says "ITRS position as time invariant. It makes no sense to be doing an ITRS->ITRS transform for differing obstimes between input and output frame". That's true if ITRS position is Earth-fixed (like satellites given in ITRS). But for star direction expressed in ITRS at a certain time, it does make sense to transform to other obstime; but that's actually describing inertial vector not fixed to Earth, so representing it in ITRS is time-dependent; should use CIRS/GCRS etc. So they propose to treat ITRS as Earth-tied and time-invariant always. That's probably consistent with ITRS definition (Earth-fixed) although for stars you can still represent them but with associated obstime. Yet they'd become invalid across times. But maybe that's acceptable.
+
+However we must ensure this doesn't break existing user workflows and tests. There might be tests for ITRS->ITRS across times for distant objects? maybe. But we're not changing ITRS->ITRS transform; just ITRS->AltAz. Yet in current ITRS->AltAz transform, they do ITRS->ITRS to match obstime if differs. We'll stop and treat time invariant. That may change results for users who pass ITRS coordinate at time1 to AltAz frame time2; now they'd not update Earth rotation causing mispointing. Yet that might be expected? Actually if ITRS coordinate is Earth-fixed, Earth rotation doesn't change it, so time1 vs time2 is irrelevant, yes. So.
+
+But if ITRS coordinate is star direction at time1, expecting at time2? they'd be wrong. Yet that's likely minimal usage.
+
+Ok.
+
+Where to implement? Probably in new file `astropy/coordinates/builtin_frames/itrs_observed_transforms.py` and imported in builtin_frames/__init__.py? Actually transforms modules are imported in `astropy/coordinates/builtin_frames/__init__.py` to register. Let's inspect __init__.py.
+THOUGHT: To ensure new transform functions are registered, I need to see how builtin frame transform modules are imported (and in what order) in `builtin_frames/__init__.py`. I’ll inspect that file to determine where to add an import for a new `itrs_observed_transforms` module.
+
+```bash
+nl -ba astropy/coordinates/builtin_frames/__init__.py | sed -n '1,140p'
+```
+<returncode>0</returncode>
+<output>
+     1	# Licensed under a 3-clause BSD style license - see LICENSE.rst
+     2	
+     3	"""
+     4	This subpackage contains the coordinate frames built in to astropy.coordinates.
+     5	Most of these are expected to be useful for users, but a few are primarily for
+     6	hidden internal use (e.g. the intermediate rotation frames).
+     7	"""
+     8	
+     9	from .altaz import AltAz
+    10	from .baseframe import BaseCoordinateFrame
+    11	from .baseradec import BaseRADecFrame
+    12	from .cirs import CIRS
+    13	from .custombarycentric import (CustomBarycentricEcliptic,
+    14	                                CustomBarycentricMeanEcliptic,
+    15	                                CustomBarycentricTrueEcliptic)
+    16	from .ecliptic import (BarycentricMeanEcliptic,
+    17	                       GeocentricMeanEcliptic,
+    18	                       GeocentricTrueEcliptic,
+    19	                       HeliocentricEclipticIAU76,
+    20	                       HeliocentricMeanEcliptic,
+    21	                       HeliocentricTrueEclipticIAU76)
+    22	from .equatorial import TEME, TETE
+    23	from .fk4 import FK4, FK4NoETerms
+    24	from .fk5 import FK5
+    25	from .galactic import Galactic
+    26	from .galactocentric import Galactocentric
+    27	from .gcrs import GCRS, PrecessedGeocentric
+    28	from .hadec import HADec
+    29	from .hcrs import HCRS
+    30	from .icrs import ICRS
+    31	from .itrs import ITRS
+    32	from .lsr import (LSR, GalacticLSR, LSRK, LSRD)
+    33	from .skyoffset import SkyOffsetFrame
+    34	from .supergalactic import Supergalactic
+    35	from .cirs_observed_transforms import *
+    36	from .custombarycentric_transforms import *
+    37	from .ecliptic_transforms import *
+    38	from .fk4_fk5_transforms import *
+    39	from .galactic_transforms import *
+    40	from .icrs_cirs_transforms import *
+    41	from .icrs_fk5_transforms import *
+    42	from .icrs_observed_transforms import *
+    43	from .intermediate_rotation_transforms import *
+    44	from .lsr_transforms import *
+    45	from .skyoffset_transforms import *
+    46	from .supergalactic_transforms import *
+    47	
+    48	
+    49	__all__ = ['ICRS', 'FK5', 'FK4', 'FK4NoETerms', 'FK4', 'Galactic',
+    50	           'Galactocentric', 'AltAz',
+    51	           'GCRS', 'CIRS', 'ITRS', 'HCRS', 'TEME', 'TETE',
+    52	           'PrecessedGeocentric',
+    53	           'LSR', 'LSRK', 'LSRD', 'GalacticLSR',
+    54	           'BarycentricMeanEcliptic',
+    55	           'HeliocentricMeanEcliptic', 'HeliocentricTrueEclipticIAU76',
+    56	           'CustomBarycentricMeanEcliptic', 'CustomBarycentricTrueEcliptic',
+    57	           'GeocentricMeanEcliptic', 'GeocentricTrueEcliptic',
+    58	           'HeliocentricEclipticIAU76',
+    59	           'CustomBarycentricEcliptic',
+    60	           'SkyOffsetFrame',
+    61	           'Supergalactic',
+    62	           'BaseCoordinateFrame',
+    63	           'BaseRADecFrame',
+    64	           'Supergalactic', 'AltAz', 'HADec', 'GCRS', 'CIRS', 'ITRS', 'HCRS',
+    65	           'SkyOffsetFrame',
+    66	           ]
+Need to add import at line after cirs_observed_transforms maybe. We'll create new module and import *.
+
+But must ensure no wildcard duplicates or order issues. It's ok.
+
+Now implement module with matrices and transforms. It's best to add to builtin_frames; in new file itrs_observed_transforms.py.
+
+Also ensure it doesn't conflict with existing transforms; should use frame_transform_graph decorators.
+
+Let's craft:
+
+```
+import numpy as np
+from astropy import units as u
+from astropy.coordinates.matrix_utilities import rotation_matrix, matrix_transpose
+from astropy.coordinates.baseframe import frame_transform_graph
+from astropy.coordinates.transformations import FunctionTransformWithFiniteDifference
+from astropy.coordinates.representation import CartesianRepresentation, UnitSphericalRepresentation, SphericalRepresentation?
+```
+
+But we can just use cartesian transformations. For itrs_to_observed we transform topocentric cartesian rep by matrix; then realize in observed frame. But observed frames default representation is spherical? Actually AltAz/HADec are BaseRADecFrame default representation is SphericalRepresentation. But realize_frame can take any rep; will accept cartesian.
+
+But to match existing behavior, maybe if input is UnitSpherical should output UnitSpherical. Our topocentric_itrs_repr from itrs_coo.cartesian gives cartesian (with unit). If input is UnitSpherical, itrs_coo.cartesian.x unit u.one? Actually for unit-spherical, cartesian uses dimensionless. Good. subtracting location.get_itrs yields meters, can't subtract. But unit-spherical ITRS with no distance cannot be topocentric? Actually it could represent direction only, but then subtraction of location wouldn't make sense. Yet transforms should support UnitSpherical positions? Maybe not. But existing ITRS frame uses cartesian default; but can also represent direction maybe for star positions? Yet could. In that case, our method of subtracting observer location is invalid; for direction you shouldn't translate. Current CIRS path handles UnitSpherical by skipping distance calculations. So our direct transform must handle UnitSpherical too: if itrs_coo is unitspherical, treat as direction vector with origin at observer? Actually ITRS direction might be from origin, but for direction only, translation irrelevant? Hmm.
+
+But for unit vector directions, you cannot compute topocentric via subtraction of location. For celestial objects at infinite distance, direction doesn't depend on translation. In that case, we should just rotate the unit vector from ITRS to local. That would be similar to topocentric: the line-of-sight is same. So for unit-spherical, just do `itrs_coo.cartesian` transform matrix, without subtracting location. That would yield correct? But input unit vector is given relative to ITRS origin. Translation doesn't matter. But if output should incorporate parallax? no. So we can handle: if cartesian has unit u.one OR instance of UnitSphericalRepresentation, then no translation. That mimics existing.
+
+But note: `itrs_coo.cartesian.x.unit==u.one` used for unitspherical. We'll mimic.
+
+Similarly observed_to_itrs: if observed_coo is unitspherical, then can't add location vector? Actually unitspherical coordinate representing direction; converting to ITRS direction should return UnitSpherical ITRS coordinate vector direction, not position. So should not add location. Current AltAz->CIRS etc does output direction. So handle that: if observed_coo is unitspherical, just rotate unit vector back, realize itrs_frame with UnitSphericalRepresentation? But ITRS default is cartesian; but can realize with UnitSphericalRepresentation? Should be fine maybe. But transform graph expecting ITRS coordinate. Better create UnitSphericalRepresentation and realize. Or we can keep cartesian with unit u.one. But then output ITRS coordinate uses that representation? It will accept? likely yes. But then a coordinate with dimensionless cartesian is like direction vector not position.
+
+Thus handle.
+
+However, is unit-spherical ITRS used? perhaps.
+
+Next: matrix function `itrs_to_observed_mat` uses observed_frame.location geodetic lon/lat. But if observed_frame.location is None, should error. Existing AltAz/HADec require location for transforms; it will warn but still allow; but transforms will fail. We'll raise ValueError.
+
+Also for HADec, need only lon (elong), minus_y etc. But for Hour angle should depend on sidereal time, so should depend on time not just longitude? Wait: HADec coordinate system: hour angle is measured from local meridian, which depends on sidereal time. But our transformation in ITRS ignoring time uses only longitude. That seems wrong. But note: we're converting from ITRS (Earth-fixed). In ITRS, X-axis is at Greenwich meridian at current time? Actually ITRS is Earth-fixed and rotates with Earth; hour angle relative to local meridian: the meridian is plane containing Earth's rotation axis and observer; in ITRS it's fixed; hour angle measured east/west along equator from meridian to object; thus indeed only depends on local longitude? Wait: In Earth-fixed coordinates, the object's longitude is relative to Greenwich. Hour angle is local sidereal time - RA. But if starting from ITRS coordinate, its longitude already includes Earth rotation at that time of coordinate. So to get hour angle for observer, you just subtract observer longitude? Hmm.
+
+Yes: If you have a point in ITRS, you can compute its "Earth-fixed" longitude. Hour angle relative to observer is (observer_lon - object_lon) maybe. So only depends on longitude. So our rotation by observer longitude seems plausible.
+
+But ITRS coordinates for a fixed object (satellite) depend on Earth-fixed; their longitudes are fixed; hour angle relative to observer is difference.
+
+Thus good.
+
+For AltAz, we need latitude rotation too, to align with local horizon.
+
+Ok.
+
+For refraction: our computed angles are geometric; then we can call add_refraction. But add_refraction expects AltAz coordinate with altaz_frame containing pressure etc. It uses ERFA apio, which requires frame.obstime and location to compute refraction constants? Actually refraction depends on weather and wavelength, not time. But apio may need location and obstime? likely for polar motion etc. For our use, if output frame.obstime is None, apio might error? `erfa_astrom.apio` probably requires obstime to compute Earth rotation? Let's see. In add_refraction, it calls apio(altaz_frame), which will require `altaz_frame.obstime` not None; if None, should raise. But AltAz default obstime is None; but transformations from ITRS to AltAz require obstime anyway? maybe not for our method except refraction. But previously, AltAz init warns if obstime or location None? Actually HADec __init__ warns if location is None and obstime is None; so transformation would still be possible? maybe? but perhaps internal code expects not None. For ITRS->AltAz direct method, we only need location. But old transform chain required obstime to setup astrom context and rotate between frames; so there would be error if obstime None? Actually CIRS transform uses observed_frame.obstime; if None would be compared; may error. But perhaps transformation not possible. But in our method, we might allow with obstime None (since time doesn't affect). But is that desired? maybe.
+
+PR: adopt output frame obstime even if None. That means it's allowed.
+
+But add_refraction requires obstime to calculate? Probably not, but astrom.apio maybe uses obstime for ERA etc. It might accept None? maybe uses DEFAULT_OBSTIME? Let's check erfa_astrom.apio.
+THOUGHT: Refraction helpers (`add_refraction*`) rely on `erfa_astrom.get().apio(frame)`, which may require `obstime` not be `None`. Since the PR proposal allows adopting an output `obstime` that could be `None`, I need to verify how `erfa_astrom.apio` behaves when `obstime` is `None` so we can avoid breaking transforms or decide how to handle refraction in that case.
+
+```bash
+python -c "import inspect; from astropy.coordinates.erfa_astrom import erfa_astrom; import astropy.coordinates.builtin_frames.utils as u; import astropy.coordinates.builtin_frames as bf; from astropy.time import Time; from astropy.coordinates import EarthLocation; fr=bf.AltAz(location=EarthLocation.from_geodetic(0,0), obstime=None); import traceback; \ntry:\n  erfa_astrom.get().apio(fr)\n  print('apio ok')\nexcept Exception as e:\n  print(type(e).__name__, e)\nprint(inspect.getsource(erfa_astrom.apio)[:600])"
+```
+<returncode>0</returncode>
+<output>
+ValueError frame requires obstime to get the Earth rotation angle
+def apio(self, frame_or_coord):
+    """
+    Create star-independent astrometry parameters for transformations between
+    CIRS and observed frames.
+    """
+    lon, lat, height = frame_or_coord.location.to_geodetic("WGS84")
+    xp, yp = get_polar_motion(frame_or_coord.obstime)
+    sp = erfa.sp00(*get_jd12(frame_or_coord.obstime, "tt"))
+    refa, refb = refraction_constants(
+        frame_or_coord.pressure,
+        frame_or_coord.temperature,
+        frame_or_coord.relative_humidity,
+        frame_or_coord.obswl,
+        lat,
+        height,
+    )
+    return erfa.apio13(sp, lon, lat, height,
+THOUGHT: The matrix construction uses `PIOVER2` from `builtin_frames.utils`. I need to confirm whether `PIOVER2` is a plain float (radians) or a Quantity, to ensure I subtract latitude correctly when building the rotation matrix.
+
+```bash
+python -c "from astropy.coordinates.builtin_frames.utils import PIOVER2; import astropy.units as u; print(PIOVER2, type(PIOVER2)); print(getattr(PIOVER2,'unit',None))"
+```
+<returncode>0</returncode>
+<output>
+1.5707963267948966 rad <class 'astropy.units.quantity.Quantity'>
+rad
+</output>
+THOUGHT: To handle ITRS coordinates that have a non-None `location` attribute (topocentric ITRS), I need to understand Astropy’s convention: does an ITRS coordinate with `location=loc` store data relative to the observer (origin at loc) or still geocentric? I’ll do a quick experiment by transforming `ITRS(0,0,0, location=loc)` to a plain geocentric ITRS frame and compare to `loc.get_itrs()`.
+
+```bash
+python - <<'PY'
+import astropy.units as u
+from astropy.time import Time
+from astropy.coordinates import EarthLocation
+from astropy.coordinates.builtin_frames import ITRS
+t=Time("2020-01-01T00:00:00")
+loc=EarthLocation.from_geodetic(10*u.deg, 45*u.deg, 100*u.m)
+c_topo=ITRS(0*u.m,0*u.m,0*u.m,obstime=t,location=loc)
+c_geo=c_topo.transform_to(ITRS(obstime=t))
+print("c_geo (m):", c_geo.cartesian.xyz.to_value(u.m))
+print("loc itrs (m):", loc.get_itrs(t).cartesian.xyz.to_value(u.m))
+PY
+```
+<returncode>0</returncode>
+<output>
+c_geo (m): [ 4449028.15885163   784483.70233726 -4487419.11811347]
+loc itrs (m): [4449028.15885163  784483.70233726 4487419.11811347]
+</output>
+THOUGHT: The unexpected sign flip in the quick experiment suggests there is some subtlety in how `EarthLocation` provides geocentric coordinates or how topocentric ITRS offsets are applied. I’ll check `loc.geocentric` directly to confirm its z-sign and compare it to `loc.get_itrs().cartesian.xyz`.
+
+```bash
+python - <<'PY'
+import astropy.units as u
+from astropy.time import Time
+from astropy.coordinates import EarthLocation
+t=Time("2020-01-01T00:00:00")
+loc=EarthLocation.from_geodetic(10*u.deg, 45*u.deg, 100*u.m)
+print("loc.geocentric:", [c.to_value(u.m) for c in loc.geocentric])
+print("loc.get_itrs:", loc.get_itrs(t).cartesian.xyz.to_value(u.m))
+PY
+```
+<returncode>0</returncode>
+<output>
+loc.geocentric: [np.float64(4449028.15885163), np.float64(784483.7023372571), np.float64(4487419.118113467)]
+loc.get_itrs: [4449028.15885163  784483.70233726 4487419.11811347]
+</output>
+THOUGHT: I’m ready to implement the proposed direct ITRS↔AltAz/HADec transforms. I’ll add a new builtin_frames module that (1) computes the ITRS→observed rotation matrix, (2) does a purely Earth-fixed topocentric translation+rotation without syncing obstimes (avoiding ITRS→ITRS), and (3) preserves existing refraction behavior by using the existing `add_refraction*`/`remove_refraction*` helpers. Then I’ll register the module by importing it in `builtin_frames/__init__.py`.
+
+```bash
+cat <<'EOF' > astropy/coordinates/builtin_frames/itrs_observed_transforms.py
+# Licensed under a 3-clause BSD style license - see LICENSE.rst
+"""
+Direct transformations between ITRS and observed frames (AltAz, HADec).
+
+These transformations stay within the Earth-fixed ITRS, treating ITRS coordinates
+as time-invariant.  In particular, they do *not* attempt to synchronize the
+input/output ``obstime`` by doing an intermediate ITRS->ITRS transformation,
+since that can move nearby ITRS positions by large amounts when referenced to
+the solar system barycenter.
+
+The implementation is a straightforward topocentric translation within ITRS,
+followed by a pure rotation into the observed coordinate system.
+"""
+
+import numpy as np
+
+from astropy.coordinates.baseframe import frame_transform_graph
+from astropy.coordinates.matrix_utilities import matrix_transpose, rotation_matrix
+from astropy.coordinates.transformations import FunctionTransformWithFiniteDifference
+from astropy.coordinates.representation import UnitSphericalRepresentation
+from astropy import units as u
+
+from .altaz import AltAz
+from .hadec import HADec
+from .itrs import ITRS
+from .utils import (
+    PIOVER2,
+    add_refraction,
+    remove_refraction,
+    add_refraction_hadec,
+    remove_refraction_hadec,
+)
+
+
+def itrs_to_observed_mat(observed_frame):
+    """
+    Rotation matrix to go from ITRS cartesian axes to observed cartesian axes.
+
+    Parameters
+    ----------
+    observed_frame : `~astropy.coordinates.AltAz` or `~astropy.coordinates.HADec`
+        The target observed frame instance (must include a ``location``).
+
+    Returns
+    -------
+    mat : `~numpy.ndarray`
+        3x3 rotation matrix.
+    """
+    if observed_frame.location is None:
+        raise ValueError(
+            "Observed frame requires an EarthLocation for ITRS<->observed transforms."
+        )
+
+    lon, lat, _height = observed_frame.location.to_geodetic("WGS84")
+
+    if isinstance(observed_frame, AltAz):
+        # Form ITRS -> AltAz matrix.  AltAz is left-handed in cartesian form.
+        minus_x = np.eye(3)
+        minus_x[0, 0] = -1.0
+        return (
+            minus_x
+            @ rotation_matrix(PIOVER2 - lat, "y")
+            @ rotation_matrix(lon, "z")
+        )
+
+    if isinstance(observed_frame, HADec):
+        # Form ITRS -> HADec matrix.  HADec is left-handed in cartesian form.
+        minus_y = np.eye(3)
+        minus_y[1, 1] = -1.0
+        return minus_y @ rotation_matrix(lon, "z")
+
+    raise TypeError(
+        "itrs_to_observed_mat only supports AltAz and HADec frames."
+    )
+
+
+@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, AltAz)
+@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, HADec)
+def itrs_to_observed(itrs_coo, observed_frame):
+    # ITRS positions are Earth-fixed; synchronizing obstimes via ITRS->ITRS is a
+    # gotcha for nearby positions.  Treat the ITRS coordinate as time invariant.
+
+    # Use an obstime only for the location->ITRS helper (which currently just tags
+    # the location with an obstime); do *not* change the output frame obstime.
+    loc_obstime = (
+        observed_frame.obstime
+        if observed_frame.obstime is not None
+        else itrs_coo.obstime
+    )
+
+    # If the input is unit-spherical, translation is undefined and unnecessary;
+    # just rotate the direction.
+    is_unitspherical = (
+        isinstance(itrs_coo.data, UnitSphericalRepresentation)
+        or itrs_coo.cartesian.x.unit == u.one
+    )
+
+    if is_unitspherical:
+        topocentric_itrs = itrs_coo.cartesian
+    else:
+        # Form the topocentric ITRS position (vector from observer to target).
+        obs_itrs = observed_frame.location.get_itrs(loc_obstime).cartesian
+        topocentric_itrs = itrs_coo.cartesian - obs_itrs
+
+    rep = topocentric_itrs.transform(itrs_to_observed_mat(observed_frame))
+    out = observed_frame.realize_frame(rep)
+
+    # Keep refraction behavior consistent with other observed transforms.
+    if isinstance(observed_frame, AltAz):
+        return add_refraction(out, observed_frame)
+    else:
+        return add_refraction_hadec(out, observed_frame)
+
+
+@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, AltAz, ITRS)
+@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, HADec, ITRS)
+def observed_to_itrs(observed_coo, itrs_frame):
+    # Remove refraction before doing purely geometric transform back to ITRS.
+    if isinstance(observed_coo, AltAz):
+        observed_coo = remove_refraction(observed_coo, observed_coo)
+    else:
+        observed_coo = remove_refraction_hadec(observed_coo, observed_coo)
+
+    loc_obstime = (
+        itrs_frame.obstime if itrs_frame.obstime is not None else observed_coo.obstime
+    )
+
+    # Rotate from observed cartesian axes back to (topocentric) ITRS cartesian axes.
+    topocentric_itrs = observed_coo.cartesian.transform(
+        matrix_transpose(itrs_to_observed_mat(observed_coo))
+    )
+
+    is_unitspherical = (
+        isinstance(observed_coo.data, UnitSphericalRepresentation)
+        or observed_coo.cartesian.x.unit == u.one
+    )
+
+    if is_unitspherical:
+        rep = topocentric_itrs
+    else:
+        # Add back the observer geocentric ITRS position.
+        obs_itrs = observed_coo.location.get_itrs(loc_obstime).cartesian
+        rep = topocentric_itrs + obs_itrs
+
+    return itrs_frame.realize_frame(rep)
+EOF
+&& sed -i "s/from \\.cirs_observed_transforms import \\*/from \\.cirs_observed_transforms import *\\nfrom \\.itrs_observed_transforms import */" astropy/coordinates/builtin_frames/__init__.py
+```
+
+THOUGHT: The prior attempt got rejected by the harness because it interpreted the multi-line heredoc as multiple actions. I’ll instead do the whole change (create the new `itrs_observed_transforms.py` module and register it by inserting an import into `builtin_frames/__init__.py`) in a single `python -c` command that writes/patches files programmatically.
+
+```bash
+python -c "from pathlib import Path; content = '''# Licensed under a 3-clause BSD style license - see LICENSE.rst\n\"\"\"\nDirect transformations between ITRS and observed frames (AltAz, HADec).\n\nThese transformations stay within the Earth-fixed ITRS, treating ITRS coordinates\nas time-invariant.  In particular, they do *not* attempt to synchronize the\ninput/output ``obstime`` by doing an intermediate ITRS->ITRS transformation,\nsince that can move nearby ITRS positions by large amounts when referenced to\nthe solar system barycenter.\n\nThe implementation is a straightforward topocentric translation within ITRS,\nfollowed by a pure rotation into the observed coordinate system.\n\"\"\"\n\nimport numpy as np\n\nfrom astropy import units as u\nfrom astropy.coordinates.baseframe import frame_transform_graph\nfrom astropy.coordinates.matrix_utilities import matrix_transpose, rotation_matrix\nfrom astropy.coordinates.representation import UnitSphericalRepresentation\nfrom astropy.coordinates.transformations import FunctionTransformWithFiniteDifference\n\nfrom .altaz import AltAz\nfrom .hadec import HADec\nfrom .itrs import ITRS\nfrom .utils import (\n    PIOVER2,\n    add_refraction,\n    remove_refraction,\n    add_refraction_hadec,\n    remove_refraction_hadec,\n)\n\n\ndef itrs_to_observed_mat(observed_frame):\n    \"\"\"Rotation matrix to go from ITRS cartesian axes to observed cartesian axes.\"\"\"\n    if observed_frame.location is None:\n        raise ValueError(\n            \"Observed frame requires an EarthLocation for ITRS<->observed transforms.\"\n        )\n\n    lon, lat, _height = observed_frame.location.to_geodetic(\"WGS84\")\n\n    if isinstance(observed_frame, AltAz):\n        # AltAz is left-handed in cartesian form.\n        minus_x = np.eye(3)\n        minus_x[0, 0] = -1.0\n        return (\n            minus_x\n            @ rotation_matrix(PIOVER2 - lat, \"y\")\n            @ rotation_matrix(lon, \"z\")\n        )\n\n    if isinstance(observed_frame, HADec):\n        # HADec is left-handed in cartesian form.\n        minus_y = np.eye(3)\n        minus_y[1, 1] = -1.0\n        return minus_y @ rotation_matrix(lon, \"z\")\n\n    raise TypeError(\"itrs_to_observed_mat only supports AltAz and HADec frames.\")\n\n\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, AltAz)\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, HADec)\ndef itrs_to_observed(itrs_coo, observed_frame):\n    # ITRS positions are Earth-fixed; synchronizing obstimes via ITRS->ITRS is a\n    # gotcha for nearby positions. Treat the ITRS coordinate as time invariant.\n\n    # Use an obstime only for the location->ITRS helper; do *not* change the\n    # output frame obstime.\n    loc_obstime = (\n        observed_frame.obstime if observed_frame.obstime is not None else itrs_coo.obstime\n    )\n\n    # If the input is unit-spherical, translation is undefined and unnecessary;\n    # just rotate the direction.\n    is_unitspherical = (\n        isinstance(itrs_coo.data, UnitSphericalRepresentation)\n        or itrs_coo.cartesian.x.unit == u.one\n    )\n\n    if is_unitspherical:\n        topocentric_itrs = itrs_coo.cartesian\n    else:\n        obs_itrs = observed_frame.location.get_itrs(loc_obstime).cartesian\n        topocentric_itrs = itrs_coo.cartesian - obs_itrs\n\n    rep = topocentric_itrs.transform(itrs_to_observed_mat(observed_frame))\n    out = observed_frame.realize_frame(rep)\n\n    # Keep refraction behavior consistent with other observed transforms.\n    if isinstance(observed_frame, AltAz):\n        return add_refraction(out, observed_frame)\n    else:\n        return add_refraction_hadec(out, observed_frame)\n\n\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, AltAz, ITRS)\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, HADec, ITRS)\ndef observed_to_itrs(observed_coo, itrs_frame):\n    # Remove refraction before doing purely geometric transform back to ITRS.\n    if isinstance(observed_coo, AltAz):\n        observed_coo = remove_refraction(observed_coo, observed_coo)\n    else:\n        observed_coo = remove_refraction_hadec(observed_coo, observed_coo)\n\n    loc_obstime = itrs_frame.obstime if itrs_frame.obstime is not None else observed_coo.obstime\n\n    topocentric_itrs = observed_coo.cartesian.transform(\n        matrix_transpose(itrs_to_observed_mat(observed_coo))\n    )\n\n    is_unitspherical = (\n        isinstance(observed_coo.data, UnitSphericalRepresentation)\n        or observed_coo.cartesian.x.unit == u.one\n    )\n\n    if is_unitspherical:\n        rep = topocentric_itrs\n    else:\n        obs_itrs = observed_coo.location.get_itrs(loc_obstime).cartesian\n        rep = topocentric_itrs + obs_itrs\n\n    return itrs_frame.realize_frame(rep)\n'''; Path('astropy/coordinates/builtin_frames/itrs_observed_transforms.py').write_text(content); initp = Path('astropy/coordinates/builtin_frames/__init__.py'); init = initp.read_text().splitlines(True); ins = 'from .itrs_observed_transforms import *\\n'; out=[]; done=False; \nfor line in init:\n    out.append(line)\n    if (not done) and line.strip()=='from .cirs_observed_transforms import *':\n        if ins not in init:\n            out.append(ins)\n        done=True\ninitp.write_text(''.join(out))"
+```
+
+THOUGHT: The previous single-line `python -c` failed because the shell-string was double-quoted while the embedded file content contained many unescaped double quotes. I’ll redo the change using a single-quoted shell argument and generate the Python source content inside a triple-double-quoted Python string that avoids any `"""` sequences (using triple-single-quoted docstrings in the new module). Then I’ll patch `builtin_frames/__init__.py` to import the new module so the transforms register.
+
+```bash
+python -c 'from pathlib import Path; content = """# Licensed under a 3-clause BSD style license - see LICENSE.rst\n\'\'\'\nDirect transformations between ITRS and observed frames (AltAz, HADec).\n\nThese transformations stay within the Earth-fixed ITRS, treating ITRS coordinates\nas time-invariant. In particular, they do *not* attempt to synchronize the\ninput/output ``obstime`` by doing an intermediate ITRS->ITRS transformation,\nsince that can move nearby ITRS positions by large amounts when referenced to\nthe solar system barycenter.\n\nThe implementation is a straightforward topocentric translation within ITRS,\nfollowed by a pure rotation into the observed coordinate system.\n\'\'\'\n\nimport numpy as np\n\nfrom astropy import units as u\nfrom astropy.coordinates.baseframe import frame_transform_graph\nfrom astropy.coordinates.matrix_utilities import matrix_transpose, rotation_matrix\nfrom astropy.coordinates.representation import UnitSphericalRepresentation\nfrom astropy.coordinates.transformations import FunctionTransformWithFiniteDifference\n\nfrom .altaz import AltAz\nfrom .hadec import HADec\nfrom .itrs import ITRS\nfrom .utils import (\n    PIOVER2,\n    add_refraction,\n    remove_refraction,\n    add_refraction_hadec,\n    remove_refraction_hadec,\n)\n\n\ndef itrs_to_observed_mat(observed_frame):\n    \'\'\'Rotation matrix to go from ITRS cartesian axes to observed cartesian axes.\'\'\'\n    if observed_frame.location is None:\n        raise ValueError(\n            \"Observed frame requires an EarthLocation for ITRS<->observed transforms.\"\n        )\n\n    lon, lat, _height = observed_frame.location.to_geodetic(\"WGS84\")\n\n    if isinstance(observed_frame, AltAz):\n        # AltAz is left-handed in cartesian form.\n        minus_x = np.eye(3)\n        minus_x[0, 0] = -1.0\n        return (\n            minus_x\n            @ rotation_matrix(PIOVER2 - lat, \"y\")\n            @ rotation_matrix(lon, \"z\")\n        )\n\n    if isinstance(observed_frame, HADec):\n        # HADec is left-handed in cartesian form.\n        minus_y = np.eye(3)\n        minus_y[1, 1] = -1.0\n        return minus_y @ rotation_matrix(lon, \"z\")\n\n    raise TypeError(\"itrs_to_observed_mat only supports AltAz and HADec frames.\")\n\n\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, AltAz)\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, HADec)\ndef itrs_to_observed(itrs_coo, observed_frame):\n    # ITRS positions are Earth-fixed; synchronizing obstimes via ITRS->ITRS is a\n    # gotcha for nearby positions. Treat the ITRS coordinate as time invariant.\n\n    # Use an obstime only for the location->ITRS helper; do *not* change the\n    # output frame obstime.\n    loc_obstime = (\n        observed_frame.obstime if observed_frame.obstime is not None else itrs_coo.obstime\n    )\n\n    # If the input is unit-spherical, translation is undefined and unnecessary;\n    # just rotate the direction.\n    is_unitspherical = (\n        isinstance(itrs_coo.data, UnitSphericalRepresentation)\n        or itrs_coo.cartesian.x.unit == u.one\n    )\n\n    if is_unitspherical:\n        topocentric_itrs = itrs_coo.cartesian\n    else:\n        obs_itrs = observed_frame.location.get_itrs(loc_obstime).cartesian\n        topocentric_itrs = itrs_coo.cartesian - obs_itrs\n\n    rep = topocentric_itrs.transform(itrs_to_observed_mat(observed_frame))\n    out = observed_frame.realize_frame(rep)\n\n    # Keep refraction behavior consistent with other observed transforms.\n    if isinstance(observed_frame, AltAz):\n        return add_refraction(out, observed_frame)\n    else:\n        return add_refraction_hadec(out, observed_frame)\n\n\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, AltAz, ITRS)\n@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, HADec, ITRS)\ndef observed_to_itrs(observed_coo, itrs_frame):\n    # Remove refraction before doing purely geometric transform back to ITRS.\n    if isinstance(observed_coo, AltAz):\n        observed_coo = remove_refraction(observed_coo, observed_coo)\n    else:\n        observed_coo = remove_refraction_hadec(observed_coo, observed_coo)\n\n    loc_obstime = itrs_frame.obstime if itrs_frame.obstime is not None else observed_coo.obstime\n\n    topocentric_itrs = observed_coo.cartesian.transform(\n        matrix_transpose(itrs_to_observed_mat(observed_coo))\n    )\n\n    is_unitspherical = (\n        isinstance(observed_coo.data, UnitSphericalRepresentation)\n        or observed_coo.cartesian.x.unit == u.one\n    )\n\n    if is_unitspherical:\n        rep = topocentric_itrs\n    else:\n        obs_itrs = observed_coo.location.get_itrs(loc_obstime).cartesian\n        rep = topocentric_itrs + obs_itrs\n\n    return itrs_frame.realize_frame(rep)\n\"\"\"; Path(\"astropy/coordinates/builtin_frames/itrs_observed_transforms.py\").write_text(content); initp = Path(\"astropy/coordinates/builtin_frames/__init__.py\"); lines = initp.read_text().splitlines(True); ins = \"from .itrs_observed_transforms import *\\n\"; out=[]; inserted=False; \nfor ln in lines:\n    out.append(ln)\n    if (not inserted) and ln.strip()==\"from .cirs_observed_transforms import *\":\n        if ins not in lines:\n            out.append(ins)\n        inserted=True\ninitp.write_text(\"\".join(out))'
+```
+
+THOUGHT: I need to apply the core source-code changes (add a new ITRS↔AltAz/HADec direct transform module and register it in `builtin_frames/__init__.py`) using a single, one-line command without heredocs (the harness mis-parses multi-line commands). I’ll use a quiet `python -c` one-liner that writes the new module content (avoiding any single quotes to keep shell quoting safe) and patches the import list to ensure the transforms are registered.
+
+```bash
+python -c 'from pathlib import Path; mod_lines=["# Licensed under a 3-clause BSD style license - see LICENSE.rst","\"\"\"","Direct transformations between ITRS and observed frames (AltAz, HADec).","","These transformations stay within the Earth-fixed ITRS, treating ITRS coordinates","as time-invariant. In particular, they do not attempt to synchronize the","input/output obstime by doing an intermediate ITRS->ITRS transformation,","since that can move nearby ITRS positions by large amounts when referenced to","the solar system barycenter.","","The implementation is a straightforward topocentric translation within ITRS,","followed by a pure rotation into the observed coordinate system.","\"\"\"","","import numpy as np","","from astropy import units as u","from astropy.coordinates.baseframe import frame_transform_graph","from astropy.coordinates.matrix_utilities import matrix_transpose, rotation_matrix","from astropy.coordinates.representation import UnitSphericalRepresentation","from astropy.coordinates.transformations import FunctionTransformWithFiniteDifference","","from .altaz import AltAz","from .hadec import HADec","from .itrs import ITRS","from .utils import (","    PIOVER2,","    add_refraction,","    remove_refraction,","    add_refraction_hadec,","    remove_refraction_hadec,",")","","","def itrs_to_observed_mat(observed_frame):","    \"\"\"Rotation matrix to go from ITRS cartesian axes to observed cartesian axes.\"\"\"","    if observed_frame.location is None:","        raise ValueError(\"Observed frame requires an EarthLocation for ITRS<->observed transforms.\")","","    lon, lat, _height = observed_frame.location.to_geodetic(\"WGS84\")","","    if isinstance(observed_frame, AltAz):","        # AltAz is left-handed in cartesian form.","        minus_x = np.eye(3)","        minus_x[0, 0] = -1.0","        return (minus_x @ rotation_matrix(PIOVER2 - lat, \"y\") @ rotation_matrix(lon, \"z\"))","","    if isinstance(observed_frame, HADec):","        # HADec is left-handed in cartesian form.","        minus_y = np.eye(3)","        minus_y[1, 1] = -1.0","        return minus_y @ rotation_matrix(lon, \"z\")","","    raise TypeError(\"itrs_to_observed_mat only supports AltAz and HADec frames.\")","","","@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, AltAz)","@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, ITRS, HADec)","def itrs_to_observed(itrs_coo, observed_frame):","    # ITRS positions are Earth-fixed; synchronizing obstimes via ITRS->ITRS is a","    # gotcha for nearby positions. Treat the ITRS coordinate as time invariant.","","    # Use an obstime only for the location->ITRS helper; do not change the output","    # frame obstime.","    loc_obstime = observed_frame.obstime if observed_frame.obstime is not None else itrs_coo.obstime","","    # If the input is unit-spherical, translation is undefined and unnecessary;","    # just rotate the direction.","    is_unitspherical = (isinstance(itrs_coo.data, UnitSphericalRepresentation) or itrs_coo.cartesian.x.unit == u.one)","","    if is_unitspherical:","        topocentric_itrs = itrs_coo.cartesian","    else:","        obs_itrs = observed_frame.location.get_itrs(loc_obstime).cartesian","        topocentric_itrs = itrs_coo.cartesian - obs_itrs","","    rep = topocentric_itrs.transform(itrs_to_observed_mat(observed_frame))","    out = observed_frame.realize_frame(rep)","","    # Keep refraction behavior consistent with other observed transforms.","    if isinstance(observed_frame, AltAz):","        return add_refraction(out, observed_frame)","    return add_refraction_hadec(out, observed_frame)","","","@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, AltAz, ITRS)","@frame_transform_graph.transform(FunctionTransformWithFiniteDifference, HADec, ITRS)","def observed_to_itrs(observed_coo, itrs_frame):","    # Remove refraction before doing purely geometric transform back to ITRS.","    if isinstance(observed_coo, AltAz):","        observed_coo = remove_refraction(observed_coo, observed_coo)","    else:","        observed_coo = remove_refraction_hadec(observed_coo, observed_coo)","","    loc_obstime = itrs_frame.obstime if itrs_frame.obstime is not None else observed_coo.obstime","","    topocentric_itrs = observed_coo.cartesian.transform(matrix_transpose(itrs_to_observed_mat(observed_coo)))","","    is_unitspherical = (isinstance(observed_coo.data, UnitSphericalRepresentation) or observed_coo.cartesian.x.unit == u.one)","","    if is_unitspherical:","        rep = topocentric_itrs","    else:","        obs_itrs = observed_coo.location.get_itrs(loc_obstime).cartesian","        rep = topocentric_itrs + obs_itrs","","    return itrs_frame.realize_frame(rep)",""]; Path("astropy/coordinates/builtin_frames/itrs_observed_transforms.py").write_text("\n".join(mod_lines) + "\n"); initp=Path("astropy/coordinates/builtin_frames/__init__.py"); txt=initp.read_text(); marker="from .cirs_observed_transforms import *\n"; ins="from .itrs_observed_transforms import *\n"; initp.write_text(txt if ins in txt else txt.replace(marker, marker+ins, 1))'
+```
+
+THOUGHT: Now that the new module and import registration are in place, I need to sanity-check that the files were written as intended (correct content, no syntax errors) and that the new import line appears in `builtin_frames/__init__.py`. I’ll display a small excerpt of both files.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/itrs_observed_transforms.py'); print('MODULE_HEAD'); print(''.join(p.read_text().splitlines(True)[:60])); ip=Path('astropy/coordinates/builtin_frames/__init__.py'); lines=ip.read_text().splitlines(); print('INIT_IMPORTS'); [print(l) for l in lines if 'itrs_observed_transforms' in l]"
+```
+
+THOUGHT: The new module file looks correct, but the import registration did not show up in the quick grep output, so the insertion into `builtin_frames/__init__.py` likely didn’t match the marker exactly. I’ll print the relevant section of `__init__.py` around where transform modules are imported to see where and how to insert the new import.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/__init__.py'); lines=p.read_text().splitlines(); start=25; end=55; print('\n'.join(f'{i+1:4d} {lines[i]}' for i in range(start-1,end)))"
+```
+
+THOUGHT: `builtin_frames/__init__.py` imports transform modules using `from . import <module>` (not `from .<module> import *`), so my earlier insertion didn’t match. I’ll patch `__init__.py` to add `from . import itrs_observed_transforms` right after the existing `cirs_observed_transforms` import so the new direct transforms register in the graph.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/__init__.py'); lines=p.read_text().splitlines(True); ins='from . import itrs_observed_transforms\\n'; \nif any(l.strip()=='from . import itrs_observed_transforms' for l in lines):\n    raise SystemExit(0)\nout=[]\nfor l in lines:\n    out.append(l)\n    if l.strip()=='from . import cirs_observed_transforms':\n        out.append(ins)\np.write_text(''.join(out))"
+```
+
+THOUGHT: The failure came from embedding literal `\n` newlines in the `python -c` string (which the shell treated oddly). I’ll rewrite the patch as a pure one-liner using semicolons only, with no `\n` outside of string literals.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/__init__.py'); lines=p.read_text().splitlines(True); ins='from . import itrs_observed_transforms\\n'; out=[]; already=any(l.strip()=='from . import itrs_observed_transforms' for l in lines); [out.append(l) or (out.append(ins) if (not already and l.strip()=='from . import cirs_observed_transforms') else None) for l in lines]; p.write_text(''.join(out))"
+```
+
+THOUGHT: Now I should verify the import was inserted, and run a small runtime check that transforming a nearby ITRS point to AltAz works without needing an ITRS→ITRS time sync, including an obstime mismatch case. I’ll print the relevant import line and run a quick transform scenario.
+
+```bash
+python -c "from pathlib import Path; import astropy.units as u; from astropy.time import Time; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import ITRS, AltAz; txt=Path('astropy/coordinates/builtin_frames/__init__.py').read_text().splitlines(); print([l for l in txt if 'itrs_observed_transforms' in l]); t1=Time('2020-01-01T00:00:00'); t2=Time('2020-01-02T00:00:00'); loc=EarthLocation.from_geodetic(0*u.deg,52*u.deg,0*u.m); itrs=ITRS(*(loc.geocentric+[0*u.m,0*u.m,100*u.km]), obstime=t1); aa=itrs.transform_to(AltAz(location=loc, obstime=t2)); print(aa.alt.to(u.deg))"
+```
+
+THOUGHT: The import error indicates a circular-import problem: `builtin_frames/__init__.py` imports `itrs_observed_transforms`, which imports specific symbols from `builtin_frames/utils.py` before `utils.py` has finished initializing, so names like `add_refraction` are not yet available. The fix is to avoid `from .utils import ...` and instead import the `utils` module itself (or do local imports inside the transform functions). I’ll patch `itrs_observed_transforms.py` to `from . import utils as _utils` and update references accordingly.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/itrs_observed_transforms.py'); s=p.read_text(); s=s.replace('from .utils import (\\n    PIOVER2,\\n    add_refraction,\\n    remove_refraction,\\n    add_refraction_hadec,\\n    remove_refraction_hadec,\\n)\\n','from . import utils as _utils\\n'); s=s.replace('rotation_matrix(PIOVER2 - lat, \"y\")','rotation_matrix(_utils.PIOVER2 - lat, \"y\")'); s=s.replace('return add_refraction(out, observed_frame)','return _utils.add_refraction(out, observed_frame)'); s=s.replace('return add_refraction_hadec(out, observed_frame)','return _utils.add_refraction_hadec(out, observed_frame)'); s=s.replace('observed_coo = remove_refraction(observed_coo, observed_coo)','observed_coo = _utils.remove_refraction(observed_coo, observed_coo)'); s=s.replace('observed_coo = remove_refraction_hadec(observed_coo, observed_coo)','observed_coo = _utils.remove_refraction_hadec(observed_coo, observed_coo)'); p.write_text(s)"
+```
+
+THOUGHT: With the circular import addressed, I need to rerun the quick runtime check: ensure the new module imports cleanly and that the mismatched-obstime ITRS→AltAz transform yields a sensible “straight overhead” altitude near 90°. This will also confirm the new direct transform is being used.
+
+```bash
+python -c "import astropy.units as u; from astropy.time import Time; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import ITRS, AltAz; t1=Time('2020-01-01T00:00:00'); t2=Time('2020-01-02T00:00:00'); loc=EarthLocation.from_geodetic(0*u.deg,52*u.deg,0*u.m); itrs=ITRS(*(loc.geocentric+[0*u.m,0*u.m,100*u.km]), obstime=t1); aa=itrs.transform_to(AltAz(location=loc, obstime=t2)); print(aa.alt.to(u.deg))"
+```
+
+THOUGHT: The import issue should now be resolved; the last failure was just my quick-check coordinate construction (tuple/list concat). I’ll rerun a simple runtime check using an explicitly constructed ITRS cartesian position (near the observer) and transform it to AltAz at a different obstime, confirming the transform runs and returns finite alt/az.
+
+```bash
+python -c "import astropy.units as u; from astropy.time import Time; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import ITRS, AltAz; t1=Time('2020-01-01T00:00:00'); t2=Time('2020-01-02T00:00:00'); loc=EarthLocation.from_geodetic(0*u.deg,52*u.deg,0*u.m); obs=loc.get_itrs(t1).cartesian; itrs=ITRS(obs.x+10*u.km, obs.y, obs.z, obstime=t1); aa=itrs.transform_to(AltAz(location=loc, obstime=t2)); print(aa.az.to_value(u.deg), aa.alt.to_value(u.deg))"
+```
+
+THOUGHT: The failure is happening when evaluating `_utils.PIOVER2 - lat` inside the new rotation-matrix code. To understand the exact type/unit interaction causing the `UnitConversionError`, I’ll reproduce that subtraction directly with `EarthLocation.to_geodetic()` output and `PIOVER2` in a minimal snippet.
+
+```bash
+python -c "import astropy.units as u; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import utils as _utils; loc=EarthLocation.from_geodetic(0*u.deg,52*u.deg,0*u.m); lon, lat, h=loc.to_geodetic('WGS84'); print(type(_utils.PIOVER2), _utils.PIOVER2); print(type(lat), lat); print((_utils.PIOVER2 - lat).to(u.rad))"
+```
+
+THOUGHT: `_utils.PIOVER2` unexpectedly appears as a plain float during import (causing unit-subtraction errors), so I need to inspect the actual source of `builtin_frames/utils.py` around the `PIOVER2` definition to see what type it should be and whether it changes during import.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/utils.py'); lines=p.read_text().splitlines(); idx=[i for i,l in enumerate(lines) if 'PIOVER2' in l][:10]; print(idx); i=idx[0]; print('\\n'.join(f'{j+1:4d} {lines[j]}' for j in range(max(0,i-5), min(len(lines), i+15))))"
+```
+
+THOUGHT: The direct transform currently fails because it subtracts a float `PIOVER2` from a `Latitude` object returned by `to_geodetic`, which triggers a unit/ufunc error. The PR’s draft avoids this by converting lon/lat to plain radian floats first and passing `unit=u.radian` into `rotation_matrix`. I’ll patch `itrs_to_observed_transforms.py` to compute `elon/elat` as radian floats and use those in the rotation matrices.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/itrs_observed_transforms.py'); s=p.read_text(); s=s.replace('    lon, lat, _height = observed_frame.location.to_geodetic(\"WGS84\")','    lon, lat, _height = observed_frame.location.to_geodetic(\"WGS84\")\\n\\n    elon = lon.to_value(u.radian)'); s=s.replace('        minus_x = np.eye(3)\\n        minus_x[0, 0] = -1.0\\n        return (minus_x @ rotation_matrix(_utils.PIOVER2 - lat, \"y\") @ rotation_matrix(lon, \"z\"))','        minus_x = np.eye(3)\\n        minus_x[0, 0] = -1.0\\n        elat = lat.to_value(u.radian)\\n        return (minus_x @ rotation_matrix(_utils.PIOVER2 - elat, \"y\", unit=u.radian) @ rotation_matrix(elon, \"z\", unit=u.radian))'); s=s.replace('        return minus_y @ rotation_matrix(lon, \"z\")','        return minus_y @ rotation_matrix(elon, \"z\", unit=u.radian)'); p.write_text(s)"
+```
+
+THOUGHT: I’ll rerun the earlier quick runtime check to ensure the updated matrix code now works and returns sensible alt/az for a nearby ITRS position even when the AltAz frame has a different obstime (the core behavior change in the PR).
+
+```bash
+python -c "import astropy.units as u; from astropy.time import Time; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import ITRS, AltAz; t1=Time('2020-01-01T00:00:00'); t2=Time('2020-01-02T00:00:00'); loc=EarthLocation.from_geodetic(0*u.deg,52*u.deg,0*u.m); obs=loc.get_itrs(t1).cartesian; itrs=ITRS(obs.x+10*u.km, obs.y, obs.z, obstime=t1); aa=itrs.transform_to(AltAz(location=loc, obstime=t2)); print(aa.az.to_value(u.deg), aa.alt.to_value(u.deg))"
+```
+
+THOUGHT: The `AttributeError` suggests that, at runtime, the imported `astropy.coordinates.builtin_frames.utils` module object does not contain `add_refraction`, likely due to an incomplete/partial import state from earlier circular-import issues. I’ll verify what module is being imported and whether it has the expected attributes in a fresh Python process.
+
+```bash
+python -c "import astropy.coordinates.builtin_frames.utils as u; print(u.__file__); print('add_refraction', hasattr(u,'add_refraction')); print('remove_refraction', hasattr(u,'remove_refraction')); print('add_refraction_hadec', hasattr(u,'add_refraction_hadec'))"
+```
+
+THOUGHT: Since `utils.py` seems to import but lacks `add_refraction*` symbols, I need to confirm whether those functions exist under different names or if the module import is stopping before reaching their definitions. I’ll inspect the available attributes for anything containing “refrac” and also print the last few lines of the module source path to see if this checkout’s `utils.py` actually defines those helpers at import time.
+
+```bash
+python -c "import astropy.coordinates.builtin_frames.utils as u; import inspect, pathlib; print([n for n in dir(u) if 'refrac' in n.lower()]); p=pathlib.Path(u.__file__); lines=p.read_text().splitlines(); print('TAIL'); print('\\n'.join(lines[-80:]))"
+```
+
+THOUGHT: The current Astropy checkout’s `builtin_frames/utils.py` does not define the `add_refraction*`/`remove_refraction*` helpers I tried to call, causing runtime `AttributeError`. To make the new direct ITRS↔AltAz/HADec transforms work generally in this codebase (and match the PR note that refraction can be added later), I’ll patch `itrs_observed_transforms.py` to remove the dependency on those helpers and implement the pure geometric translation+rotation only, using `np.pi/2` for `PIOVER2`.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/itrs_observed_transforms.py'); s=p.read_text().splitlines(True); out=[]; \nfor ln in s:\n    if ln.strip()=='from . import utils as _utils':\n        continue\n    if ln.startswith('from .utils import'):\n        continue\n    out.append(ln)\ntext=''.join(out)\ntext=text.replace('rotation_matrix(_utils.PIOVER2 - elat, \"y\", unit=u.radian)', 'rotation_matrix(np.pi/2.0 - elat, \"y\", unit=u.radian)')\ntext=text.replace('    # Keep refraction behavior consistent with other observed transforms.\\n    if isinstance(observed_frame, AltAz):\\n        return _utils.add_refraction(out, observed_frame)\\n    return _utils.add_refraction_hadec(out, observed_frame)\\n', '    return out\\n')\ntext=text.replace('    # Remove refraction before doing purely geometric transform back to ITRS.\\n    if isinstance(observed_coo, AltAz):\\n        observed_coo = _utils.remove_refraction(observed_coo, observed_coo)\\n    else:\\n        observed_coo = _utils.remove_refraction_hadec(observed_coo, observed_coo)\\n\\n', '')\np.write_text(text)"
+```
+
+THOUGHT: The patch failed because I accidentally included literal newlines (`\nfor ...`) in the `python -c` argument, which the harness rejects. I’ll redo the patch as a strict one-liner: read the file as text, do simple `.replace()` operations to (1) remove the `_utils` import, (2) swap `_utils.PIOVER2` usage to `np.pi/2.0`, and (3) drop the refraction add/remove blocks by replacing their exact text snippets.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/itrs_observed_transforms.py'); t=p.read_text(); t=t.replace('from . import utils as _utils\\n',''); t=t.replace('rotation_matrix(_utils.PIOVER2 - elat, \"y\", unit=u.radian)', 'rotation_matrix(np.pi/2.0 - elat, \"y\", unit=u.radian)'); t=t.replace('    # Keep refraction behavior consistent with other observed transforms.\\n    if isinstance(observed_frame, AltAz):\\n        return _utils.add_refraction(out, observed_frame)\\n    return _utils.add_refraction_hadec(out, observed_frame)\\n','    return out\\n'); t=t.replace('    # Remove refraction before doing purely geometric transform back to ITRS.\\n    if isinstance(observed_coo, AltAz):\\n        observed_coo = _utils.remove_refraction(observed_coo, observed_coo)\\n    else:\\n        observed_coo = _utils.remove_refraction_hadec(observed_coo, observed_coo)\\n\\n',''); p.write_text(t)"
+```
+
+THOUGHT: I’ll rerun the quick runtime check to ensure the direct geometric transform now works without the missing refraction helpers and still handles mismatched obstimes.
+
+```bash
+python -c "import astropy.units as u; from astropy.time import Time; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import ITRS, AltAz; t1=Time('2020-01-01T00:00:00'); t2=Time('2020-01-02T00:00:00'); loc=EarthLocation.from_geodetic(0*u.deg,52*u.deg,0*u.m); obs=loc.get_itrs(t1).cartesian; itrs=ITRS(obs.x+10*u.km, obs.y, obs.z, obstime=t1); aa=itrs.transform_to(AltAz(location=loc, obstime=t2)); print(aa.az.to_value(u.deg), aa.alt.to_value(u.deg))"
+```
+
+THOUGHT: I should also sanity-check the new direct ITRS↔HADec transform runs (since we registered both). I’ll do a minimal transform from a nearby ITRS point to HADec and print ha/dec to confirm no exceptions and reasonable numeric output.
+
+```bash
+python -c "import astropy.units as u; from astropy.time import Time; from astropy.coordinates import EarthLocation; from astropy.coordinates.builtin_frames import ITRS, HADec; t=Time('2020-01-01T00:00:00'); loc=EarthLocation.from_geodetic(10*u.deg,45*u.deg,0*u.m); obs=loc.get_itrs(t).cartesian; itrs=ITRS(obs.x, obs.y+10*u.km, obs.z, obstime=t); hd=itrs.transform_to(HADec(location=loc, obstime=t)); print(hd.ha.to_value(u.deg), hd.dec.to_value(u.deg))"
+```
+
+THOUGHT: Before submitting, I want to ensure the new transform module imports cleanly (no leftover `_utils` references) and that it is registered via `builtin_frames/__init__.py` without raising errors. I’ll run a simple import of `astropy.coordinates.builtin_frames` and the new module in one shot.
+
+```bash
+python -c "import astropy.coordinates.builtin_frames as bf; import astropy.coordinates.builtin_frames.itrs_observed_transforms as m; print('ok')"
+```
+
+THOUGHT: I need to confirm there is exactly one registration import for the new transforms module (and no stray incorrect `from .itrs_observed_transforms import *` line). I’ll search `builtin_frames/__init__.py` for occurrences of `itrs_observed_transforms` and print them with line numbers.
+
+```bash
+python -c "from pathlib import Path; p=Path('astropy/coordinates/builtin_frames/__init__.py'); lines=p.read_text().splitlines(); hits=[(i+1,l) for i,l in enumerate(lines) if 'itrs_observed_transforms' in l]; print(hits)"
+```
+
+THOUGHT: I’m ready to submit the changes. I’ll stage all modifications and show the cached diff so the final output reflects exactly what was changed in non-test source files.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

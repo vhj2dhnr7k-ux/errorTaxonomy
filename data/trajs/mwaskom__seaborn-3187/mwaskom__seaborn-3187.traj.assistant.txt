@@ -1,0 +1,539 @@
+THOUGHT: I need to locate the seaborn code that formats legend labels (especially the ScalarFormatter offset handling mentioned in the PR). First step is to inspect the repository structure and confirm where the relevant scale/legend code lives.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because the flags got mangled into a non-ASCII character. I’ll rerun a plain ASCII `ls -la` in /testbed to view the repository contents and proceed to find the relevant seaborn source files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The PR points directly to seaborn/_core/scales.py where ScalarFormatter is used to generate tick/legend labels. Next I’ll open that file around the referenced lines to understand how legend labels are currently formatted and where the offset is being dropped.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '320,460p'
+```
+
+Need one command per response. We'll grep.
+THOUGHT: The legend tick labels are currently taken straight from `formatter.format_ticks(locs)` and stored, which drops any separate “offset text” that Matplotlib’s `ScalarFormatter` would normally show (e.g., `1e6`). I need to find where `Scale._legend` is later consumed so we can incorporate the formatter’s offset (via `get_offset()` or related state) into either the legend title or the labels.
+
+```bash
+cd /testbed && rg -n "_legend" seaborn/_core
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to find all references to `_legend` within seaborn/_core and identify where the legend labels/titles are built from the stored `(locs, labels)` tuple.
+
+```bash
+cd /testbed && grep -RIn "_legend" seaborn/_core
+```
+
+THOUGHT: The stored `_legend` values/labels are pulled in `plot.py` when constructing legend contents. I need to inspect that code path to see how labels and titles are assembled, and then decide whether to append the ScalarFormatter offset to the legend title or incorporate it into each label.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/plot.py | sed -n '1520,1660p'
+```
+
+THOUGHT: To fix this cleanly, I need to understand how `Scale._legend` is defined and what structure it supports (currently a `(values, labels)` tuple). If we need to carry additional metadata like a formatter “offset text”, we may need to extend that structure in a backwards-compatible way. Next I’ll inspect the beginning of `seaborn/_core/scales.py` where `_legend` is declared and how other scales populate it.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '1,120p'
+```
+
+THOUGHT: Before changing the legend formatting, I want to inspect the other `_legend` assignments (e.g., categorical/nominal scales) to ensure any added metadata like an offset title won’t interfere with existing behavior. I’ll view the relevant section around the earlier `_legend` assignment at line ~232 in `scales.py`.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '180,270p'
+```
+THOUGHT: Before changing the legend formatting, I want to inspect the other `_legend` assignments (e.g., categorical/nominal scales) to ensure any added metadata like an offset title won’t interfere with existing behavior. I’ll view the relevant section around the earlier `_legend` assignment at line ~232 in `scales.py`.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '180,270p'
+```
+THOUGHT: Before changing the legend formatting, I want to inspect the other `_legend` assignments (e.g., categorical/nominal scales) to ensure any added metadata like an offset title won’t interfere with existing behavior. I’ll view the relevant section around the earlier `_legend` assignment at line ~232 in `scales.py`.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '180,270p'
+```
+THOUGHT: Before implementing an offset-aware legend fix, I need to inspect how other scale types populate `_legend` (e.g., nominal/categorical) so that adding any extra legend metadata (like an offset string for the title) won’t conflict with existing behavior. I’ll view the section of `scales.py` around the other `_legend` assignment.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '180,270p'
+```
+
+THOUGHT: I need to inspect how other scale types assign `_legend` (e.g., nominal/categorical) so any change to carry offset information for continuous scales won’t break existing legend handling. I’ll view the portion of `scales.py` around the earlier `_legend` assignment.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '180,270p'
+```
+
+THOUGHT: To implement an offset-aware legend, I need to see how continuous scales choose and configure the Matplotlib formatter (specifically where `ScalarFormatter` is instantiated). I’ll search within `seaborn/_core/scales.py` for `ScalarFormatter` usage to understand current behavior and where to hook in offset extraction.
+
+```bash
+cd /testbed && grep -n "ScalarFormatter" -n seaborn/_core/scales.py
+```
+
+THOUGHT: I need to inspect the `_get_formatter` implementation around where `ScalarFormatter()` is created, because we may need to call `formatter.set_locs(...)` and/or read `formatter.get_offset()` after formatting ticks to build correct legend labels/title. I’ll open that part of the file.
+
+```bash
+cd /testbed && nl -ba seaborn/_core/scales.py | sed -n '600,720p'
+```
+
+Need obey one bash code block one command. We'll do python - <<'PY' ...
+THOUGHT: I’ll implement an offset-aware legend for continuous scales by capturing the formatter’s offset string (e.g., “1e6”) after `format_ticks` runs, storing it alongside the legend values/labels, and then updating legend title construction to append that offset on a new line. This keeps labels compact while restoring the missing multiplicative context, and it’s backward-compatible with existing 2-tuple `_legend` values from other scales.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+# --- Edit seaborn/_core/scales.py ---
+scales_path = Path("seaborn/_core/scales.py")
+s = scales_path.read_text(encoding="utf-8")
+
+old_annot = "_legend: tuple[list[str], list[Any]] | None"
+new_annot = "_legend: tuple[list[Any], list[str]] | tuple[list[Any], list[str], str] | None"
+if old_annot not in s:
+    raise SystemExit("Expected _legend annotation not found (scales.py).")
+s = s.replace(old_annot, new_annot, 1)
+
+old_block = (
+    "            labels = axis.major.formatter.format_ticks(locs)\n"
+    "            new._legend = list(locs), list(labels)\n"
+)
+if old_block not in s:
+    raise SystemExit("Expected legend formatting block not found (scales.py).")
+
+new_block = (
+    "            formatter = axis.major.formatter\n"
+    "            labels = formatter.format_ticks(locs)\n"
+    "            offset = (getattr(formatter, \"get_offset\", lambda: \"\")() or \"\").strip()\n"
+    "            if offset:\n"
+    "                new._legend = list(locs), list(labels), offset\n"
+    "            else:\n"
+    "                new._legend = list(locs), list(labels)\n"
+)
+s = s.replace(old_block, new_block, 1)
+scales_path.write_text(s, encoding="utf-8")
+
+# --- Edit seaborn/_core/plot.py ---
+plot_path = Path("seaborn/_core/plot.py")
+p = plot_path.read_text(encoding="utf-8")
+
+# Update schema typing annotation (best-effort; keep it simple and flexible)
+old_schema_type = "tuple[tuple[str, str | int], list[str], tuple[list, list[str]]]"
+new_schema_type = "tuple[tuple[str, str | int], list[str], tuple[list, list[str]] | tuple[list, list[str], str]]"
+if old_schema_type in p:
+    p = p.replace(old_schema_type, new_schema_type, 1)
+
+# Update unpacking of var_legend + append offset to title
+needle = (
+    "            var_legend = scales[var]._legend\n"
+    "            if var_legend is not None:\n"
+    "                values, labels = var_legend\n"
+)
+if needle not in p:
+    raise SystemExit("Expected var_legend unpacking block not found (plot.py).")
+
+replacement = (
+    "            var_legend = scales[var]._legend\n"
+    "            if var_legend is not None:\n"
+    "                if len(var_legend) == 3:\n"
+    "                    values, labels, offset = var_legend\n"
+    "                else:\n"
+    "                    values, labels = var_legend\n"
+    "                    offset = \"\"\n"
+)
+p = p.replace(needle, replacement, 1)
+
+# Insert title modification just after resolve_label line
+resolve_line = "                    title = self._resolve_label(p, var, data.names[var])\n"
+if resolve_line not in p:
+    raise SystemExit("Expected title resolve line not found (plot.py).")
+
+if "title = f\"{title}\\n{offset}\"" not in p:
+    p = p.replace(
+        resolve_line,
+        resolve_line + "                    if offset:\n                        title = f\"{title}\\n{offset}\"\n",
+        1
+    )
+
+plot_path.write_text(p, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now that the code is changed, I need to verify the fix reproduces the original scenario and that the legend title includes the ScalarFormatter offset (e.g., `1e6`). I’ll run a small non-interactive script using the Agg backend to build the plot and then print the legend title text so we can confirm the offset is present.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import seaborn as sns
+import seaborn.objects as so
+
+penguins = sns.load_dataset("penguins").dropna()
+penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
+
+p = (
+    so.Plot(
+        penguins, x="bill_length_mm", y="bill_depth_mm",
+        color="species", pointsize="body_mass_mg",
+    )
+    .add(so.Dot())
+)
+
+fig = p.plot()._figure
+# seaborn.objects makes one or more legends on the figure
+titles = [leg.get_title().get_text() for leg in fig.legends]
+print("Legend titles:")
+for t in titles:
+    print(repr(t))
+PY
+```
+
+THOUGHT: The objects example didn’t generate a pointsize legend in this environment, so I’ll reproduce using `sns.scatterplot` with `size=body_mass_mg` (the PR says it reproduces there too). Then I’ll print out the legend title/labels to confirm the offset text (e.g. “1e6”) is now included (likely in the title as implemented).
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+penguins = sns.load_dataset("penguins").dropna()
+penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
+
+ax = sns.scatterplot(
+    data=penguins,
+    x="bill_length_mm", y="bill_depth_mm",
+    hue="species", size="body_mass_mg",
+)
+
+leg = ax.get_legend()
+print("Legend title:", repr(leg.get_title().get_text()))
+texts = [t.get_text() for t in leg.get_texts()]
+print("Legend labels (first 20):")
+for t in texts[:20]:
+    print(repr(t))
+PY
+```
+
+THOUGHT: The objects API merges multiple legends into a single `fig.legends[0]`, so looking only at the legend title can miss updates applied to secondary legend “titles” (which become text entries inside the legend box). I’ll re-run the objects example and print all legend text strings, so we can see whether the pointsize legend is present and whether our appended offset appears anywhere.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import seaborn as sns
+import seaborn.objects as so
+
+penguins = sns.load_dataset("penguins").dropna()
+penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
+
+fig = (
+    so.Plot(
+        penguins, x="bill_length_mm", y="bill_depth_mm",
+        color="species", pointsize="body_mass_mg",
+    )
+    .add(so.Dot())
+    .plot()
+    ._figure
+)
+
+print("Number of fig.legends:", len(fig.legends))
+if fig.legends:
+    leg = fig.legends[0]
+    print("Legend title:", repr(leg.get_title().get_text()))
+    texts = [t.get_text() for t in leg.get_texts()]
+    print("Legend texts:")
+    for t in texts:
+        print(repr(t))
+PY
+```
+
+THOUGHT: The objects-API path I modified doesn’t seem to be exercised by `sns.scatterplot`, where the size legend still shows scaled labels without the offset. To fix the full issue described in the PR, I need to find where seaborn builds legend labels for semantic mappings (e.g., size) in the classic API and see if it similarly calls a Matplotlib formatter without incorporating `ScalarFormatter.get_offset()`. I’ll search the codebase for `format_ticks(` usage.
+
+```bash
+cd /testbed && grep -RIn "format_ticks" seaborn | head -n 50
+```
+
+THOUGHT: `sns.scatterplot` uses the classic relational plotting code path, and the search shows another relevant place in `seaborn/utils.py` where tick/legend levels are formatted. I need to inspect that section to see how labels are produced and whether the ScalarFormatter offset is being dropped there as well.
+
+```bash
+cd /testbed && nl -ba seaborn/utils.py | sed -n '660,760p'
+```
+
+THOUGHT: The classic seaborn API (used by `scatterplot`) formats “brief” numeric legend entries via `locator_to_legend_entries` in `seaborn/utils.py`, which uses `ScalarFormatter` but drops its offset text. I need to find all call sites of `locator_to_legend_entries` so I can update them (and potentially the function signature) to incorporate `ScalarFormatter.get_offset()` into the legend label/title consistently.
+
+```bash
+cd /testbed && grep -RIn "locator_to_legend_entries" seaborn | head -n 50
+```
+
+THOUGHT: The offset-aware formatting needs to propagate from `locator_to_legend_entries` into `relational.py` where the size (and hue) legend entries are created. I’ll inspect the relevant section of `seaborn/relational.py` around the calls so I can decide whether to append the offset to the legend title or adjust labels.
+
+```bash
+cd /testbed && nl -ba seaborn/relational.py | sed -n '200,340p'
+```
+
+THOUGHT: The remaining bug is in the classic API (`scatterplot`), which formats “brief” numeric legend entries in `locator_to_legend_entries` (seaborn/utils.py) using `ScalarFormatter` but never includes `ScalarFormatter.get_offset()`. I’ll update that helper to return the offset string alongside the formatted levels, and then update `seaborn/relational.py` to append that offset to the relevant legend title/subtitle (for both hue and size), including the single-legend case where subtitles aren’t used.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+# --- Patch seaborn/utils.py ---
+utils_path = Path("seaborn/utils.py")
+u = utils_path.read_text(encoding="utf-8")
+
+if "def locator_to_legend_entries(locator, limits, dtype):" not in u:
+    raise SystemExit("locator_to_legend_entries signature not found")
+
+u = u.replace(
+    "def locator_to_legend_entries(locator, limits, dtype):",
+    "def locator_to_legend_entries(locator, limits, dtype):",
+    1
+)
+
+# Modify return block to include offset
+old_return = "    return raw_levels, formatted_levels\n"
+if old_return not in u:
+    raise SystemExit("Expected return statement not found in utils.py")
+
+if "offset = (formatter.get_offset()" not in u:
+    u = u.replace(
+        old_return,
+        "    offset = (getattr(formatter, \"get_offset\", lambda: \"\")() or \"\").strip()\n"
+        "    return raw_levels, formatted_levels, offset\n",
+        1
+    )
+else:
+    # already patched somehow
+    pass
+
+# Update docstring line (optional, best-effort)
+u = u.replace(
+    '    """Return levels and formatted levels for brief numeric legends."""',
+    '    """Return levels, formatted levels, and an offset string for brief numeric legends."""',
+    1
+)
+
+utils_path.write_text(u, encoding="utf-8")
+
+# --- Patch seaborn/relational.py ---
+rel_path = Path("seaborn/relational.py")
+r = rel_path.read_text(encoding="utf-8")
+
+# Hue call site
+r_old = "            hue_levels, hue_formatted_levels = locator_to_legend_entries(\n"
+if r_old not in r:
+    raise SystemExit("Hue locator_to_legend_entries call not found")
+r = r.replace(
+    r_old,
+    "            hue_levels, hue_formatted_levels, hue_offset = locator_to_legend_entries(\n",
+    1
+)
+
+# Ensure hue_offset defined on other branches
+r = r.replace(
+    "        elif self._hue_map.levels is None:\n"
+    "            hue_levels = hue_formatted_levels = []\n"
+    "        else:\n"
+    "            hue_levels = hue_formatted_levels = self._hue_map.levels\n",
+    "        elif self._hue_map.levels is None:\n"
+    "            hue_levels = hue_formatted_levels = []\n"
+    "            hue_offset = \"\"\n"
+    "        else:\n"
+    "            hue_levels = hue_formatted_levels = self._hue_map.levels\n"
+    "            hue_offset = \"\"\n",
+    1
+)
+
+# If only one legend (legend_title set), append hue_offset to legend_title when appropriate
+insert_after = "            hue_levels, hue_formatted_levels, hue_offset = locator_to_legend_entries(\n"
+idx = r.find(insert_after)
+if idx == -1:
+    raise SystemExit("Couldn't locate hue insertion point")
+# We'll insert later, after hue_levels computed, by replacing the comment line before subtitle
+needle = "        # Add the hue semantic subtitle\n"
+if needle not in r:
+    raise SystemExit("Hue subtitle block anchor not found")
+
+if "legend_title == self.variables.get(\"hue\"" not in r:
+    r = r.replace(
+        needle,
+        "        if legend_title and legend_title == self.variables.get(\"hue\", None) and hue_offset:\n"
+        "            legend_title = f\"{legend_title}\\n{hue_offset}\"\n\n"
+        + needle,
+        1
+    )
+
+# Modify hue subtitle label to include offset when present
+hue_subtitle_block = (
+    "        if not legend_title and self.variables.get(\"hue\", None) is not None:\n"
+    "            update((self.variables[\"hue\"], \"title\"),\n"
+    "                   self.variables[\"hue\"], **title_kws)\n"
+)
+if hue_subtitle_block not in r:
+    raise SystemExit("Hue subtitle block not found (exact match)")
+
+r = r.replace(
+    hue_subtitle_block,
+    "        if not legend_title and self.variables.get(\"hue\", None) is not None:\n"
+    "            subtitle = self.variables[\"hue\"]\n"
+    "            if hue_offset:\n"
+    "                subtitle = f\"{subtitle}\\n{hue_offset}\"\n"
+    "            update((self.variables[\"hue\"], \"title\"),\n"
+    "                   subtitle, **title_kws)\n",
+    1
+)
+
+# Size call site
+s_old = "            size_levels, size_formatted_levels = locator_to_legend_entries(\n"
+if s_old not in r:
+    raise SystemExit("Size locator_to_legend_entries call not found")
+r = r.replace(
+    s_old,
+    "            size_levels, size_formatted_levels, size_offset = locator_to_legend_entries(\n",
+    1
+)
+
+# Ensure size_offset defined on other branches
+r = r.replace(
+    "        elif self._size_map.levels is None:\n"
+    "            size_levels = size_formatted_levels = []\n"
+    "        else:\n"
+    "            size_levels = size_formatted_levels = self._size_map.levels\n",
+    "        elif self._size_map.levels is None:\n"
+    "            size_levels = size_formatted_levels = []\n"
+    "            size_offset = \"\"\n"
+    "        else:\n"
+    "            size_levels = size_formatted_levels = self._size_map.levels\n"
+    "            size_offset = \"\"\n",
+    1
+)
+
+# Append size_offset to legend_title when size is the only legend
+needle2 = "        # Add the size semantic subtitle\n"
+if needle2 not in r:
+    raise SystemExit("Size subtitle block anchor not found")
+if "legend_title == self.variables.get(\"size\"" not in r:
+    r = r.replace(
+        needle2,
+        "        if legend_title and legend_title == self.variables.get(\"size\", None) and size_offset:\n"
+        "            legend_title = f\"{legend_title}\\n{size_offset}\"\n\n"
+        + needle2,
+        1
+    )
+
+# Modify size subtitle label to include offset when present
+size_subtitle_block = (
+    "        if not legend_title and self.variables.get(\"size\", None) is not None:\n"
+    "            update((self.variables[\"size\"], \"title\"),\n"
+    "                   self.variables[\"size\"], **title_kws)\n"
+)
+if size_subtitle_block not in r:
+    raise SystemExit("Size subtitle block not found (exact match)")
+
+r = r.replace(
+    size_subtitle_block,
+    "        if not legend_title and self.variables.get(\"size\", None) is not None:\n"
+    "            subtitle = self.variables[\"size\"]\n"
+    "            if size_offset:\n"
+    "                subtitle = f\"{subtitle}\\n{size_offset}\"\n"
+    "            update((self.variables[\"size\"], \"title\"),\n"
+    "                   subtitle, **title_kws)\n",
+    1
+)
+
+rel_path.write_text(r, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I’ll rerun the `sns.scatterplot` reproduction and check the legend texts. For multi-part legends, the “subtitles” are text entries inside the legend; my fix should make the size subtitle read like `body_mass_mg\n1e6` (or similar), restoring the missing scale factor.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import seaborn as sns
+
+penguins = sns.load_dataset("penguins").dropna()
+penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
+
+ax = sns.scatterplot(
+    data=penguins,
+    x="bill_length_mm", y="bill_depth_mm",
+    hue="species", size="body_mass_mg",
+)
+
+leg = ax.get_legend()
+print("Legend title:", repr(leg.get_title().get_text()))
+texts = [t.get_text() for t in leg.get_texts()]
+print("Legend texts:")
+for t in texts:
+    print(repr(t))
+PY
+```
+
+THOUGHT: I should confirm the “single sub-legend” case works too: when only `size` is mapped, seaborn uses the legend title (not an internal subtitle). My patch should append the ScalarFormatter offset to `legend_title` in that situation. I’ll run a minimal `scatterplot` with only `size` semantics and print the legend title/texts.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import seaborn as sns
+
+penguins = sns.load_dataset("penguins").dropna()
+penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
+
+ax = sns.scatterplot(
+    data=penguins,
+    x="bill_length_mm", y="bill_depth_mm",
+    size="body_mass_mg",
+)
+
+leg = ax.get_legend()
+print("Legend title:", repr(leg.get_title().get_text()))
+print("Legend texts:")
+for t in leg.get_texts():
+    print(repr(t.get_text()))
+PY
+```
+
+THOUGHT: With the bug fixed in both the objects-scale path and the classic scatterplot path, I should quickly sanity-check that the code still imports and there are no syntax/type issues from changing `_legend` shape. I’ll run a minimal import and smoke plot creation for both APIs.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+
+import seaborn as sns
+import seaborn.objects as so
+
+# Classic API smoke
+penguins = sns.load_dataset("penguins").dropna()
+penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
+ax = sns.scatterplot(data=penguins, x="bill_length_mm", y="bill_depth_mm", size="body_mass_mg")
+ax.figure.canvas.draw()
+
+# Objects API smoke
+p = so.Plot(penguins, x="bill_length_mm", y="bill_depth_mm", pointsize="body_mass_mg").add(so.Dot())
+fig = p.plot()._figure
+fig.canvas.draw()
+
+print("OK")
+PY
+```
+
+THOUGHT: Now I’ll review the diff to ensure only source files (non-tests) were modified and the changes are consistent. Then I can stage and submit. I’ll show the git diff first.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff looks correct and limited to source files. I’m ready to stage the changes and provide the final cached diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

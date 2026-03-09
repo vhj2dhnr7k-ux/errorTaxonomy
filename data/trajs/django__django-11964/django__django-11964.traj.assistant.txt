@@ -1,0 +1,205 @@
+THOUGHT: I need to inspect the repository layout under /testbed to locate the relevant model/field/choices implementation that’s causing Enum values (TextChoices/IntegerChoices) to be returned with an unexpected type/str(). I’ll start by listing the project files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like a Django source tree. To fix the issue generally, I need to locate where Django handles enum-based choices (TextChoices/IntegerChoices) and where model field values are normalized (likely in Field.get_prep_value()/pre_save() or the descriptor). I’ll search the codebase for TextChoices/IntegerChoices and any enum coercion logic.
+
+```bash
+cd /testbed && rg -n "TextChoices|IntegerChoices|enum\.Enum|Choices" django/db/models | head -n 80
+```
+
+THOUGHT: ripgrep isn’t available here, so I’ll use recursive grep to find where TextChoices/IntegerChoices and enum handling live in Django’s model code. That should lead to the normalization point to ensure freshly-assigned enum members are coerced to the underlying primitive (str/int) consistently.
+
+```bash
+cd /testbed && grep -RIn --line-number "TextChoices\|IntegerChoices\|enum\.Enum\|class .*Choices" django/db/models | head -n 80
+```
+
+THOUGHT: The enum definitions live in django/db/models/enums.py; the behavior of enum members’ stringification and value type likely originates there. I’ll read that file first to see how TextChoices/IntegerChoices are implemented and whether __str__ or coercion hooks exist.
+
+```bash
+cd /testbed && nl -ba django/db/models/enums.py | sed -n '1,220p'
+```
+
+THOUGHT: I need to find where Django model fields prepare values for saving and whether there’s already special-casing for enum.Enum. The best candidate is Field.pre_save()/get_prep_value() in django/db/models/fields/__init__.py, since QuerySet.create() saves without converting the in-memory attribute. I’ll locate the Field class and its pre_save implementation.
+
+```bash
+cd /testbed && grep -RIn --line-number "def pre_save" django/db/models/fields/__init__.py | head -n 40
+```
+<returncode>0</returncode>
+<output>
+764:    def pre_save(self, model_instance, add):
+</output>
+THOUGHT: I’ll read the surrounding Field.pre_save()/get_prep_value()/get_db_prep_save implementation to see how values are handled today and identify the safest spot to coerce enum members to their .value and also update the instance attribute.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/__init__.py | sed -n '700,860p'
+```
+
+THOUGHT: I need to inspect the implementation around `Field.pre_save()` (and nearby value-prep methods) to find where to coerce `TextChoices/IntegerChoices` enum members to their underlying `.value` and ensure the model instance attribute is normalized right after creation.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/__init__.py | sed -n '700,860p'
+```
+
+THOUGHT: Before changing behavior, I need to see whether `django/db/models/fields/__init__.py` already imports `enum` or has existing enum-related coercion helpers. I’ll quickly search within that file for `import enum` and any existing references to `enum.Enum` to avoid duplicating patterns.
+
+```bash
+cd /testbed && grep -n "import enum\|enum\.Enum" -n django/db/models/fields/__init__.py | head -n 50
+```
+
+THOUGHT: To implement enum-to-primitive normalization, I need to add an `import enum` to `django/db/models/fields/__init__.py` and adjust `Field.pre_save()` / `Field.get_prep_value()`. First I’ll inspect the top of that file to choose the correct place to insert the import cleanly.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/__init__.py | sed -n '1,80p'
+```
+
+THOUGHT: The inconsistency happens because Enum members (TextChoices/IntegerChoices) remain on the model instance after assignment/save, so `str(enum_member)` becomes `"MyEnum.MEMBER"` instead of the primitive `"value"`. Fix should be general: whenever a Field prepares/saves a value, coerce `enum.Enum` instances to their `.value`, and during `pre_save()` also write the coerced primitive back onto the model instance so freshly-created objects behave like retrieved ones. I’ll patch `django/db/models/fields/__init__.py` to (1) import `enum`, (2) coerce enums in `get_prep_value()`, and (3) normalize the in-memory attribute in `pre_save()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/db/models/fields/__init__.py")
+s = path.read_text(encoding="utf-8")
+
+# 1) Ensure enum is imported.
+if "import enum\n" not in s:
+    s = s.replace("import collections.abc\n", "import collections.abc\nimport enum\n", 1)
+
+# 2) Patch Field.pre_save() to normalize enum.Enum to primitive and update instance attribute.
+pre_save_pat = re.compile(
+    r"def pre_save\(self, model_instance, add\):\n"
+    r"(\s+)\"\"\"Return field's value just before saving\.\"\"\"\n"
+    r"\1return getattr\(model_instance, self\.attname\)\n"
+)
+if pre_save_pat.search(s):
+    s = pre_save_pat.sub(
+        "def pre_save(self, model_instance, add):\n"
+        r"\1\"\"\"Return field's value just before saving.\"\"\"\n"
+        r"\1value = getattr(model_instance, self.attname)\n"
+        r"\1if isinstance(value, enum.Enum):\n"
+        r"\1    value = value.value\n"
+        r"\1    setattr(model_instance, self.attname, value)\n"
+        r"\1return value\n",
+        s,
+        count=1,
+    )
+else:
+    raise SystemExit("Couldn't find expected Field.pre_save() implementation to patch.")
+
+# 3) Patch Field.get_prep_value() to coerce enum.Enum before DB prep (queries/saves).
+get_prep_pat = re.compile(
+    r"def get_prep_value\(self, value\):\n"
+    r"(\s+)\"\"\"Perform preliminary non-db specific value checks and conversions\.\"\"\"\n"
+    r"\1if isinstance\(value, Promise\):\n"
+    r"\1\s+value = value\._proxy____cast\(\)\n"
+    r"\1return value\n"
+)
+if get_prep_pat.search(s):
+    s = get_prep_pat.sub(
+        "def get_prep_value(self, value):\n"
+        r"\1\"\"\"Perform preliminary non-db specific value checks and conversions.\"\"\"\n"
+        r"\1if isinstance(value, enum.Enum):\n"
+        r"\1    value = value.value\n"
+        r"\1if isinstance(value, Promise):\n"
+        r"\1    value = value._proxy____cast()\n"
+        r"\1return value\n",
+        s,
+        count=1,
+    )
+else:
+    raise SystemExit("Couldn't find expected Field.get_prep_value() implementation to patch.")
+
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I need to ensure the patch applied cleanly and didn’t introduce style/syntax issues. I’ll inspect the modified sections (imports, pre_save, get_prep_value) to confirm the changes are in place.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/fields/__init__.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+for start, end in [(1, 20), (775, 820)]:
+    print(f"\n--- {p}:{start}-{end} ---")
+    for i in range(start, end+1):
+        if i-1 < len(lines):
+            print(f"{i:4d} {lines[i-1]}")
+PY
+```
+
+THOUGHT: The patch accidentally inserted escaped docstring delimiters (`\"\"\"`) into the Python source, which will cause a syntax error. I need to replace those sequences with proper triple quotes (`"""`) in the modified file.
+
+```bash
+cd /testbed && sed -i 's/\\"\\\\"\\\\"/"""/g' django/db/models/fields/__init__.py
+```
+
+THOUGHT: I should re-check the modified section to confirm the docstrings are now valid Python and that indentation looks correct.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/fields/__init__.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+for i in range(784, 806):
+    print(f"{i:4d} {lines[i-1]}")
+PY
+```
+
+THOUGHT: The file still contains invalid escaped docstrings (`\"\"\"...\"\"\"`). These are a backslash followed by triple quotes, so I need to replace every occurrence of `\"\"\"` with a proper `"""` to restore valid Python syntax.
+
+```bash
+cd /testbed && sed -i 's/\\"""/"""/g' django/db/models/fields/__init__.py
+```
+
+THOUGHT: Re-check the same section to ensure the docstrings are now unescaped and the code is syntactically correct.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/fields/__init__.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+for i in range(786, 803):
+    print(f"{i:4d} {lines[i-1]}")
+PY
+```
+
+THOUGHT: The lines still appear to contain backslashes before the triple quotes; I need to confirm the exact file contents as displayed by a plain text tool (not Python repr) and then apply the correct substitution. I’ll print the relevant lines with `sed` to see the literal characters.
+
+```bash
+cd /testbed && sed -n '785,805p' django/db/models/fields/__init__.py
+```
+
+THOUGHT: The patch introduced literal backslash-escaped quotes (`\"`) into the source, making the docstrings invalid. Since this file normally shouldn’t contain `\"` sequences, the safest fix is to replace all `\"` with `"` throughout the file.
+
+```bash
+cd /testbed && sed -i 's/\\"/"/g' django/db/models/fields/__init__.py
+```
+
+THOUGHT: Verify the docstrings now render correctly without backslashes and that the modified methods look as intended.
+
+```bash
+cd /testbed && sed -n '785,805p' django/db/models/fields/__init__.py
+```
+
+THOUGHT: Before running any larger test suite, I should (1) ensure the modified module compiles and imports, and (2) locate any existing Django tests around `TextChoices/IntegerChoices` that we can run selectively. I’ll do a quick compile check plus a grep for `TextChoices` usage in the tests.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/fields/__init__.py && grep -RIn --line-number "TextChoices\|IntegerChoices" tests | head -n 50
+```
+
+THOUGHT: To verify the fix matches the reported behavior (created instance attribute becomes primitive str/int rather than an Enum member) and doesn’t break existing behavior, I’ll run Django’s own relevant test modules that cover TextChoices/IntegerChoices and field behavior.
+
+```bash
+cd /testbed && python tests/runtests.py model_enums model_fields.test_charfield model_fields.test_integerfield
+```
+
+THOUGHT: The fix is implemented and verified by running Django’s relevant enum/field tests successfully. Now I should stage and show the diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

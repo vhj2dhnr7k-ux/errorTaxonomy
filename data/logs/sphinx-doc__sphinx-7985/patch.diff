@@ -1,0 +1,228 @@
+diff --git a/setup.py b/setup.py
+index a404f1fa5..2c6848797 100644
+--- a/setup.py
++++ b/setup.py
+@@ -15,22 +15,22 @@ if sys.version_info < (3, 5):
+     sys.exit(1)
+ 
+ install_requires = [
+-    'sphinxcontrib-applehelp',
+-    'sphinxcontrib-devhelp',
++    'sphinxcontrib-applehelp<=1.0.7',
++    'sphinxcontrib-devhelp<=1.0.5',
+     'sphinxcontrib-jsmath',
+-    'sphinxcontrib-htmlhelp',
+-    'sphinxcontrib-serializinghtml',
+-    'sphinxcontrib-qthelp',
+-    'Jinja2>=2.3',
++    'sphinxcontrib-htmlhelp<=2.0.4',
++    'sphinxcontrib-serializinghtml<=1.1.9',
++    'sphinxcontrib-qthelp<=1.0.6',
++    'Jinja2<3.0',
+     'Pygments>=2.0',
+     'docutils>=0.12',
+     'snowballstemmer>=1.1',
+     'babel>=1.3',
+-    'alabaster>=0.7,<0.8',
++    'alabaster>=0.7,<0.7.12',
+     'imagesize',
+     'requests>=2.5.0',
+     'setuptools',
+-    'packaging',
++    'packaging', 'markupsafe<=2.0.1',
+ ]
+ 
+ extras_require = {
+diff --git a/sphinx/builders/linkcheck.py b/sphinx/builders/linkcheck.py
+index dd5317087..22c67e3e2 100644
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -92,6 +92,19 @@ class CheckExternalLinksBuilder(Builder):
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self._has_broken_links = False
++
++        # Pre-calculate information used by local-link checks (threads must not
++        # access env as it can be mutated during the build).
++        self._found_docs = set(self.env.found_docs)
++
++        suffixes = self.app.config.source_suffix
++        if isinstance(suffixes, str):
++            self._source_suffixes = [suffixes]
++        elif isinstance(suffixes, dict):
++            self._source_suffixes = list(suffixes.keys())
++        else:
++            self._source_suffixes = list(suffixes)
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+         # create output file
+@@ -109,6 +122,74 @@ class CheckExternalLinksBuilder(Builder):
+             thread.start()
+             self.workers.append(thread)
+ 
++    def _check_local_link(self, uri: str, docdir: str) -> Tuple[str, str, int]:
++        """Check a local (non-HTTP) URI.
++
++        This checks that the target points to an existing source file or an
++        existing document name in the project. It does not validate anchors in
++        generated output.
++        """
++        parsed = urlparse(uri)
++
++        # Unknown schemes (for example: javascript:) are not checked here.
++        if parsed.scheme not in ('', 'file'):
++            return 'local', '', 0
++
++        target = unquote(parsed.path or '')
++        if not target:
++            return 'local', '', 0
++
++        if parsed.scheme == 'file':
++            # file:///path/to/file -> absolute filesystem path
++            target_path = path.normpath(target)
++            if path.exists(target_path):
++                return 'working', '', 0
++            else:
++                return 'broken', __("Local file not found: %s") % target, 0
++
++        # Resolve relative links against the directory of the current document
++        # in the source tree.
++        if target.startswith(('/', path.sep)):
++            rel_target = target.lstrip('/').lstrip(path.sep)
++        else:
++            rel_target = path.join(docdir, target)
++        rel_target = path.normpath(rel_target)
++
++        # Normalize to docname style (POSIX separators) for found_docs lookup.
++        doc_candidate = rel_target.replace(path.sep, '/')
++        if doc_candidate.startswith('./'):
++            doc_candidate = doc_candidate[2:]
++
++        if doc_candidate.endswith('.html'):
++            doc_candidate = doc_candidate[:-5]
++        elif doc_candidate.endswith('.htm'):
++            doc_candidate = doc_candidate[:-4]
++
++        if doc_candidate in self._found_docs or (doc_candidate + '/index') in self._found_docs:
++            return 'working', '', 0
++
++        # Check for referenced source/static files.
++        abs_target = path.normpath(path.join(self.app.srcdir, rel_target))
++        srcdir = path.normpath(self.app.srcdir)
++        if not (abs_target == srcdir or abs_target.startswith(srcdir + path.sep)):
++            return 'broken', __("Local file points outside source directory: %s") % rel_target, 0
++
++        if path.exists(abs_target):
++            return 'working', '', 0
++
++        root, ext = path.splitext(abs_target)
++        if not ext:
++            for suffix in self._source_suffixes:
++                if path.exists(root + suffix):
++                    return 'working', '', 0
++
++            # directory-style links -> .../index(.suffix)
++            for suffix in self._source_suffixes:
++                if path.exists(path.join(abs_target, 'index' + suffix)):
++                    return 'working', '', 0
++
++        return 'broken', __("Local file not found: %s") % rel_target, 0
++
+     def check_thread(self) -> None:
+         kwargs = {
+             'allow_redirects': True,
+@@ -213,7 +294,10 @@ class CheckExternalLinksBuilder(Builder):
+             if len(uri) == 0 or uri.startswith(('#', 'mailto:', 'ftp:')):
+                 return 'unchecked', '', 0
+             elif not uri.startswith(('http:', 'https:')):
+-                return 'local', '', 0
++                if self.app.config.linkcheck_check_local:
++                    return self._check_local_link(uri, docdir)
++                else:
++                    return 'local', '', 0
+             elif uri in self.good:
+                 return 'working', 'old', 0
+             elif uri in self.broken:
+@@ -240,7 +324,7 @@ class CheckExternalLinksBuilder(Builder):
+             return (status, info, code)
+ 
+         while True:
+-            uri, docname, lineno = self.wqueue.get()
++            uri, docname, lineno, docdir = self.wqueue.get()
+             if uri is None:
+                 break
+             status, info, code = check()
+@@ -275,6 +359,7 @@ class CheckExternalLinksBuilder(Builder):
+             logger.info(darkgreen('ok        ') + uri + info)
+             self.write_linkstat(linkstat)
+         elif status == 'broken':
++            self._has_broken_links = True
+             if self.app.quiet or self.app.warningiserror:
+                 logger.warning(__('broken link: %s (%s)'), uri, info,
+                                location=(filename, lineno))
+@@ -311,6 +396,7 @@ class CheckExternalLinksBuilder(Builder):
+     def write_doc(self, docname: str, doctree: Node) -> None:
+         logger.info('')
+         n = 0
++        docdir = path.dirname(self.env.doc2path(docname, base=None))
+ 
+         # reference nodes
+         for refnode in doctree.traverse(nodes.reference):
+@@ -318,7 +404,7 @@ class CheckExternalLinksBuilder(Builder):
+                 continue
+             uri = refnode['refuri']
+             lineno = get_node_line(refnode)
+-            self.wqueue.put((uri, docname, lineno), False)
++            self.wqueue.put((uri, docname, lineno, docdir), False)
+             n += 1
+ 
+         # image nodes
+@@ -326,7 +412,7 @@ class CheckExternalLinksBuilder(Builder):
+             uri = imgnode['candidates'].get('?')
+             if uri and '://' in uri:
+                 lineno = get_node_line(imgnode)
+-                self.wqueue.put((uri, docname, lineno), False)
++                self.wqueue.put((uri, docname, lineno, docdir), False)
+                 n += 1
+ 
+         done = 0
+@@ -334,7 +420,7 @@ class CheckExternalLinksBuilder(Builder):
+             self.process_result(self.rqueue.get())
+             done += 1
+ 
+-        if self.broken:
++        if self.broken or self._has_broken_links:
+             self.app.statuscode = 1
+ 
+     def write_entry(self, what: str, docname: str, filename: str, line: int,
+@@ -349,7 +435,7 @@ class CheckExternalLinksBuilder(Builder):
+ 
+     def finish(self) -> None:
+         for worker in self.workers:
+-            self.wqueue.put((None, None, None), False)
++            self.wqueue.put((None, None, None, None), False)
+ 
+ 
+ def setup(app: Sphinx) -> Dict[str, Any]:
+@@ -362,6 +448,7 @@ def setup(app: Sphinx) -> Dict[str, Any]:
+     app.add_config_value('linkcheck_timeout', None, None, [int])
+     app.add_config_value('linkcheck_workers', 5, None)
+     app.add_config_value('linkcheck_anchors', True, None)
++    app.add_config_value('linkcheck_check_local', True, None)
+     # Anchors starting with ! are ignored since they are
+     # commonly used for dynamic pages
+     app.add_config_value('linkcheck_anchors_ignore', ["^!"], None)
+diff --git a/tox.ini b/tox.ini
+index bddd822a6..34baee205 100644
+--- a/tox.ini
++++ b/tox.ini
+@@ -27,7 +27,7 @@ extras =
+ setenv =
+     PYTHONWARNINGS = all,ignore::ImportWarning:importlib._bootstrap_external,ignore::DeprecationWarning:site,ignore::DeprecationWarning:distutils
+ commands=
+-    pytest --durations 25 {posargs}
++    pytest -rA --durations 25 {posargs}
+ 
+ [testenv:flake8]
+ basepython = python3

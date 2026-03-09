@@ -1,0 +1,218 @@
+THOUGHT: I need to locate where `FilteredRelation` is implemented and how query aliases/joins are deduplicated. First step is to inspect the repository structure and find the relevant Django ORM source files under the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find where Django stores/keys `FilteredRelation` definitions and where joins are reused/deduplicated. I’ll search the source for `FilteredRelation` and any structures like `_filtered_relations` that could cause collisions when the same relation path is used with different conditions.
+
+```bash
+cd /testbed && rg -n "class FilteredRelation|FilteredRelation\(|_filtered_relations|filtered_relation" django/db/models
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate `FilteredRelation` and related internal attributes in the ORM code. This will point me to the join/alias logic that’s currently causing one filtered join to override/ignore the other.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -E "class FilteredRelation|FilteredRelation\(|_filtered_relations|filtered_relation" django/db/models
+```
+
+THOUGHT: The grep output suggests join deduplication is likely happening in `django/db/models/sql/datastructures.py`, where `Join` equality explicitly ignores `filtered_relation`. That would cause two joins on the same path but with different `FilteredRelation` conditions to be considered identical and thus reused, explaining why only one SQL JOIN is emitted. Next I’ll inspect that file (and the relevant section) to confirm.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/datastructures.py | sed -n '1,240p'
+```
+
+THOUGHT: The `Join.equals()` method explicitly ignores `filtered_relation`, which likely causes the ORM to treat two joins with different `FilteredRelation` conditions as identical and reuse a single JOIN alias. To confirm, I need to inspect where `Join.equals()` is used during join reuse/deduplication in `django/db/models/sql/query.py`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '740,1120p'
+```
+
+Need one command to view file part. Let's do next command to inspect FilteredRelation equality methods.
+THOUGHT: The join reuse logic in `Query.join()` calls `Join.equals()`, and `Join.equals()` currently ignores `filtered_relation`, which would incorrectly treat two differently-filtered joins as the same and reuse a single JOIN. Before changing that, I need to inspect `FilteredRelation`’s implementation to see how it’s represented/cloned and whether it has meaningful equality/identity that can be used to decide join reuse safely.
+
+```bash
+cd /testbed && nl -ba django/db/models/query_utils.py | sed -n '260,420p'
+```
+
+THOUGHT: To fix join reuse correctly, I need to understand how `FilteredRelation` objects are stored on the `Query` and how they’re attached to `Join` instances (especially whether the `FilteredRelation.alias` is set before join reuse checks). I’ll inspect `Query.add_filtered_relation()` and the surrounding join/setup logic in `django/db/models/sql/query.py`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1520,1705p'
+```
+
+THOUGHT: The core bug likely stems from join reuse treating filtered and unfiltered (or differently filtered) joins as equivalent. To ensure the proposed fix won’t break alias assignment for filtered joins, I need to inspect the `setup_joins()` section where `Join` objects are constructed and where `filtered_relation.alias` may be used as the SQL table alias.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1725,1875p'
+```
+
+THOUGHT: The join reuse logic in `Query.join()` relies on `Join.equals()`. Currently `Join.equals()` explicitly ignores `filtered_relation`, causing joins that differ only by `FilteredRelation(condition=...)` to be considered reusable and merged into one SQL JOIN. That matches the reported bug (second `FilteredRelation` is ignored). I’ll update `Join.equals()` to treat joins with different filtered relations as non-equal, comparing filtered relations by their semantic components (`relation_name` + `condition`) while ignoring the alias/path to avoid unnecessary duplicate joins when the same filter is referenced under different names.
+THOUGHT: The join reuse logic in `Query.join()` relies on `Join.equals()`. Currently `Join.equals()` explicitly ignores `filtered_relation`, causing joins that differ only by `FilteredRelation(condition=...)` to be considered reusable and merged into one SQL JOIN. That matches the reported bug (second `FilteredRelation` is ignored). I’ll update `Join.equals()` to treat joins with different filtered relations as non-equal, comparing filtered relations by their semantic components (`relation_name` + `condition`) while ignoring the alias/path to avoid unnecessary duplicate joins when the same filter is referenced under different names.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("django/db/models/sql/datastructures.py")
+s = path.read_text()
+
+old = """    def equals(self, other):
+        # Ignore filtered_relation in equality check.
+        return self.identity[:-1] == other.identity[:-1]
+"""
+new = """    def equals(self, other):
+        \"\"\"Return True if this Join can be reused in place of another Join.
+
+        Filtered relations affect the JOIN's ON clause. If they're ignored when
+        deciding whether two joins are equivalent, different filtered joins may
+        be merged and one of the filter conditions dropped.
+        \"\"\"
+        if self.identity[:-1] != other.identity[:-1]:
+            return False
+        if self.filtered_relation is None and other.filtered_relation is None:
+            return True
+        if self.filtered_relation is None or other.filtered_relation is None:
+            return False
+        return (
+            self.filtered_relation.relation_name == other.filtered_relation.relation_name
+            and self.filtered_relation.condition == other.filtered_relation.condition
+        )
+"""
+
+if old not in s:
+    raise SystemExit("Expected Join.equals() block not found; aborting.")
+path.write_text(s.replace(old, new))
+print("Updated Join.equals() to account for filtered_relation.")
+PY
+```
+
+THOUGHT: Now I should create a minimal reproduction script to ensure the SQL includes two distinct joins when two different `FilteredRelation`s are used on the same relation path. Django’s test suite already has models; easiest is to write a small standalone script using an in-memory SQLite DB and minimal models defined dynamically, then print `str(qs.query)`. I won’t modify tests; just run an ad-hoc script to validate behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Q, F, Case, When
+from django.db.models import FilteredRelation
+
+class A(models.Model):
+    zone = models.IntegerField()
+    class Meta:
+        app_label = "contenttypes"
+
+class B(models.Model):
+    a = models.ForeignKey(A, related_name="myrelation", on_delete=models.CASCADE)
+    class Meta:
+        app_label = "contenttypes"
+
+class C(models.Model):
+    b = models.ForeignKey(B, related_name="nested", on_delete=models.CASCADE)
+    zone = models.IntegerField(null=True)
+    is_all = models.BooleanField(default=False)
+    price = models.IntegerField(default=0)
+    class Meta:
+        app_label = "contenttypes"
+
+with connection.schema_editor() as se:
+    se.create_model(A); se.create_model(B); se.create_model(C)
+
+qs = (
+    A.objects.alias(
+        relation_zone=FilteredRelation(
+            "myrelation__nested",
+            condition=Q(myrelation__nested__zone=F("zone")),
+        ),
+        relation_all=FilteredRelation(
+            "myrelation__nested",
+            condition=Q(myrelation__nested__is_all=True),
+        ),
+        price_zone=F("relation_zone__price"),
+    )
+    .annotate(
+        price_final=Case(
+            When(price_zone__isnull=True, then=F("relation_all__price")),
+            default=F("price_zone"),
+        )
+    )
+)
+
+sql = str(qs.query)
+print(sql)
+print("JOIN count:", sql.upper().count(" JOIN "))
+print("Filtered join aliases present:", "relation_zone" in sql, "relation_all" in sql)
+PY
+```
+
+THOUGHT: I’ve confirmed we now get two separate joins for two different filtered relations, but I also want to ensure we still reuse the same JOIN when two `FilteredRelation` aliases have identical `relation_name`+`condition` (to avoid unnecessary duplicate joins/regressions). I’ll run a quick in-memory script that defines two identical filtered relations and checks the generated SQL JOIN count.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Q, F
+from django.db.models import FilteredRelation
+
+class A(models.Model):
+    zone = models.IntegerField()
+    class Meta:
+        app_label = "contenttypes"
+
+class B(models.Model):
+    a = models.ForeignKey(A, related_name="myrelation", on_delete=models.CASCADE)
+    class Meta:
+        app_label = "contenttypes"
+
+class C(models.Model):
+    b = models.ForeignKey(B, related_name="nested", on_delete=models.CASCADE)
+    zone = models.IntegerField(null=True)
+    price = models.IntegerField(default=0)
+    class Meta:
+        app_label = "contenttypes"
+
+with connection.schema_editor() as se:
+    se.create_model(A); se.create_model(B); se.create_model(C)
+
+cond = Q(myrelation__nested__zone=F("zone"))
+qs = (
+    A.objects.alias(
+        rel1=FilteredRelation("myrelation__nested", condition=cond),
+        rel2=FilteredRelation("myrelation__nested", condition=cond),
+    )
+    .annotate(p1=F("rel1__price"), p2=F("rel2__price"))
+)
+
+sql = str(qs.query)
+print(sql)
+print("JOIN count:", sql.upper().count(" JOIN "))
+PY
+```
+
+THOUGHT: I should review the actual patch to ensure it’s minimal, correctly formatted, and only changes non-test source code. Then I can prepare the final submission diff.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The change looks correct. Now I’ll stage all modifications and show the cached diff as required for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

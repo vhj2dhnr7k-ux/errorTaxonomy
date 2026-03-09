@@ -1,0 +1,158 @@
+THOUGHT: I need to inspect the repository structure and locate where polylog expansion is implemented. First step is to list the files/directories in the working tree.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` invocation seems to have included a non-ASCII flag character, causing an invalid option error. I’ll rerun `ls` with plain ASCII `-la` to correctly inspect the repository contents.
+
+```bash
+ls -la
+```
+
+THOUGHT: I need to find where `expand_func` handles `polylog`, especially the `polylog(1, z)` case that introduces `exp_polar(-I*pi)`. I'll search the SymPy source for `polylog(1` and for `exp_polar(-I*pi)` usage in polylog-related code.
+
+```bash
+cd /testbed && rg -n "expand_func\(.*polylog|polylog\(1,|exp_polar\(-I\*pi\)" sympy
+```
+
+THOUGHT: `rg` isn’t installed, so I’ll use `grep -R` to locate the polylog expansion and the specific `exp_polar(-I*pi)` insertion in the SymPy source.
+
+```bash
+cd /testbed && grep -RIn --line-number "expand_func(.*polylog\|polylog(1,\|exp_polar(-I\*pi)" sympy
+```
+
+THOUGHT: The grep results show the relevant logic is in `sympy/functions/special/zeta_functions.py` around lines ~255 and ~294, where `polylog(1, z)` expands to `-log(1 + exp_polar(-I*pi)*z)`. I need to open that section to understand why `exp_polar` was introduced and adjust it to a correct/consistent expansion (likely `-log(1 - z)` or `-log(1 - z)` with appropriate branch handling) without unnecessarily embedding `exp_polar`.
+
+```bash
+cd /testbed && nl -ba sympy/functions/special/zeta_functions.py | sed -n '220,340p'
+```
+
+THOUGHT: I need to update the polylog implementation in `sympy/functions/special/zeta_functions.py`: (1) remove the unnecessary `exp_polar(-I*pi)` from `expand_func(polylog(1, z))` by expanding to `-log(1 - z)` directly, and (2) add an exact evaluation for `polylog(2, 1/2)` so it returns `pi**2/12 - log(2)**2/2` symbolically. I’ll patch the source file programmatically to make these targeted changes without touching tests.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("sympy/functions/special/zeta_functions.py")
+s = path.read_text(encoding="utf-8")
+
+# 1) Update docstring example output for expand_func(polylog(1, z))
+s = s.replace(
+    ">>> expand_func(polylog(1, z))\n    -log(z*exp_polar(-I*pi) + 1)",
+    ">>> expand_func(polylog(1, z))\n    -log(1 - z)"
+)
+
+# 2) Add exact evaluation for polylog(2, 1/2) and fix expand_func for s == 1
+# Insert special-case eval after the existing z==0 return
+needle = "        elif z == 0:\n            return 0\n"
+if needle not in s:
+    raise SystemExit("Expected location for insertion not found")
+
+insertion = needle + """
+        # Known special values inside the unit disk (principal branch)
+        # Li_2(1/2) = pi**2/12 - log(2)**2/2
+        from sympy import S, pi, log
+        if s == 2 and z == S.Half:
+            return pi**2/12 - log(2)**2/2
+"""
+s = s.replace(needle, insertion)
+
+# Adjust _eval_expand_func import list and s==1 expansion
+s = s.replace(
+    "        from sympy import log, expand_mul, Dummy, exp_polar, I",
+    "        from sympy import log, expand_mul, Dummy"
+)
+s = s.replace(
+    "        if s == 1:\n            return -log(1 + exp_polar(-I*pi)*z)",
+    "        if s == 1:\n            return -log(1 - z)"
+)
+
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I should sanity-check that the code changes behave as intended: `expand_func(polylog(1, z))` should be `-log(1 - z)` and derivatives should match. Also, `polylog(2, Rational(1,2))` should now evaluate exactly to `pi**2/12 - log(2)**2/2` (either directly from eval or after `expand_func`). I’ll run a small Python snippet to verify.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import polylog, expand_func, Rational, symbols, diff, simplify, pi, log
+z = symbols('z')
+expr = expand_func(polylog(1, z))
+print("expand_func(polylog(1,z)) =", expr)
+print("derivative difference simplifies to:", simplify(diff(polylog(1,z) - expr, z)))
+
+val = polylog(2, Rational(1,2))
+print("polylog(2, 1/2) =", val)
+print("simplify(val - (pi**2/12 - log(2)**2/2)) =", simplify(val - (pi**2/12 - log(2)**2/2)))
+print("expand_func(polylog(2,1/2)) =", expand_func(polylog(2, Rational(1,2))))
+PY
+```
+
+THOUGHT: The functional changes worked, but I introduced an unconditional `from sympy import S, pi, log` inside `polylog.eval`, which will run for most `polylog` calls and is heavier than necessary. I should refine that special-value block so imports only occur when the specific `Li_2(1/2)` case is hit (and avoid importing `S` at all by comparing against `Rational(1, 2)`), keeping the evaluation fast and consistent.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sympy/functions/special/zeta_functions.py")
+txt = path.read_text(encoding="utf-8")
+
+# Replace the inserted block with a lighter one (imports only inside the conditional)
+pattern = re.compile(
+    r"\n\s*# Known special values inside the unit disk \(principal branch\)\n"
+    r"\s*# Li_2\(1/2\) = pi\*\*2/12 - log\(2\)\*\*2/2\n"
+    r"\s*from sympy import S, pi, log\n"
+    r"\s*if s == 2 and z == S\.Half:\n"
+    r"\s*return pi\*\*2/12 - log\(2\)\*\*2/2\n",
+    re.M
+)
+
+replacement = """
+        # Known special values inside the unit disk (principal branch)
+        # Li_2(1/2) = pi**2/12 - log(2)**2/2
+        if s == 2 and z == Rational(1, 2):
+            from sympy import pi, log
+            return pi**2/12 - log(2)**2/2
+"""
+
+newtxt, n = pattern.subn(replacement, txt)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 inserted block, replaced {n}")
+
+# Ensure Rational is available in eval without new imports in this module:
+# It should already be imported near the top; if not, add it in the local scope.
+# We'll just use a local import inside eval to be safe and minimal.
+newtxt = newtxt.replace(
+    "        if s == 2 and z == Rational(1, 2):",
+    "        from sympy import Rational\n        if s == 2 and z == Rational(1, 2):"
+)
+
+path.write_text(newtxt, encoding="utf-8")
+PY
+```
+
+THOUGHT: I need to re-verify behavior after the refactor: (1) `expand_func(polylog(1, z))` should be `-log(1 - z)` with no `exp_polar`, (2) the derivative mismatch reported in the PR should disappear when using `expand_func` on the derivative difference, and (3) `polylog(2, Rational(1,2))` should evaluate exactly to `pi**2/12 - log(2)**2/2` without requiring numeric `nsimplify`.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import polylog, expand_func, Rational, symbols, diff, simplify, pi, log
+z = symbols('z')
+
+e = expand_func(polylog(1, z))
+print("expand_func(polylog(1,z)) =", e)
+
+dcheck = expand_func(diff(polylog(1, z) - e, z))
+print("expand_func(diff(polylog(1,z) - expand_func(polylog(1,z)), z)) =", simplify(dcheck))
+
+v = polylog(2, Rational(1, 2))
+print("polylog(2, 1/2) =", v)
+print("equals expected:", simplify(v - (pi**2/12 - log(2)**2/2)) == 0)
+PY
+```
+
+THOUGHT: The fix is implemented and validated locally: `expand_func(polylog(1, z))` no longer introduces `exp_polar(-I*pi)` and preserves derivatives, and `polylog(2, 1/2)` now evaluates exactly to `pi**2/12 - log(2)**2/2`. I’ll stage all changes and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

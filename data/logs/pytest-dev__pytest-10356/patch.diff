@@ -1,0 +1,48 @@
+diff --git a/src/_pytest/mark/structures.py b/src/_pytest/mark/structures.py
+index 800a25c92..f98fa96cc 100644
+--- a/src/_pytest/mark/structures.py
++++ b/src/_pytest/mark/structures.py
+@@ -356,8 +356,41 @@ class MarkDecorator:
+ 
+ 
+ def get_unpacked_marks(obj: object) -> Iterable[Mark]:
+-    """Obtain the unpacked marks that are stored on an object."""
+-    mark_list = getattr(obj, "pytestmark", [])
++    """Obtain the unpacked marks that are stored on an object.
++
++    For classes, normal attribute lookup would only consider the first base class
++    in the MRO that defines ``pytestmark``. This causes marks to be lost when
++    using multiple inheritance.
++
++    To fix this without duplicating marks, we merge marks from all base classes
++    only when the class itself does not define ``pytestmark``.
++
++    If the class's metaclass provides a custom ``pytestmark`` implementation,
++    we defer to normal attribute lookup.
++    """
++    if inspect.isclass(obj):
++        obj_dict = getattr(obj, "__dict__", {})
++        if "pytestmark" in obj_dict:
++            mark_list = obj_dict["pytestmark"]
++        else:
++            meta = type(obj)
++            meta_mro = getattr(meta, "__mro__", ())
++            if any("pytestmark" in m.__dict__ for m in meta_mro):
++                mark_list = getattr(obj, "pytestmark", [])
++            else:
++                collected = []
++                for base in getattr(obj, "__mro__", ())[1:]:
++                    base_dict = getattr(base, "__dict__", {})
++                    if "pytestmark" in base_dict:
++                        base_marks = base_dict["pytestmark"]
++                        if isinstance(base_marks, list):
++                            collected.extend(base_marks)
++                        else:
++                            collected.append(base_marks)
++                mark_list = collected
++    else:
++        mark_list = getattr(obj, "pytestmark", [])
++
+     if not isinstance(mark_list, list):
+         mark_list = [mark_list]
+     return normalize_mark_list(mark_list)

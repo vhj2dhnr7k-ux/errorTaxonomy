@@ -1,0 +1,288 @@
+THOUGHT: I need to locate where the Django admin changelist search query is constructed in this codebase, so I can see if it’s applying successive `.filter()` calls (which can introduce repeated JOINs) and then adjust it to build a single combined `Q` filter. First I’ll inspect the repository structure and find the relevant admin/search implementation.
+
+```bash
+cd /testbed && ls -ლა && grep -RIn --line-number "search_fields" . | head -n 50
+```
+
+THOUGHT: The previous `ls` flag got corrupted (non-ASCII). I’ll rerun with standard `ls -la` and then search for where `search_fields` is referenced so we can find the admin search code path to optimize joins.
+
+```bash
+cd /testbed && ls -la && grep -RIn --line-number "search_fields" . | head -n 50
+```
+
+THOUGHT: The reported slowdown comes from admin search building the queryset via repeated `.filter()` calls per search term word, which can create additional JOIN aliases each time. The fix should likely be in `ModelAdmin.get_search_results()` in `django/contrib/admin/options.py`. I’ll inspect that function to see how it combines search bits/fields and where joins could be multiplied.
+
+```bash
+cd /testbed && python -c "import inspect, django; from django.contrib.admin.options import ModelAdmin; import django.contrib.admin.options as o; import re; src=inspect.getsource(o.ModelAdmin.get_search_results); print(src)"
+```
+
+THOUGHT: The slowdown described matches `ModelAdmin.get_search_results()` applying `queryset = queryset.filter(or_queries)` once per search term “bit”, which can cause repeated joins/aliases when the lookups traverse relations (e.g., `clientoffice__name`). The fix is to build a single combined `Q` object that ANDs together each per-bit OR query, then apply `.filter()` once, preserving semantics (all words must match somewhere) while avoiding redundant joins.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/contrib/admin/options.py
+@@
+         may_have_duplicates = False
+         search_fields = self.get_search_fields(request)
+         if search_fields and search_term:
+             orm_lookups = [construct_search(str(search_field))
+                            for search_field in search_fields]
++            # Combine the queries for all search terms into one filter().
++            #
++            # Applying one filter() per search term can lead to unnecessary
++            # extra joins (and thus slow queries) when the lookups traverse
++            # relations. Building a single Q object keeps the semantics (each
++            # term must match at least one of the search_fields) while allowing
++            # the ORM to reuse joins.
++            combined_query = None
+             for bit in smart_split(search_term):
+                 if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                     bit = unescape_string_literal(bit)
+                 or_queries = models.Q(
+                     *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                     _connector=models.Q.OR,
+                 )
+-                queryset = queryset.filter(or_queries)
++                combined_query = or_queries if combined_query is None else combined_query & or_queries
++            if combined_query is not None:
++                queryset = queryset.filter(combined_query)
+             may_have_duplicates |= any(
+                 lookup_spawns_duplicates(self.opts, search_spec)
+                 for search_spec in orm_lookups
+             )
+         return queryset, may_have_duplicates
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t provide `apply_patch`, so I’ll edit the source file by running a small Python one-off that reads `django/contrib/admin/options.py`, replaces the specific `for bit in smart_split(search_term): ... queryset = queryset.filter(or_queries)` block with a version that accumulates a combined `Q` and calls `.filter()` once, then writes the file back. This keeps the change localized and avoids manual interactive editing.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/admin/options.py")
+data = path.read_text(encoding="utf-8")
+
+old = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                queryset = queryset.filter(or_queries)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )"""
+
+new = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            # Combine the queries for all search terms into one filter().
+            #
+            # Applying one filter() per search term can lead to unnecessary
+            # extra joins (and thus slow queries) when the lookups traverse
+            # relations. Building a single Q object keeps the semantics (each
+            # term must match at least one of the search_fields) while allowing
+            # the ORM to reuse joins.
+            combined_query = None
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                combined_query = or_queries if combined_query is None else combined_query & or_queries
+            if combined_query is not None:
+                queryset = queryset.filter(combined_query)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )"""
+
+if old not in data:
+    raise SystemExit("Expected block not found; aborting edit to avoid corrupting file.")
+
+path.write_text(data.replace(old, new, 1), encoding="utf-8")
+print(f"Patched {path}")
+PY
+```
+
+THOUGHT: Now I should verify the edit looks correct in context and that the module still parses. I’ll show the modified section around `get_search_results` and run a quick `python -m py_compile` on the file to ensure no syntax errors.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '980,1080p' && python -m py_compile django/contrib/admin/options.py
+```
+
+THOUGHT: The change compiles; next I should run a focused regression test suite for admin changelist/search behavior to ensure semantics didn’t change and no unexpected duplicate/join issues appear. The most relevant existing tests appear under `tests/admin_changelist`, so I’ll run Django’s test runner for that label.
+
+```bash
+cd /testbed && python tests/runtests.py admin_changelist --verbosity 2
+```
+
+Need one command. We'll inspect Query.add_q docs. Use python to inspect signature.
+THOUGHT: The failing admin_changelist test shows my “single combined Q then filter once” change altered semantics for multi-valued relations (e.g., M2M / reverse FK): separate `.filter()` calls intentionally create separate JOIN aliases so different search words can match different related rows. The correct fix must preserve that behavior while still avoiding redundant joins for single-valued relations (FK/OneToOne). Next I need to inspect Django’s ORM query-building API (Query.add_q / join reuse controls) to see how admin could force join reuse when it’s safe. I’ll search the ORM SQL query implementation for `add_q` and any `reuse`/`used_aliases` mechanisms.
+
+```bash
+cd /testbed && grep -RIn --line-number "def add_q" django/db/models/sql/query.py django/db/models/sql/* | head -n 80
+```
+
+THOUGHT: I need to read `Query.add_q()` and related join-reuse logic to see if there’s a supported way to combine conditions without multiplying joins, or conversely, to control alias reuse between successive filters. I’ll print a relevant slice of `django/db/models/sql/query.py` around that method.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1320,1505p'
+```
+
+THOUGHT: To fix this properly, I need to understand why successive `.filter()` calls create extra JOINs and how Django decides whether to reuse existing aliases (`used_aliases`). That behavior is likely in `QuerySet._filter_or_exclude()` (or similar) where `query.used_aliases` is managed. I’ll locate and inspect the relevant code in `django/db/models/query.py` around filtering and `used_aliases`.
+
+```bash
+cd /testbed && grep -RIn --line-number "used_aliases|_filter_or_exclude|add_q\(" django/db/models/query.py | head -n 120
+```
+
+THOUGHT: I need to find where QuerySet filtering manages `query.used_aliases` and calls `query.add_q()`, since join reuse vs. creating new aliases is controlled there. My previous grep failed due to unescaped parentheses, so I’ll rerun with a properly escaped regex to locate `_filter_or_exclude`, `used_aliases`, and `add_q(` in `django/db/models/query.py`.
+
+```bash
+cd /testbed && grep -nE "used_aliases|_filter_or_exclude|add_q\\(" django/db/models/query.py | head -n 160
+```
+
+THOUGHT: Now I’ll read the section of `django/db/models/query.py` that defines `_filter_or_exclude()` and `_filter_or_exclude_inplace()`. This should show how `used_aliases` is reset or copied between successive filters, which explains the extra joins and will guide a targeted fix in admin search (likely toggling join reuse only for single-valued relations).
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '940,1045p'
+```
+
+THOUGHT: The alias reuse control is happening in `Query.add_q()` via `self.used_aliases`, but the QuerySet filter code doesn’t show how `used_aliases` is populated/reset between successive `.filter()` calls. To understand how repeated filters can force new joins, I need to inspect `Query.clone()` / `Query.chain()` and where `used_aliases` is set/cleared. I’ll search in `django/db/models/sql/query.py` for `used_aliases` assignments and clone-related methods.
+
+```bash
+cd /testbed && grep -nE "used_aliases|def clone\\(|def chain\\(|def __init__\\(" django/db/models/sql/query.py | head -n 200
+```
+
+THOUGHT: I’ll inspect the `Query.clone()` and `Query.chain()` implementations around where `used_aliases` is copied or reset. This should reveal how a new queryset’s query object resets alias reuse, which drives the extra joins across repeated filters; then we can decide the correct admin-side approach.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '260,380p'
+```
+
+THOUGHT: To preserve correct search semantics for multi-valued relations while reducing redundant joins, I need to leverage Django’s “sticky” filter mechanism (`filter_is_sticky`/`used_aliases`). There’s likely a `QuerySet._next_is_sticky()` helper that marks the next filter to reuse aliases. I’ll locate that method in the codebase to confirm how it works before adjusting `ModelAdmin.get_search_results()`.
+
+```bash
+cd /testbed && grep -RIn --line-number "def _next_is_sticky" django/db/models/query.py django/db/models/* | head -n 80
+```
+
+THOUGHT: I’ll inspect `_next_is_sticky()` implementation and surrounding context to see how it affects join reuse across chained `.filter()` calls. This will let me selectively enable sticky behavior for admin search bits when it’s safe (single-valued relations) to prevent unnecessary extra joins, while keeping the current behavior for multi-valued relations to avoid changing semantics.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1340,1395p'
+```
+
+THOUGHT: `_next_is_sticky()` is designed specifically to control when joins are reused for many-to-many filters. The failing test indicates we must *not* force join reuse for multi-valued relations across separate search terms. Therefore, the right solution is likely: keep per-bit `.filter(or_queries)` behavior, but mark the queryset as sticky only when all search lookups traverse *single-valued* relations (FK/OneToOne) so reusing joins is safe and reduces redundant JOINs. Next, I need to inspect how `_sticky_filter` is applied during cloning (`_chain()` / `_clone()`), to understand exactly when to call `_next_is_sticky()` in admin search.
+
+```bash
+cd /testbed && grep -nE "def _chain\\(|_sticky_filter|filter_is_sticky" -n django/db/models/query.py | head -n 120
+```
+
+THOUGHT: I’ll read the `_chain()` method to confirm how `_sticky_filter` affects `query.filter_is_sticky`, and therefore `used_aliases` resetting behavior. Once I understand it, I can modify `ModelAdmin.get_search_results()` to call `_next_is_sticky()` before each additional `.filter()` when safe.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1315,1355p'
+```
+
+THOUGHT: The combined single `.filter()` changed semantics for multi-valued relations (M2M/reverse FK), as confirmed by the failing `test_multiple_search_fields`. The correct approach is to preserve per-term `.filter()` (so different words can match different related rows) but avoid redundant joins when it’s safe (single-valued relations). Django has a built-in mechanism for join reuse across consecutive filters: `QuerySet._next_is_sticky()`. I’ll update `ModelAdmin.get_search_results()` to (a) restore the original per-bit filtering and (b) call `_next_is_sticky()` for all but the last bit only when the search lookups don’t spawn duplicates (i.e., don’t traverse multi-valued relations), which prevents the unnecessary extra joins while keeping correct behavior for M2M/reverse relations.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/admin/options.py")
+data = path.read_text(encoding="utf-8")
+
+old = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            # Combine the queries for all search terms into one filter().
+            #
+            # Applying one filter() per search term can lead to unnecessary
+            # extra joins (and thus slow queries) when the lookups traverse
+            # relations. Building a single Q object keeps the semantics (each
+            # term must match at least one of the search_fields) while allowing
+            # the ORM to reuse joins.
+            combined_query = None
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                combined_query = or_queries if combined_query is None else combined_query & or_queries
+            if combined_query is not None:
+                queryset = queryset.filter(combined_query)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )"""
+
+new = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            # Apply each search term to the queryset.
+            #
+            # Using one filter() per term preserves the expected semantics for
+            # multi-valued relations (e.g. M2M/reverse FK): different words can
+            # match different related rows.
+            #
+            # However, when the lookups don't traverse multi-valued relations,
+            # successive filter() calls can create unnecessary extra joins. In
+            # that case, mark the filters as "sticky" to allow join reuse.
+            bits = list(smart_split(search_term))
+            lookup_may_have_duplicates = any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )
+            reuse_joins = not lookup_may_have_duplicates
+            for i, bit in enumerate(bits):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                if reuse_joins and i != len(bits) - 1:
+                    queryset = queryset._next_is_sticky()
+                queryset = queryset.filter(or_queries)
+            may_have_duplicates |= lookup_may_have_duplicates"""
+
+if old not in data:
+    raise SystemExit("Expected modified block not found; aborting edit to avoid corrupting file.")
+
+path.write_text(data.replace(old, new, 1), encoding="utf-8")
+print(f"Reworked admin search join reuse in {path}")
+PY
+```
+
+THOUGHT: Now I need to ensure the updated admin search code still compiles and that the previously failing admin_changelist test passes. I’ll run the specific failing test method to keep output smaller and verify semantics are restored.
+
+```bash
+cd /testbed && python -m py_compile django/contrib/admin/options.py && python tests/runtests.py admin_changelist.ChangeListTests.test_multiple_search_fields --verbosity 1
+```
+
+THOUGHT: The test label I used was in the wrong format for Django’s `runtests.py`. I should rerun targeting the correct dotted test path inside the `admin_changelist` app: `admin_changelist.tests.ChangeListTests.test_multiple_search_fields`. This will confirm the semantics regression is fixed while keeping output minimal.
+
+```bash
+cd /testbed && python tests/runtests.py admin_changelist.tests.ChangeListTests.test_multiple_search_fields --verbosity 1
+```
+
+THOUGHT: The specific regression test now passes. To be confident the change doesn’t break other admin changelist/search behavior, I’ll run the full `admin_changelist` test label again but with low verbosity and redirect output to a file, then just show the summary tail to avoid the “too long output” constraint.
+
+```bash
+cd /testbed && python tests/runtests.py admin_changelist --verbosity 1 > /tmp/test_admin_changelist.out 2>&1 && tail -n 30 /tmp/test_admin_changelist.out
+```
+
+THOUGHT: The fix is implemented in `ModelAdmin.get_search_results()` to avoid redundant joins without breaking semantics for multi-valued relations. Now I’ll stage the changes and output the final diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

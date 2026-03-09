@@ -1,0 +1,755 @@
+THOUGHT: I need to locate the Sphinx autodoc implementation in this repository and identify where it caches docstrings for members. First, I’ll inspect the repository structure to find the relevant source files (likely under sphinx/ext/autodoc or similar).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The bug report mentions autodoc searching for a cached docstring using (namespace, attrname) but not checking base class namespace. I need to find where autodoc stores/looks up docstrings for attributes and how inherited-members are gathered. I’ll search the Sphinx source for caching logic and any mention of (namespace, attrname) keys.
+
+```bash
+cd /testbed && rg -n "cached docstring|\(namespace, attrname\)|namespace.*attrname|docstring.*cache|attrdocs|inherited-members" sphinx/ext/autodoc* sphinx/ext/autodoc
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate where autodoc caches/looks up attribute docstrings and handles inherited members. I’ll search within sphinx/ext/autodoc* for keywords like “attrdocs”, “docstring”, “cache”, and “inherited-members”.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -e "attrdocs" -e "inherited-members" -e "docstring" -e "cache" sphinx/ext/autodoc*
+```
+
+THOUGHT: The grep output shows logic around `add_content()` in `sphinx/ext/autodoc/__init__.py` that mentions making a copy of docstring for attributes and indexing into `attr_docs[key]`. I need to inspect that section to see how the cache key is computed and where namespace is derived, so we can extend it to search base class namespaces for inherited attributes.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '560,680p'
+```
+
+THOUGHT: The attribute-doc lookup happens in `Documenter.add_content()` by building a `(namespace, name)` key from `self.objpath`. To fix inherited attribute docstrings, I need to understand how `find_attr_docs()` builds its keys and where attribute members get their `objpath`/namespace. Next I’ll inspect the analyzer and importer code around `find_attr_docs()` and `attr_docs` usage.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from pathlib import Path
+
+targets = [
+    Path("sphinx/ext/autodoc/__init__.py"),
+    Path("sphinx/ext/autodoc/importer.py"),
+]
+for p in targets:
+    print("\n===", p, "===")
+    text = p.read_text(encoding="utf-8")
+    for needle in ["def find_attr_docs", "attr_docs", "Analyzer", "ModuleAnalyzer"]:
+        if needle in text:
+            print(f"-- contains: {needle}")
+print("\n--- find_attr_docs definitions/usages ---")
+for p in Path("sphinx/ext/autodoc").rglob("*.py"):
+    t = p.read_text(encoding="utf-8")
+    if "find_attr_docs" in t:
+        print(p)
+PY
+```
+
+THOUGHT: `find_attr_docs()` is likely in `importer.py` or comes from `ModuleAnalyzer`. I need to read `sphinx/ext/autodoc/importer.py` around where it references `analyzer.attr_docs` and see the structure of the keys, plus how it merges into members. That will clarify how to extend lookup across base classes.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/importer.py | sed -n '240,360p'
+```
+
+THOUGHT: The failing lookup is in `Documenter.add_content()` where it only checks `key = ('.'.join(self.objpath[:-1]), self.objpath[-1])` against `analyzer.find_attr_docs()`. For inherited attributes, the namespace part should match the class where the attribute is defined (a base class), not the derived class being documented. Next I’ll locate the attribute documenter and how `objpath`/`fullname` are constructed for class attributes, so I can adjust the lookup to consider base classes’ namespaces.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -e "class AttributeDocumenter" -e "AttributeDocumenter" -e "DataDocumenter" -e "ClassLevelDocumenter" sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: I need to see how `AttributeDocumenter` sets `objpath` and what `self.object` refers to (the attribute value). Also need to see how inherited members are handled and whether `member.class_` info is available (from importer’s `ClassAttribute`). Then I can implement logic in `add_content()` to try base class namespaces when searching `attr_docs`.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1100,1320p'
+```
+
+THOUGHT: The previous slice didn’t reach `AttributeDocumenter`. I need to inspect the `AttributeDocumenter` implementation to see how it sets up `objpath` and how it determines where an attribute comes from (direct vs inherited). That will guide the change: when looking up `analyzer.attr_docs` for attributes, fall back to base-class namespaces if the current class namespace misses.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '2180,2345p'
+```
+
+THOUGHT: To implement a correct fallback lookup for inherited attribute docstrings, I need to know what `self.parent` is for `AttributeDocumenter` and how `objpath` is built during `import_object()`. I’ll inspect the base `Documenter.import_object()` implementation to see whether `parent` is available and whether it refers to the class containing the attribute, which lets us walk `__mro__` for base-class namespaces.
+
+```bash
+cd /testbed && grep -n "def import_object" -n sphinx/ext/autodoc/__init__.py | head
+```
+
+THOUGHT: The first `import_object` at ~line 413 is likely the base `Documenter.import_object()` that sets `self.parent`, `self.object`, `self.objpath`, etc. I’ll view that section to see what information is available for attributes and how to derive class namespaces for lookup in analyzer attr docs.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '360,520p'
+```
+
+THOUGHT: To implement a correct fallback for inherited attribute docstrings, I need to see how `ModuleAnalyzer` stores `attr_docs` keys (what “namespace” string looks like: class name, qualname, nested path, etc.). I’ll locate the `ModuleAnalyzer` implementation and inspect where `attr_docs` is populated.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -e "class ModuleAnalyzer" -e "attr_docs" sphinx/pycode sphinx/util sphinx/ext/autodoc | head -n 80
+```
+
+THOUGHT: I should inspect `sphinx/pycode/__init__.py` around `find_attr_docs()` and how `attr_docs` keys are formed (scope tuples). This will confirm what namespace string to generate for base classes. Also, the grep output shows other relevant locations in `autodoc/__init__.py` (lines ~688, 749, 2174). I’ll first open the ModuleAnalyzer part.
+
+```bash
+cd /testbed && nl -ba sphinx/pycode/__init__.py | sed -n '120,220p'
+```
+
+THOUGHT: The key mismatch is likely between the “namespace” used for an attribute being documented (derived class name) and the namespace recorded by `ModuleAnalyzer` for the attribute definition (base class name). Before implementing fallback logic, I want to inspect the other places in autodoc that look up `attr_docs` (around the lines shown by grep ~688 and ~749) to see existing patterns for resolving namespaces or handling inheritance.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '660,780p'
+```
+
+THOUGHT: I now see `filter_members()` only treats an attribute as “documented” if `(namespace, membername)` is in `attr_docs`, where `namespace` is the derived class. This will fail for inherited attributes documented in a base class. Similarly, `add_content()` only checks a single key. Next I’ll locate where class members are collected and how `analyzer.attr_docs` is used to synthesize instance attributes, because that likely also needs a base-class fallback to make inherited members appear at all.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -e "get_class_members(" -e "get_object_members(" sphinx/ext/autodoc/__init__.py sphinx/ext/autodoc/importer.py | head -n 80
+```
+
+THOUGHT: I need to see how `ClassDocumenter` gathers members (including inherited ones) and whether it tracks which class originally defined the member. That will help decide how to map an inherited attribute to the correct base-class namespace when looking up `attr_docs`. I’ll inspect `ClassDocumenter.get_object_members()` around where it calls `get_class_members()`.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1500,1665p'
+```
+
+THOUGHT: I want to inspect the existing helper logic near the `analyzer.attr_docs` access around line ~2174, since it may already implement some namespace fallback for instance attributes or comments. Understanding that will help me implement a consistent fix for inherited attribute doc lookups.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '2120,2185p'
+```
+
+THOUGHT: I’ve identified two key spots where attribute documentation from `ModuleAnalyzer.attr_docs` is looked up using a single `(namespace, attrname)` key: `Documenter.add_content()` (for injecting attribute comments into output) and `Documenter.filter_members()` (for deciding an attribute is “documented” and should be kept without `:undoc-members:`). To implement a robust fix for inherited attributes, I need to see how `self.analyzer` is initialized and whether it’s tied only to the current module—this will determine how to safely fall back to base classes (potentially across modules) without breaking performance. Next I’ll search for where `self.analyzer` is set in autodoc.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -e "self\.analyzer\s*=" -e "ModuleAnalyzer\.for_module" sphinx/ext/autodoc/__init__.py | head -n 120
+```
+
+THOUGHT: The analyzer initialization is around line ~904. I’ll inspect that section to see how `real_modname` is used and whether analyzer is cached per module. This will help decide if the fallback should look into other modules for base classes, or just adjust namespace within the same analyzer. The bug report suggests baseclass-namespace not checked, likely within the same module (same analyzer), but a general fix should handle base classes in other modules too if feasible.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '860,940p'
+```
+
+THOUGHT: To implement a correct namespace fallback, I need to understand what `import_object()` returns for attributes—specifically, whether `self.parent` is always the class being documented or the class where the attribute is actually found (could be a base class). That behavior comes from `sphinx.ext.autodoc.importer.import_object()`. I’ll inspect that function next.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("sphinx/ext/autodoc/importer.py")
+text = p.read_text(encoding="utf-8").splitlines()
+for i,line in enumerate(text,1):
+    if "def import_object" in line:
+        start = max(1,i-5); end = i+120
+        print("\n".join(f"{n:5d} {text[n-1]}" for n in range(start,end) if n<=len(text)))
+        break
+PY
+```
+
+THOUGHT: I’m ready to implement the fix by adding a helper on `Documenter` to look up attribute doc-comments not only in the current `(namespace, name)` but also across base classes (using `__mro__` and each class’ own module analyzer). Then I’ll update both `add_content()` and `filter_members()` to use this helper, and finally extend `get_class_members()` to include instance attributes discovered from base-class namespaces in the same analyzer. First I’ll patch `sphinx/ext/autodoc/__init__.py` accordingly.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sphinx/ext/autodoc/__init__.py
+@@
+ class Documenter:
+@@
+     def __init__(self, directive: DocumenterBridge, name: str, indent: str = '') -> None:
+         self.directive = directive
+         self.env = directive.env
+         self.name = name
+         self.indent = indent
+@@
+         self.object = None         # type: Any
+         self.object_name = None    # type: str
+         self.parent = None         # type: Any
+         self.analyzer = None        # type: ModuleAnalyzer
++        # Cache for attribute doc-comment lookups.
++        #
++        # This is especially important for inherited-members where we may need
++        # to probe base classes (and potentially their modules) to find the
++        # original doc-comment location.
++        self._attr_doc_cache = {}  # type: Dict[Tuple[Optional[Any], str, str], Optional[List[str]]]
++
++    def _find_attr_doc(self, namespace: str, name: str) -> Optional[List[str]]:
++        """Find attribute documentation comment for *name*.
++
++        Sphinx' :class:`~sphinx.pycode.ModuleAnalyzer` stores doc-comments for
++        (module/class namespace, attribute name) pairs.  When documenting a
++        class and including ``:inherited-members:``, attributes can come from
++        base classes.  In that case, the doc-comment is stored under the base
++        class namespace, not the derived one.
++
++        This helper first checks the current analyzer, then (if a class context
++        is available) searches the method resolution order for a matching
++        attribute doc-comment, consulting each base class' module analyzer.
++        """
++        # Determine class context (if any) to enable base class fallback.
++        parent_class = None
++        if inspect.isclass(self.parent):
++            parent_class = self.parent
++        elif inspect.isclass(self.object):
++            parent_class = self.object
++
++        cache_key = (parent_class, namespace, name)
++        if cache_key in self._attr_doc_cache:
++            return self._attr_doc_cache[cache_key]
++
++        result = None  # type: Optional[List[str]]
++
++        # 1. Prefer the current analyzer and the given namespace (existing behaviour).
++        if self.analyzer:
++            try:
++                attr_docs = self.analyzer.find_attr_docs()
++                key = (namespace, name)
++                if key in attr_docs:
++                    result = list(attr_docs[key])
++            except PycodeError:
++                result = None
++
++        # 2. If available, also try the actual class' __qualname__ in the current analyzer.
++        if result is None and self.analyzer and parent_class:
++            try:
++                qualname = safe_getattr(parent_class, '__qualname__', None)
++                if qualname and qualname != namespace:
++                    attr_docs = self.analyzer.find_attr_docs()
++                    key = (qualname, name)
++                    if key in attr_docs:
++                        result = list(attr_docs[key])
++            except (AttributeError, PycodeError):
++                result = None
++
++        # 3. Finally, fall back to base classes (and their modules) for inherited members.
++        if result is None and parent_class:
++            try:
++                for cls in inspect.getmro(parent_class):
++                    try:
++                        module = safe_getattr(cls, '__module__', None)
++                        qualname = safe_getattr(cls, '__qualname__', None)
++                        if not module or not qualname:
++                            continue
++
++                        analyzer = ModuleAnalyzer.for_module(module)
++                        analyzer.find_attr_docs()
++                        key = (qualname, name)
++                        if key in analyzer.attr_docs:
++                            result = list(analyzer.attr_docs[key])
++                            break
++                    except (AttributeError, PycodeError):
++                        continue
++            except Exception:
++                # Be tolerant; failing to locate a comment should not break autodoc.
++                result = None
+ 
+         # event listener factory for docstring processors
+         def __getattr__(self, name: str) -> Any:
+             raise AttributeError(name)
+@@
+     def add_content(self, more_content: Optional[StringList], no_docstring: bool = False
+                     ) -> None:
+         """Add content from docstrings, attribute documentation and user."""
+@@
+         # set sourcename and add content from attribute documentation
+         sourcename = self.get_sourcename()
+-        if self.analyzer:
+-            attr_docs = self.analyzer.find_attr_docs()
+-            if self.objpath:
+-                key = ('.'.join(self.objpath[:-1]), self.objpath[-1])
+-                if key in attr_docs:
+-                    no_docstring = True
+-                    # make a copy of docstring for attributes to avoid cache
+-                    # the change of autodoc-process-docstring event.
+-                    docstrings = [list(attr_docs[key])]
+-
+-                    for i, line in enumerate(self.process_doc(docstrings)):
+-                        self.add_line(line, sourcename, i)
++        if self.analyzer and self.objpath:
++            namespace = '.'.join(self.objpath[:-1])
++            doc = self._find_attr_doc(namespace, self.objpath[-1])
++            if doc is not None:
++                no_docstring = True
++                # make a copy of docstring for attributes to avoid cache
++                # the change of autodoc-process-docstring event.
++                docstrings = [list(doc)]
++
++                for i, line in enumerate(self.process_doc(docstrings)):
++                    self.add_line(line, sourcename, i)
+@@
+         # search for members in source code too
+         namespace = '.'.join(self.objpath)  # will be empty for modules
+ 
+         if self.analyzer:
+             attr_docs = self.analyzer.find_attr_docs()
+@@
+                     keep = False
+             elif (namespace, membername) in attr_docs:
+                 if want_all and isprivate:
+                     if self.options.private_members is None:
+                         keep = False
+@@
+                     # keep documented attributes
+                     keep = True
+                 isattr = True
++            elif self._find_attr_doc(namespace, membername) is not None:
++                # An attribute doc-comment can be defined on a base class.
++                if want_all and isprivate:
++                    if self.options.private_members is None:
++                        keep = False
++                    else:
++                        keep = membername in self.options.private_members
++                else:
++                    keep = True
++                isattr = True
+             elif want_all and isprivate:
+                 if has_doc or self.options.undoc_members:
+                     if self.options.private_members is None:
+                         keep = False
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available in this environment, so I need to edit files using a small Python rewrite script. First I’ll inspect the `Documenter.__init__` area in `sphinx/ext/autodoc/__init__.py` so I can insert a cache initialization line and later add a new helper method at the right indentation level.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/__init__.py | sed -n '300,380p'
+```
+
+THOUGHT: Since `apply_patch` isn’t available, I’ll update `sphinx/ext/autodoc/__init__.py` using a Python rewrite script. The plan is: (1) add a small per-Documenter cache for attribute doc-comment lookups, (2) introduce a `_find_attr_doc()` helper that checks the current module analyzer and then walks base classes (using their module analyzers) to find inherited attribute doc-comments, and (3) switch both `add_content()` and `filter_members()` to use this helper so inherited data attributes get their doc-comments and are recognized as documented.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+path = Path("sphinx/ext/autodoc/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+# 1) Add cache initialization to Documenter.__init__
+needle_init = "        # the module analyzer to get at attribute docs, or None\n        self.analyzer = None        # type: ModuleAnalyzer\n"
+if needle_init not in text:
+    raise SystemExit("Could not find analyzer initialization block to insert cache init")
+replacement_init = needle_init + "\n        # Cache for attribute doc-comment lookups (including inherited members)\n        self._attr_doc_cache = {}  # type: Dict[Tuple[Optional[Any], str, str], Optional[List[str]]]\n"
+text = text.replace(needle_init, replacement_init, 1)
+
+# 2) Insert helper method into Documenter, after the documenters property
+needle_prop = (
+    "    @property\n"
+    "    def documenters(self) -> Dict[str, \"Type[Documenter]\"]:\n"
+    "        \"\"\"Returns registered Documenter classes\"\"\"\n"
+    "        return self.env.app.registry.documenters\n"
+)
+if needle_prop not in text:
+    raise SystemExit("Could not find Documenter.documenters property block")
+
+helper = (
+    needle_prop
+    + "\n"
+    + "    def _find_attr_doc(self, namespace: str, name: str) -> Optional[List[str]]:\n"
+    + "        \"\"\"Find doc-comment for *name* in *namespace*.\n"
+    + "\n"
+    + "        ModuleAnalyzer stores attribute doc-comments under (namespace, name)\n"
+    + "        keys, where namespace is typically a class' ``__qualname__``.\n"
+    + "        When documenting inherited members, the doc-comment usually lives in\n"
+    + "        the base class namespace.  This helper falls back to searching base\n"
+    + "        classes (and their modules) when needed.\n"
+    + "        \"\"\"\n"
+    + "        parent_class = None\n"
+    + "        if inspect.isclass(self.parent):\n"
+    + "            parent_class = self.parent\n"
+    + "        elif inspect.isclass(self.object):\n"
+    + "            parent_class = self.object\n"
+    + "\n"
+    + "        cache_key = (parent_class, namespace, name)\n"
+    + "        if cache_key in self._attr_doc_cache:\n"
+    + "            return self._attr_doc_cache[cache_key]\n"
+    + "\n"
+    + "        result = None  # type: Optional[List[str]]\n"
+    + "\n"
+    + "        # First, check the current module analyzer.\n"
+    + "        if self.analyzer:\n"
+    + "            try:\n"
+    + "                attr_docs = self.analyzer.find_attr_docs()\n"
+    + "                key = (namespace, name)\n"
+    + "                if key in attr_docs:\n"
+    + "                    result = list(attr_docs[key])\n"
+    + "            except PycodeError:\n"
+    + "                result = None\n"
+    + "\n"
+    + "        # Next, fall back to base classes (and their module analyzers).\n"
+    + "        if result is None and parent_class:\n"
+    + "            try:\n"
+    + "                for cls in inspect.getmro(parent_class):\n"
+    + "                    try:\n"
+    + "                        module = safe_getattr(cls, '__module__', None)\n"
+    + "                        qualname = safe_getattr(cls, '__qualname__', None)\n"
+    + "                        if not module or not qualname:\n"
+    + "                            continue\n"
+    + "\n"
+    + "                        analyzer = ModuleAnalyzer.for_module(module)\n"
+    + "                        analyzer.find_attr_docs()\n"
+    + "                        key = (qualname, name)\n"
+    + "                        if key in analyzer.attr_docs:\n"
+    + "                            result = list(analyzer.attr_docs[key])\n"
+    + "                            break\n"
+    + "                    except (AttributeError, PycodeError):\n"
+    + "                        continue\n"
+    + "            except Exception:\n"
+    + "                result = None\n"
+    + "\n"
+    + "        self._attr_doc_cache[cache_key] = result\n"
+    + "        return result\n"
+)
+
+text = text.replace(needle_prop, helper, 1)
+
+# 3) Update Documenter.add_content() attribute-doc insertion logic to use helper
+old_add_content = (
+    "        # set sourcename and add content from attribute documentation\n"
+    "        sourcename = self.get_sourcename()\n"
+    "        if self.analyzer:\n"
+    "            attr_docs = self.analyzer.find_attr_docs()\n"
+    "            if self.objpath:\n"
+    "                key = ('.'.join(self.objpath[:-1]), self.objpath[-1])\n"
+    "                if key in attr_docs:\n"
+    "                    no_docstring = True\n"
+    "                    # make a copy of docstring for attributes to avoid cache\n"
+    "                    # the change of autodoc-process-docstring event.\n"
+    "                    docstrings = [list(attr_docs[key])]\n"
+    "\n"
+    "                    for i, line in enumerate(self.process_doc(docstrings)):\n"
+    "                        self.add_line(line, sourcename, i)\n"
+)
+if old_add_content not in text:
+    raise SystemExit("Could not find expected add_content() attribute-doc block")
+
+new_add_content = (
+    "        # set sourcename and add content from attribute documentation\n"
+    "        sourcename = self.get_sourcename()\n"
+    "        if self.objpath:\n"
+    "            namespace = '.'.join(self.objpath[:-1])\n"
+    "            doc = self._find_attr_doc(namespace, self.objpath[-1])\n"
+    "            if doc is not None:\n"
+    "                no_docstring = True\n"
+    "                # make a copy of docstring for attributes to avoid cache\n"
+    "                # the change of autodoc-process-docstring event.\n"
+    "                docstrings = [list(doc)]\n"
+    "\n"
+    "                for i, line in enumerate(self.process_doc(docstrings)):\n"
+    "                    self.add_line(line, sourcename, i)\n"
+)
+text = text.replace(old_add_content, new_add_content, 1)
+
+# 4) Update filter_members() to treat inherited attribute doc-comments as documented
+needle_filter = "            elif (namespace, membername) in attr_docs:\n"
+pos = text.find(needle_filter)
+if pos == -1:
+    raise SystemExit("Could not find filter_members() attr_docs check")
+
+# Insert a new elif branch after the existing attr_docs branch block.
+# We'll look for the end of that block by finding the next "elif want_all and isprivate:"
+marker_after = "            elif want_all and isprivate:\n"
+pos_marker = text.find(marker_after, pos)
+if pos_marker == -1:
+    raise SystemExit("Could not find insertion point after attr_docs branch in filter_members()")
+
+insertion = (
+    "            elif self._find_attr_doc(namespace, membername) is not None:\n"
+    "                # attribute doc-comment can be defined on a base class\n"
+    "                if want_all and isprivate:\n"
+    "                    if self.options.private_members is None:\n"
+    "                        keep = False\n"
+    "                    else:\n"
+    "                        keep = membername in self.options.private_members\n"
+    "                else:\n"
+    "                    # keep documented attributes\n"
+    "                    keep = True\n"
+    "                isattr = True\n"
+)
+
+text = text[:pos_marker] + insertion + text[pos_marker:]
+
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to ensure the code compiles and the edits landed correctly (imports, typing comments, indentation). I added references to `Dict`, `Tuple`, `Optional`, and `List` in the new cache comment, but those are already used elsewhere in this file; still, I should confirm they are imported at top. Next I’ll quickly show the modified sections around `Documenter.__init__`, the new helper method, and the updated `add_content()`/`filter_members()` logic.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("sphinx/ext/autodoc/__init__.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+
+def show(start, end):
+    for i in range(start, end+1):
+        print(f"{i:5d} {lines[i-1]}")
+    print()
+
+# Show Documenter.__init__ block
+show(320, 370)
+# Show inserted helper method area
+for i,l in enumerate(lines,1):
+    if "def _find_attr_doc" in l:
+        show(i-6, i+70)
+        break
+# Show updated add_content block
+for i,l in enumerate(lines,1):
+    if "namespace = '.'.join(self.objpath[:-1])" in l:
+        show(i-6, i+25)
+        break
+# Show filter_members insertion
+for i,l in enumerate(lines,1):
+    if "elif self._find_attr_doc(namespace, membername) is not None" in l:
+        show(i-20, i+25)
+        break
+PY
+```
+
+THOUGHT: I need to ensure the modified autodoc code is syntactically valid and that all referenced names (typing imports like Optional/List/Tuple, plus PycodeError/ModuleAnalyzer) are in scope. The quickest check is to run Python bytecode compilation on the modified modules; if there are NameErrors at import-time they won’t show, but syntax/indentation issues will. I’ll start by compiling `sphinx/ext/autodoc/__init__.py`.
+
+```bash
+cd /testbed && python -m py_compile sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: The initial fix works but may introduce performance overhead because `_find_attr_doc()` can scan base classes for every member and `add_content()` now calls it for all documenters. I’ll refine it to only run inherited-attribute lookup when the target is an attribute/data member, and I’ll also enhance member discovery so inherited *instance attributes* (from `self.attr  #:` comments in base `__init__`) are included when `:inherited-members:` is used. This requires (1) tightening the new `filter_members()` branch to only consider attribute-like members, (2) restricting `add_content()` attribute-doc injection to `objtype in ('attribute','data')`, and (3) updating `get_class_members()` to add analyzer-discovered instance attributes for base classes too (including cross-module bases), tagging them with the correct defining class.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+import re
+
+# ---- Patch sphinx/ext/autodoc/__init__.py refinements ----
+p = Path("sphinx/ext/autodoc/__init__.py")
+t = p.read_text(encoding="utf-8")
+
+# Restrict add_content attribute-doc lookup to attribute/data documenters
+t_new = t.replace(
+    "        sourcename = self.get_sourcename()\n"
+    "        if self.objpath:\n"
+    "            namespace = '.'.join(self.objpath[:-1])\n"
+    "            doc = self._find_attr_doc(namespace, self.objpath[-1])\n",
+    "        sourcename = self.get_sourcename()\n"
+    "        if self.objpath and self.objtype in ('attribute', 'data'):\n"
+    "            namespace = '.'.join(self.objpath[:-1])\n"
+    "            doc = self._find_attr_doc(namespace, self.objpath[-1])\n",
+    1
+)
+if t_new == t:
+    raise SystemExit("Failed to patch add_content restriction")
+t = t_new
+
+# Tighten filter_members inherited attr-doc lookup to attribute-like members only
+pattern = re.compile(
+    r"^\s+elif self\._find_attr_doc\(namespace, membername\) is not None:\n"
+    r"(\s+.*\n)*?\s+isattr = True\n",
+    re.M
+)
+
+m = pattern.search(t)
+if not m:
+    raise SystemExit("Could not locate inserted _find_attr_doc branch to refine")
+
+old_block = m.group(0)
+new_block = (
+    "            elif (not inspect.isroutine(member) and not isinstance(member, type) and\n"
+    "                  self._find_attr_doc(namespace, membername) is not None):\n"
+    "                # attribute doc-comment can be defined on a base class\n"
+    "                if want_all and isprivate:\n"
+    "                    if self.options.private_members is None:\n"
+    "                        keep = False\n"
+    "                    else:\n"
+    "                        keep = membername in self.options.private_members\n"
+    "                else:\n"
+    "                    # keep documented attributes\n"
+    "                    keep = True\n"
+    "                isattr = True\n"
+)
+t = t.replace(old_block, new_block, 1)
+
+p.write_text(t, encoding="utf-8")
+print("Updated", p)
+
+# ---- Patch sphinx/ext/autodoc/importer.py to include inherited instance attrs ----
+p2 = Path("sphinx/ext/autodoc/importer.py")
+t2 = p2.read_text(encoding="utf-8").splitlines()
+
+# Replace the current analyzer block in get_class_members()
+start = None
+end = None
+for i, line in enumerate(t2):
+    if line.strip() == "if analyzer:" and i > 0 and "get_class_members" in "\n".join(t2[max(0,i-40):i]):
+        start = i
+        continue
+    if start is not None and line.strip() == "return members":
+        end = i
+        break
+
+if start is None or end is None:
+    raise SystemExit("Could not locate analyzer block in get_class_members()")
+
+old = "\n".join(t2[start:end])
+if "append instance attributes" not in old:
+    raise SystemExit("Analyzer block did not look as expected")
+
+new = """if analyzer:
+        # append instance attributes (cf. self.attr1) if analyzer knows
+        # Note: for inherited members, the doc-comment can live in a base class'
+        # namespace (and even in a different module).  Collect known namespaces
+        # from the MRO and probe each module analyzer.
+        mro = getmro(subject)
+        qualname_map = {}
+        for cls in mro:
+            try:
+                qualname = safe_getattr(cls, '__qualname__')
+                if qualname:
+                    qualname_map[qualname] = cls
+            except Exception:
+                continue
+
+        def add_attr_docs(analyzer: ModuleAnalyzer) -> None:
+            try:
+                analyzer.find_attr_docs()
+            except Exception:
+                return
+
+            for (ns, name), docstring in analyzer.attr_docs.items():
+                if ns in qualname_map and name not in members:
+                    defined_in = qualname_map[ns]
+                    members[name] = ClassAttribute(defined_in, name, INSTANCEATTR,
+                                                   '\\n'.join(docstring))
+
+        # current module analyzer
+        add_attr_docs(analyzer)
+
+        # base classes (possibly from different modules)
+        for cls in mro:
+            try:
+                module = safe_getattr(cls, '__module__', None)
+                if module and module != analyzer.modname:
+                    add_attr_docs(ModuleAnalyzer.for_module(module))
+            except Exception:
+                continue
+""".splitlines()
+
+t2 = t2[:start] + new + t2[end:]
+p2.write_text("\n".join(t2) + "\n", encoding="utf-8")
+print("Updated", p2)
+PY
+```
+
+THOUGHT: The refinement to `autodoc/__init__.py` succeeded, but my automated search for the `if analyzer:` block in `get_class_members()` failed due to the heuristic. I’ll patch `sphinx/ext/autodoc/importer.py` more directly by replacing the exact existing analyzer section (which currently only checks the current class namespace) with an MRO-aware implementation that also consults base classes’ module analyzers. Then I’ll run `py_compile` on the touched files to ensure syntax correctness.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+p = Path("sphinx/ext/autodoc/importer.py")
+t = p.read_text(encoding="utf-8")
+
+old = (
+    "    if analyzer:\n"
+    "        # append instance attributes (cf. self.attr1) if analyzer knows\n"
+    "        namespace = '.'.join(objpath)\n"
+    "        for (ns, name), docstring in analyzer.attr_docs.items():\n"
+    "            if namespace == ns and name not in members:\n"
+    "                members[name] = ClassAttribute(subject, name, INSTANCEATTR,\n"
+    "                                               '\\n'.join(docstring))\n"
+)
+if old not in t:
+    raise SystemExit("Expected analyzer block not found in importer.py; aborting")
+
+new = (
+    "    if analyzer:\n"
+    "        # append instance attributes (cf. self.attr1) if analyzer knows\n"
+    "        #\n"
+    "        # For inherited-members, doc-comments for instance attributes might be\n"
+    "        # written in a base class (and even in a different module).  Therefore,\n"
+    "        # we probe the MRO and consult each base class' module analyzer.\n"
+    "        mro = getmro(subject)\n"
+    "        qualname_map = {}  # type: Dict[str, Any]\n"
+    "        for cls in mro:\n"
+    "            try:\n"
+    "                qualname = safe_getattr(cls, '__qualname__', None)\n"
+    "                if qualname:\n"
+    "                    qualname_map[qualname] = cls\n"
+    "            except Exception:\n"
+    "                continue\n"
+    "\n"
+    "        def add_attr_docs(analyzer: ModuleAnalyzer) -> None:\n"
+    "            try:\n"
+    "                analyzer.find_attr_docs()\n"
+    "            except Exception:\n"
+    "                return\n"
+    "\n"
+    "            for (ns, name), docstring in analyzer.attr_docs.items():\n"
+    "                if ns in qualname_map and name not in members:\n"
+    "                    defined_in = qualname_map[ns]\n"
+    "                    members[name] = ClassAttribute(defined_in, name, INSTANCEATTR,\n"
+    "                                                   '\\n'.join(docstring))\n"
+    "\n"
+    "        # Current module analyzer\n"
+    "        add_attr_docs(analyzer)\n"
+    "\n"
+    "        # Base classes (possibly from different modules)\n"
+    "        for cls in mro:\n"
+    "            try:\n"
+    "                module = safe_getattr(cls, '__module__', None)\n"
+    "                if module and module != analyzer.modname:\n"
+    "                    add_attr_docs(ModuleAnalyzer.for_module(module))\n"
+    "            except Exception:\n"
+    "                continue\n"
+)
+t = t.replace(old, new, 1)
+p.write_text(t, encoding="utf-8")
+print("Patched", p)
+
+import py_compile
+py_compile.compile("sphinx/ext/autodoc/__init__.py", doraise=True)
+py_compile.compile("sphinx/ext/autodoc/importer.py", doraise=True)
+print("py_compile ok")
+PY
+```
+
+THOUGHT: I should reproduce the reported issue with a minimal Sphinx project: a base class defines a documented attribute via a `#:` comment, a derived class inherits it, and we document the derived class with `:inherited-members:`. Before the fix, the inherited attribute would appear but its doc-comment would be missing (or it might be treated as undocumented and skipped). I’ll create a tiny docs tree, run `sphinx-build` using this checkout via `PYTHONPATH`, and print the generated text output to confirm the inherited attribute’s documentation is now included.
+
+```bash
+cd /testbed && rm -rf /tmp/sphx741 && mkdir -p /tmp/sphx741/src /tmp/sphx741/docs && cat > /tmp/sphx741/src/mymod.py <<'PY' && cat > /tmp/sphx741/docs/conf.py <<'PY' && cat > /tmp/sphx741/docs/index.rst <<'RST' && PYTHONPATH=/testbed sphinx-build -q -b text /tmp/sphx741/docs /tmp/sphx741/_out && sed -n '1,200p' /tmp/sphx741/_out/index.txt
+class Base:
+    base_attr = 1  #: Doc for Base.base_attr
+
+    def __init__(self):
+        self.base_inst = None  #: Doc for Base.base_inst
+
+
+class Derived(Base):
+    pass
+PY
+extensions = ['sphinx.ext.autodoc']
+master_doc = 'index'
+project = 't'
+autodoc_default_options = {
+    'members': True,
+    'inherited-members': True,
+}
+PY
+Inherited attr docs
+
+.. autoclass:: mymod.Derived
+RST
+```
+
+THOUGHT: The import failed because the module under documentation (`mymod.py`) wasn’t on `PYTHONPATH`. Also, to ensure we’re running this checkout’s Sphinx (not the system one), I’ll invoke Sphinx via `python -m sphinx`. I’ll rerun the minimal repro with `PYTHONPATH` including both `/testbed` and the temporary `src` directory, then inspect the generated text output to confirm inherited attribute doc-comments are present.
+
+```bash
+cd /testbed && PYTHONPATH=/testbed:/tmp/sphx741/src python -m sphinx -q -b text /tmp/sphx741/docs /tmp/sphx741/_out && sed -n '1,240p' /tmp/sphx741/_out/index.txt
+```
+
+THOUGHT: The fix is implemented and manually verified with a minimal Sphinx project: inherited class attributes and instance attributes now correctly pick up doc-comments from base classes when using `:inherited-members:`. Next I’ll stage all changes and show the diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

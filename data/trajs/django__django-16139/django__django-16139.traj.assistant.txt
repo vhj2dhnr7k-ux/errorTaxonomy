@@ -1,0 +1,86 @@
+THOUGHT: I need to locate where the `UserChangeForm` (and its password help_text formatting) lives in this codebase so I can adjust the URL construction to work when the UserAdmin is accessed via `_to_field` (e.g., uuid). First step is to inspect the repository structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like the Django codebase. The issue is in `UserChangeForm` where it hardcodes a relative `"../password/"` link. I need to find the exact implementation in the source tree (likely `django/contrib/auth/forms.py`) so I can update it to generate a correct password-change URL when the admin change page is accessed via `_to_field` (e.g., uuid).
+
+```bash
+cd /testbed && rg -n "password\.help_text\s*=\s*password\.help_text\.format" -S django
+```
+
+THOUGHT: `rg` isn’t available, so I’ll fall back to `grep -R` to locate where Django formats the password field help text in `UserChangeForm`, then we can edit that spot to build a correct URL even when `_to_field` is used.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' "help_text.*format(../password" django || grep -RIn --include='*.py' "password\.help_text.*format" django
+```
+
+THOUGHT: Now that I’ve found the exact line in `django/contrib/auth/forms.py`, I need to inspect the surrounding code to understand how `UserChangeForm` is structured and what context we can use (e.g., instance pk, admin URL patterns) to generate a robust password-change link that works when the admin change URL uses `_to_field`.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/forms.py | sed -n '120,210p'
+```
+
+THOUGHT: Before changing the password help-text URL, I need to check existing imports and conventions in `django/contrib/auth/forms.py` (e.g., whether it already uses admin URL quoting utilities) so the fix is consistent and safely handles non-integer PKs.
+
+```bash
+cd /testbed && sed -n '1,80p' django/contrib/auth/forms.py
+```
+
+THOUGHT: The broken link is caused by hardcoding a relative `../password/` URL from the user change page. When the change page is reached via `_to_field` (e.g., UUID), that relative link points to `/.../<uuid>/password/` but the password change view URL expects the user’s primary key. I’ll update `UserChangeForm.__init__()` to build the link using `self.instance.pk` (admin-quoted for safety) and go up two path segments (`../../<pk>/password/`). I’ll also add the needed `quote` import.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/auth/forms.py")
+src = path.read_text(encoding="utf-8")
+
+needle_import = "from django import forms\n"
+import_line = "from django.contrib.admin.utils import quote\n"
+if import_line not in src:
+    src = src.replace(needle_import, needle_import + import_line)
+
+old = '            password.help_text = password.help_text.format("../password/")\n'
+new = (
+    "            user_pk = self.instance.pk\n"
+    "            if user_pk is None:\n"
+    '                password.help_text = password.help_text.format("../password/")\n'
+    "            else:\n"
+    "                password.help_text = password.help_text.format(\n"
+    '                    f"../../{quote(user_pk)}/password/"\n'
+    "                )\n"
+)
+
+if old not in src:
+    raise SystemExit("Expected help_text formatting line not found; file may have changed.")
+src = src.replace(old, new)
+
+path.write_text(src, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve made the change; now I should inspect the modified section to ensure formatting, indentation, and imports are correct, and that we’re using `quote()` properly. I’ll print the relevant snippet.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/forms.py | sed -n '1,40p;145,190p'
+```
+
+THOUGHT: I should ensure the change doesn’t introduce syntax/import errors and that the module still compiles cleanly. Running `compileall` over the modified file is a quick sanity check before finalizing.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/auth/forms.py
+```
+
+THOUGHT: The fix is in place and compiles. Since I’m not modifying tests, the final step is to stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command likely timed out due to staging/diffing the entire repository. I’ll stage only the modified source file and show the cached diff for that file, keeping output and runtime small while still meeting the submission requirement.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/contrib/auth/forms.py && git diff --cached -- django/contrib/auth/forms.py
+```

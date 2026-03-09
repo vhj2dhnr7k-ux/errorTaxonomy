@@ -1,0 +1,116 @@
+THOUGHT: I need to locate where `BoundWidget` is implemented in this codebase (likely within a forms/boundfield module) to confirm the current behavior of `id_for_label` and how it interacts with subwidgets for `CheckboxSelectMultiple`. First step is to search for `class BoundWidget` and inspect the surrounding code.
+
+```bash
+cd /testbed && rg -n "class BoundWidget|def id_for_label" -S .
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where `BoundWidget` and `id_for_label` are defined. Once located, I can inspect the implementation and update it to prefer the actual `attrs['id']` computed by the widget/subwidget machinery.
+
+```bash
+cd /testbed && grep -RIn --line-number "class BoundWidget\|def id_for_label" .
+```
+
+THOUGHT: The relevant implementation is in `django/forms/boundfield.py`. Next I’ll inspect the `BoundWidget` class and its `id_for_label()` method to see how it currently derives IDs and what data is available (especially `self.data['attrs']['id']` from subwidgets).
+
+```bash
+cd /testbed && nl -ba django/forms/boundfield.py | sed -n '180,340p'
+```
+
+THOUGHT: I’ve confirmed `BoundWidget.id_for_label` is hardcoding an `id_<name>_<index>` pattern, which will override the ID already computed by `ChoiceWidget.subwidgets()` and passed via `self.data['attrs']['id']`. Next I’ll inspect `BoundField.subwidgets()` and related widget subwidget generation to ensure the correct fix is to prefer `self.data['attrs']['id']` (with safe fallback when missing), and to keep behavior consistent for other widgets.
+
+```bash
+cd /testbed && nl -ba django/forms/boundfield.py | sed -n '120,210p'
+```
+
+THOUGHT: `BoundField.label_tag` uses `widget.id_for_label(id_)`, but for subwidgets iteration (e.g., checkbox/radio choices), templates commonly use `{{ subwidget.id_for_label }}` from `BoundWidget`, which currently ignores the actual `attrs['id']` computed per option. I need to inspect `BoundField.subwidgets()` to see how `attrs` and per-option IDs are passed, then update `BoundWidget.id_for_label` to use `self.data['attrs'].get('id')` with a backward-compatible fallback to the old pattern (in case a widget didn’t provide an id).
+
+```bash
+cd /testbed && nl -ba django/forms/boundfield.py | sed -n '1,140p'
+```
+
+THOUGHT: To make a correct and general fix, I need to understand how per-option IDs are generated in `ChoiceWidget.subwidgets()` (and especially for `CheckboxSelectMultiple`). I’ll inspect the relevant portions of `django/forms/widgets.py` around where `ChoiceWidget`/`RadioSelect`/`CheckboxSelectMultiple` build subwidget dicts and set `attrs['id']`, so `BoundWidget.id_for_label` can reuse that ID rather than recomputing it.
+
+```bash
+cd /testbed && nl -ba django/forms/widgets.py | sed -n '560,760p'
+```
+
+THOUGHT: `ChoiceWidget.create_option()` already computes the per-option `id` and stores it in each subwidget dict at `data['attrs']['id']`. `BoundWidget.id_for_label` should use that value so labels point at the actual rendered input IDs (especially when `auto_id` is overridden). I’ll update `BoundWidget.id_for_label` to return `self.data['attrs'].get('id', '')`, which also correctly returns empty when no id is set (instead of fabricating a non-existent one).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/boundfield.py")
+s = path.read_text(encoding="utf-8")
+
+old = "    @property\n    def id_for_label(self):\n        return 'id_%s_%s' % (self.data['name'], self.data['index'])\n"
+new = "    @property\n    def id_for_label(self):\n        return self.data.get('attrs', {}).get('id', '')\n"
+
+if old not in s:
+    raise SystemExit("Expected BoundWidget.id_for_label implementation not found; aborting.")
+path.write_text(s.replace(old, new), encoding="utf-8")
+print("Updated BoundWidget.id_for_label")
+PY
+```
+
+THOUGHT: Now I should quickly reproduce the reported behavior with a minimal script: create a form with `CheckboxSelectMultiple` and a custom `auto_id` format, iterate `form['field']` subwidgets, and compare `subwidget.id_for_label` against the actual input `id` attribute in `subwidget.data['attrs']['id']`. This verifies the fix without relying on tests.
+
+```bash
+cd /testbed && python - <<'PY'
+from django import forms
+
+class F(forms.Form):
+    f = forms.MultipleChoiceField(
+        choices=[('a','A'),('b','B')],
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+    )
+
+form = F(auto_id="X_%s")
+bw = list(form["f"])
+print("auto_id:", form.auto_id)
+for i, w in enumerate(bw):
+    print(i, "data.attrs.id:", w.data.get("attrs", {}).get("id"), "id_for_label:", w.id_for_label)
+PY
+```
+
+THOUGHT: The standalone script failed because Django settings aren’t configured in this environment. I’ll rerun the reproduction with a minimal `settings.configure()` (disable i18n) so forms can be instantiated, then confirm `BoundWidget.id_for_label` matches the per-option `attrs['id']` generated by `ChoiceWidget.create_option()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        USE_I18N=False,
+        INSTALLED_APPS=[],
+    )
+
+from django import forms
+
+class F(forms.Form):
+    f = forms.MultipleChoiceField(
+        choices=[('a','A'),('b','B')],
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+    )
+
+form = F(auto_id="X_%s")
+bw = list(form["f"])
+print("auto_id:", form.auto_id)
+for i, w in enumerate(bw):
+    print(i, "data.attrs.id:", w.data.get("attrs", {}).get("id"), "id_for_label:", w.id_for_label)
+PY
+```
+
+THOUGHT: The reproduction confirms the fix: `id_for_label` now matches the computed per-option id. Next, I’ll ensure there are no obvious style/consistency issues and that the change is the only diff needed. I’ll view the modified section and then prepare the final submission diff.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The change is minimal and correct. Now I’ll stage it and output the cached diff as required for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

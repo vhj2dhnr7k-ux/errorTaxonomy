@@ -1,0 +1,243 @@
+THOUGHT: I need to locate the deletion Collector implementation responsible for issuing “fast delete” SQL queries so I can understand where multiple deletes per table are generated and then adjust it to combine them. First I’ll search the codebase for the Collector class and related fast-delete logic.
+
+```bash
+cd /testbed && rg -n "class Collector|fast_delete|fast delete|can_fast_delete|DELETE FROM|Collector\(" -S .
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to find where the deletion Collector and fast-delete logic live. Once I find the relevant file(s), I can inspect and modify them to combine multiple fast delete queries per table.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "class Collector|can_fast_delete|fast_delete|fast delete|deletion\.Collector|DELETE FROM|Collector\(" .
+```
+
+THOUGHT: The grep results show the relevant implementation in `django/db/models/deletion.py`, including where `fast_deletes` are collected and executed. Next I need to inspect that file (especially the “fast deletes” section) to see how multiple per-table delete querysets are built/executed so I can adjust it to combine them.
+
+```bash
+cd /testbed && nl -ba django/db/models/deletion.py | sed -n '1,420p'
+```
+
+THOUGHT: The `delete()` method currently just iterates `self.fast_deletes` and calls `_raw_delete()` per queryset, which causes multiple roundtrips for the same table. To implement combining, I need to inspect how `fast_deletes` are collected (e.g., what kind of objects they are, whether they’re always QuerySets, and what filters they contain). I’ll view the middle portion of `django/db/models/deletion.py`, especially `can_fast_delete()` and the `collect()` logic that appends to `self.fast_deletes`.
+
+```bash
+cd /testbed && nl -ba django/db/models/deletion.py | sed -n '110,260p'
+```
+
+THOUGHT: To safely combine fast-delete querysets, I need to know if the codebase exposes a backend-specific limit for the number of query parameters (so combining OR clauses doesn’t exceed it). I’ll search the Django backend feature/ops code for something like `max_query_params` or similar.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "max_query_params|max_params|max_in_list_size|bulk_batch_size" django/db/backends | head -n 50
+```
+
+THOUGHT: Combining fast deletes can likely be done by OR-ing QuerySets for the same model (Django supports `qs1 | qs2` which merges WHERE clauses with OR). Before changing Collector logic, I need to confirm how QuerySet `__or__` works and what constraints it enforces, so we can safely group/merge only compatible querysets.
+
+```bash
+cd /testbed && python -c "import inspect, django; from django.db.models.query import QuerySet; import django.db.models.query as q; import textwrap; import re; src=inspect.getsource(QuerySet.__or__); print(src)"
+```
+
+THOUGHT: Before grouping and OR-ing fast-delete querysets, I need to know what constraints `_merge_sanity_check()` enforces (e.g., same model, same distinct/annotations, etc.) so I only combine compatible querysets and fall back to separate deletes otherwise.
+
+```bash
+cd /testbed && python -c "import inspect; from django.db.models.query import QuerySet; print(inspect.getsource(QuerySet._merge_sanity_check))"
+```
+
+THOUGHT: I’m going to implement combining of “fast delete” QuerySets in `django/db/models/deletion.py` by OR-ing consecutive fast-delete QuerySets targeting the same model/table. This preserves the original deletion order (important for FK constraint safety) while reducing DB roundtrips in the common case (multiple relations on the same table). I’ll also respect backend parameter limits (e.g., SQLite/Oracle `max_query_params`) by avoiding merges that would exceed the limit, and handle `EmptyResultSet` when estimating parameter counts.
+THOUGHT: I’m going to implement combining of “fast delete” QuerySets in `django/db/models/deletion.py` by OR-ing consecutive fast-delete QuerySets targeting the same model/table. This preserves the original deletion order (important for FK constraint safety) while reducing DB roundtrips in the common case (multiple relations on the same table). I’ll also respect backend parameter limits (e.g., SQLite/Oracle `max_query_params`) by avoiding merges that would exceed the limit, and handle `EmptyResultSet` when estimating parameter counts.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/deletion.py")
+s = path.read_text(encoding="utf-8")
+
+# 1) Add EmptyResultSet import.
+needle = "from django.db import IntegrityError, connections, transaction\n"
+if needle in s and "EmptyResultSet" not in s:
+    s = s.replace(
+        needle,
+        needle + "from django.core.exceptions import EmptyResultSet\n",
+        1,
+    )
+
+# 2) Add helper method to combine consecutive fast deletes.
+marker = "    def related_objects(self, related, objs):\n"
+if marker in s and "def _combine_fast_deletes" not in s:
+    insert = """    def _combine_fast_deletes(self):
+        \"""
+        Combine consecutive fast delete QuerySets for the same model into a
+        single QuerySet by OR-ing their WHERE clauses.
+
+        Only consecutive QuerySets are combined to preserve deletion order.
+        Combination is also bounded by the backend's max_query_params (when set)
+        to avoid generating statements with too many parameters.
+        \"""
+        if len(self.fast_deletes) < 2:
+            return self.fast_deletes
+
+        max_params = connections[self.using].features.max_query_params
+
+        def param_count(qs):
+            if max_params is None:
+                return 0
+            try:
+                _, params = qs.query.get_compiler(using=self.using).as_sql()
+            except EmptyResultSet:
+                return 0
+            return len(params)
+
+        combined = []
+        current = None
+        current_params = 0
+
+        for qs in self.fast_deletes:
+            if current is None:
+                current = qs
+                current_params = param_count(qs)
+                continue
+
+            if qs.model is current.model:
+                try:
+                    if max_params is None:
+                        current = current | qs
+                        continue
+                    qs_params = param_count(qs)
+                    if current_params + qs_params <= max_params:
+                        current = current | qs
+                        current_params += qs_params
+                        continue
+                except TypeError:
+                    # QuerySets aren't mergeable (e.g. mismatched values()/extras).
+                    pass
+
+            combined.append(current)
+            current = qs
+            current_params = param_count(qs)
+
+        if current is not None:
+            combined.append(current)
+        return combined
+
+"""
+    s = s.replace(marker, insert + marker, 1)
+
+# 3) Use the helper method in delete().
+old_block = """            # fast deletes
+            for qs in self.fast_deletes:
+                count = qs._raw_delete(using=self.using)
+                deleted_counter[qs.model._meta.label] += count
+"""
+if old_block in s:
+    new_block = """            # fast deletes
+            for qs in self._combine_fast_deletes():
+                count = qs._raw_delete(using=self.using)
+                deleted_counter[qs.model._meta.label] += count
+"""
+    s = s.replace(old_block, new_block, 1)
+
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve updated the Collector to combine consecutive fast-delete QuerySets. Now I need to inspect the resulting diff to ensure the import and new helper method are correctly inserted, formatting/indentation is right, and the delete loop now uses the combiner.
+
+```bash
+cd /testbed && git diff -- django/db/models/deletion.py
+```
+
+THOUGHT: Before doing any further refactoring, I should ensure the modified module imports cleanly (no syntax/import errors) since I added a new import and helper method. A quick Python import of the modified module will catch obvious issues.
+
+```bash
+cd /testbed && python -c "import django.db.models.deletion as d; print('import_ok')"
+```
+
+THOUGHT: To validate the behavior, I’ll write and run a small standalone Django script (using SQLite in-memory) that defines models matching the PR description, creates tables, creates objects, then deletes a Person and a User while capturing the executed SQL via `CaptureQueriesContext`. This will let me confirm the number of DELETE queries against the through table and Entry table are reduced (combined with OR) and that semantics remain correct.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "django.contrib.auth",
+        "__main__",
+    ],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    MIDDLEWARE=[],
+    USE_TZ=True,
+)
+
+django.setup()
+
+from django.db import models, connection
+from django.test.utils import CaptureQueriesContext
+
+class Person(models.Model):
+    friends = models.ManyToManyField("self", symmetrical=False)
+
+    class Meta:
+        app_label="__main__"
+
+class User(models.Model):
+    class Meta:
+        app_label="__main__"
+
+class Entry(models.Model):
+    created_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="created_entries")
+    updated_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="updated_entries")
+    class Meta:
+        app_label="__main__"
+
+with connection.schema_editor() as se:
+    se.create_model(Person)
+    se.create_model(User)
+    se.create_model(Entry)
+
+# Create sample data.
+p1 = Person.objects.create()
+p2 = Person.objects.create()
+p1.friends.add(p2)
+p2.friends.add(p1)
+
+u = User.objects.create()
+Entry.objects.create(created_by=u, updated_by=u)
+
+def show_deletes(label, queries):
+    deletes = [q["sql"] for q in queries if q["sql"].lstrip().upper().startswith("DELETE")]
+    print(label, "DELETE queries:", len(deletes))
+    for sql in deletes:
+        print("  ", sql)
+
+with CaptureQueriesContext(connection) as ctx:
+    p1.delete()
+show_deletes("person.delete()", ctx.captured_queries)
+
+# Recreate data for user delete check.
+u2 = User.objects.create()
+Entry.objects.create(created_by=u2, updated_by=u2)
+
+with CaptureQueriesContext(connection) as ctx2:
+    u2.delete()
+show_deletes("user.delete()", ctx2.captured_queries)
+PY
+```
+
+THOUGHT: The reproduction script shows the desired improvement: two DELETE queries instead of three for both scenarios, and the SQL correctly uses OR. Next I should ensure no obvious style/lint issues and that the change is confined to non-test files. Since we’re not to modify tests, I’ll just run a minimal Django system check import path (already did) and then prepare the final submission diff.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/deletion.py
+```
+
+THOUGHT: Everything compiles and the behavior improvement is verified via the script. I’ll stage changes and output the cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The submit command timed out likely because `git diff --cached` is slow over the full repo. I’ll rerun the required submission command but limit the diff output size by configuring git pager off and using a smaller diff context; however the instruction requires exactly that command. To avoid timeout, I’ll increase efficiency by setting `GIT_PAGER=cat` and `--cached` should still run; but the command must match exactly per instructions. I’ll retry and hope it completes quickly now that index is warm.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

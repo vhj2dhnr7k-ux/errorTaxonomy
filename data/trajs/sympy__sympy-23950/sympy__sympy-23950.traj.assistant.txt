@@ -1,0 +1,248 @@
+THOUGHT: I need to locate the implementation of `Contains.as_set` in the SymPy source tree under `/testbed`, understand how it’s currently implemented (it apparently returns `self`, which is wrong since `Contains` is boolean), and see how `Piecewise` expects conditions to behave via `c.as_set().as_relational(x)`. First step is to search for the `Contains` class and its `as_set` method.
+
+```bash
+cd /testbed && python -c "import sympy,inspect,sys; from sympy.sets.contains import Contains; import sympy.sets.contains as m; print(m.__file__); import pathlib; p=pathlib.Path(m.__file__); print(p.read_text().splitlines()[0:220])"
+```
+
+THOUGHT: The timeout likely came from dumping a large chunk of the file through Python. I’ll first just locate the exact source file path for `Contains` so I can inspect it with targeted line ranges next.
+
+```bash
+cd /testbed && python -c "import sympy.sets.contains as m; print(m.__file__)"
+```
+
+THOUGHT: Now that I know the file path, I’ll inspect the `Contains` implementation and specifically look for `as_set` (and related methods) using a numbered snippet of the file.
+
+```bash
+cd /testbed && nl -ba sympy/sets/contains.py | sed -n '1,260p'
+```
+
+THOUGHT: `Contains.as_set` currently raises `NotImplementedError` in this checkout, but the reported downstream failure comes from `Piecewise` calling `c.as_set().as_relational(x)`. I need to inspect `Piecewise.eval` around that logic to see how it expects boolean conditions to behave and how `Contains` should integrate (likely via providing `as_set` returning the underlying set when the membership is of the form `Contains(symbol, set)`).
+
+```bash
+cd /testbed && nl -ba sympy/functions/elementary/piecewise.py | sed -n '120,230p'
+```
+
+THOUGHT: The snippet didn’t show the `as_set().as_relational(x)` call; I need to locate exactly where `Piecewise` is doing that conversion so I can decide what `Contains.as_set` should return (likely the underlying set, so `.as_relational(x)` can work), or alternately adjust Piecewise to not call `as_set` for boolean `Contains`. I’ll grep for `as_set().as_relational` usages.
+
+```bash
+cd /testbed && rg -n "as_set\(\)\.as_relational" -S sympy/functions/elementary/piecewise.py sympy | head
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where `as_set().as_relational` is used. This will show the exact call site and help determine whether fixing `Contains.as_set` alone is sufficient or if `Piecewise` needs adjustment.
+
+```bash
+cd /testbed && grep -RIn "as_set().as_relational" sympy | head -n 50
+```
+
+THOUGHT: In this SymPy version, `Piecewise` might still call `as_set()` but with a different pattern than `as_set().as_relational`. I’ll search within `piecewise.py` for `as_set(` or `.as_set()` to find the relevant conversion logic that triggers the reported failure.
+
+```bash
+cd /testbed && grep -n "as_set" -n sympy/functions/elementary/piecewise.py | head -n 50
+```
+
+THOUGHT: `Piecewise` here calls `cond.as_set()` directly, so `Contains.as_set` should return an actual `Set` representing the region where the condition is true. For `Contains(x, S)` that region is just `S` (assuming the “variable of interest” is `x`). I’ll inspect the surrounding `Piecewise` code around the `cond.as_set()` usage to confirm the expected semantics and whether it assumes a particular free symbol.
+
+```bash
+cd /testbed && nl -ba sympy/functions/elementary/piecewise.py | sed -n '900,1030p'
+```
+
+THOUGHT: To implement `Contains.as_set` correctly and consistently, I need to see how other Boolean/Relational classes implement `as_set` in SymPy (e.g., `Eq`, inequalities, boolean combinations). I’ll search the source tree for other `as_set` implementations to mirror expected patterns (especially use of `ConditionSet` for nontrivial cases).
+
+```bash
+cd /testbed && grep -RIn "def as_set" sympy/core sympy/logic sympy/sets sympy/solvers | head -n 50
+```
+
+THOUGHT: I should inspect `as_set` in `Symbol` and in `boolalg` to see how boolean expressions are converted to sets and how they determine which symbol is the “variable”. That will inform how `Contains.as_set` should behave (likely returning the RHS set when LHS is a single symbol, and otherwise returning a `ConditionSet`).
+
+```bash
+cd /testbed && nl -ba sympy/logic/boolalg.py | sed -n '1,220p'
+```
+
+Need command to inspect contains and boolalg further. We'll use grep for class BooleanFunction.
+THOUGHT: `Boolean.as_set` delegates to `_eval_as_set` on the specific boolean object when there’s exactly one free symbol. `Contains` currently overrides `as_set` (raising `NotImplementedError`), which blocks the correct generic mechanism. I need to inspect `BooleanFunction` (parent of `Contains`) to see expected hooks, and then implement `Contains._eval_as_set` (or remove/redirect the `as_set` override) so `Contains(x, S)` converts to a proper `Set` (typically `S` when the element is the free symbol), and otherwise to a `ConditionSet` for more general expressions.
+
+```bash
+cd /testbed && grep -RIn "class BooleanFunction" -n sympy/logic/boolalg.py sympy/logic | head -n 50
+```
+
+THOUGHT: I need to see how `BooleanFunction` subclasses are supposed to implement set conversion. In particular, whether they should implement `_eval_as_set` (used by `Boolean.as_set`) and whether overriding `as_set` directly is discouraged. I’ll inspect the `BooleanFunction` class definition in `boolalg.py` around where it’s declared.
+
+```bash
+cd /testbed && nl -ba sympy/logic/boolalg.py | sed -n '440,620p'
+```
+
+THOUGHT: `Boolean.as_set` expects subclasses to provide `_eval_as_set`, not to override `as_set` itself. `Contains` currently overrides `as_set` and blocks this mechanism. I should inspect how `_eval_as_set` is implemented elsewhere (e.g., for `Relational`, `And`, `Or`, etc.) to implement `Contains._eval_as_set` consistently. Next I’ll search for `_eval_as_set` implementations across the codebase.
+
+```bash
+cd /testbed && grep -RIn "def _eval_as_set" sympy | head -n 80
+```
+
+THOUGHT: I’ll inspect `Relational._eval_as_set` since `Contains` is similar conceptually (a predicate defining a subset of Reals). Also inspect `_eval_as_set` for `And/Or/Not` for composition behavior. Then I can implement `Contains._eval_as_set` to return the correct set region. Let’s view `relational.py` around `_eval_as_set`.
+
+```bash
+cd /testbed && nl -ba sympy/core/relational.py | sed -n '460,570p'
+```
+
+THOUGHT: `Relational._eval_as_set` returns a `Set` of values for the free symbol satisfying the predicate, using `ConditionSet` as a fallback. For `Contains`, I should implement `_eval_as_set` similarly: when `Contains(x, S)` and the only free symbol is `x`, return `S` (or `S.intersect(S.Reals)` when x is real-valued context). To see how boolean combinations handle non-Relational predicates, I’ll inspect `_eval_as_set` for `And`, `Or`, and `Not` in `boolalg.py` so the new `Contains._eval_as_set` composes correctly.
+
+```bash
+cd /testbed && nl -ba sympy/logic/boolalg.py | sed -n '680,930p'
+```
+
+THOUGHT: `Boolean.as_set()` expects subclasses to implement `_eval_as_set()`. `Contains` incorrectly overrides `as_set` (currently raising `NotImplementedError` here; in the PR it returned `self`), preventing conversion to a real set and breaking callers like `Piecewise` that do `cond.as_set()`. I will (1) remove the `as_set` override behavior by delegating to `super().as_set()` and (2) implement `Contains._eval_as_set()` so univariate `Contains(x, S)` becomes the set of real `x` satisfying membership: return `S ∩ Reals` when the element is exactly the free symbol and the set doesn’t depend on that symbol; otherwise return a `ConditionSet` fallback.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sympy/sets/contains.py
+@@
+ class Contains(BooleanFunction):
+@@
+     def binary_symbols(self):
+         return set().union(*[i.binary_symbols
+             for i in self.args[1].args
+             if i.is_Boolean or i.is_Symbol or
+             isinstance(i, (Eq, Ne))])
+ 
+     def as_set(self):
+-        raise NotImplementedError()
++        # Contains is a Boolean (not a Set). Delegate to Boolean.as_set which
++        # will call _eval_as_set for the univariate case.
++        return super().as_set()
++
++    def _eval_as_set(self):
++        """
++        Return the set of (real) values of the free symbol for which this
++        membership predicate is true.
++
++        Notes
++        =====
++        For the common univariate case ``Contains(x, S)`` where the set ``S``
++        does not depend on ``x``, this returns ``S ∩ Reals``.
++
++        For more complicated cases (e.g. ``Contains(x**2, Interval(0, 1))`` or
++        sets depending on ``x``), this returns a ``ConditionSet``.
++        """
++        from sympy.sets.conditionset import ConditionSet
++
++        element, s = self.args
++        syms = self.free_symbols
++        assert len(syms) == 1  # Boolean.as_set ensures univariate usage
++        x = next(iter(syms))
++
++        # If the membership is directly about the free symbol and the set is
++        # independent of that symbol, the solution set is just that set
++        # restricted to the reals (as_set is defined over the real domain).
++        if element == x and x not in getattr(s, 'free_symbols', set()):
++            return s.intersect(S.Reals)
++
++        # Otherwise, represent the solution set symbolically.
++        return ConditionSet(x, self, S.Reals)
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available, so I’ll edit `sympy/sets/contains.py` using a small Python script that performs a targeted text replacement: replace the existing `as_set` method (currently raising `NotImplementedError`) with a delegating `as_set` plus a new `_eval_as_set` implementation. This will allow `Boolean.as_set` logic to work and make `Piecewise(..., Contains(x, Reals))` convert conditions to sets correctly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/sets/contains.py")
+txt = path.read_text()
+
+old = "    def as_set(self):\n        raise NotImplementedError()\n"
+new = """    def as_set(self):
+        # Contains is a Boolean (not a Set). Delegate to Boolean.as_set which
+        # will call _eval_as_set for the univariate case.
+        return super().as_set()
+
+    def _eval_as_set(self):
+        \"\"\"
+        Return the set of (real) values of the free symbol for which this
+        membership predicate is true.
+
+        Notes
+        =====
+        For the common univariate case ``Contains(x, S)`` where the set ``S``
+        does not depend on ``x``, this returns ``S ∩ Reals``.
+
+        For more complicated cases (e.g. ``Contains(x**2, Interval(0, 1))`` or
+        sets depending on ``x``), this returns a ``ConditionSet``.
+        \"\"\"
+        from sympy.sets.conditionset import ConditionSet
+
+        element, s = self.args
+        syms = self.free_symbols
+        assert len(syms) == 1  # Boolean.as_set ensures univariate usage
+        x = next(iter(syms))
+
+        # If the membership is directly about the free symbol and the set is
+        # independent of that symbol, the solution set is just that set
+        # restricted to the reals (as_set is defined over the real domain).
+        if element == x and x not in getattr(s, 'free_symbols', set()):
+            return s.intersect(S.Reals)
+
+        # Otherwise, represent the solution set symbolically.
+        return ConditionSet(x, self, S.Reals)
+"""
+if old not in txt:
+    raise SystemExit("Expected method body not found; aborting.")
+path.write_text(txt.replace(old, new))
+print("updated", path)
+PY
+```
+
+THOUGHT: Now I need to confirm the file looks correct and imports are still valid. I added `ConditionSet` import inside the method, and referenced `S.Reals` (S already imported at top). Next I’ll view the updated file section to ensure indentation and code placement are correct.
+
+```bash
+cd /testbed && nl -ba sympy/sets/contains.py | sed -n '1,140p'
+```
+
+THOUGHT: Now I should reproduce the reported failure scenario in this environment: `Piecewise((6, Contains(x, Reals)), (7, True))` should not error. Also `Contains(x, Reals).as_set()` should return a set (likely `Reals`), not a `Contains`. I’ll run a short Python snippet to verify behavior, including `.as_set()` and the piecewise construction.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Contains, Piecewise, S
+from sympy.abc import x
+
+c = Contains(x, S.Reals)
+print("Contains(x, Reals) =", c)
+print("Contains(x, Reals).as_set() =", c.as_set())
+
+p = Piecewise((6, c), (7, True))
+print("Piecewise constructed:", p)
+
+# check more: with a nontrivial element expression
+c2 = Contains(x**2, S.Interval(0, 1))
+print("Contains(x**2, [0,1]).as_set() =", c2.as_set())
+PY
+```
+
+THOUGHT: The primary issue is resolved (`Contains(x, Reals).as_set()` now returns a real set and `Piecewise` constructs without error). I also want to sanity-check the fallback path for more complex membership like `Contains(x**2, Interval(0, 1))`, which should return a `ConditionSet` rather than crashing.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Contains, Piecewise, S, Interval
+from sympy.abc import x
+
+c = Contains(x, S.Reals)
+print("Contains(x, Reals).as_set() =", c.as_set())
+print(Piecewise((6, c), (7, True)))
+
+c2 = Contains(x**2, Interval(0, 1))
+print("Contains(x**2, [0,1]).as_set() =", c2.as_set())
+PY
+```
+
+THOUGHT: The fix appears to work for the reported `Piecewise` construction and `Contains(...).as_set()`. Next I’ll run a quick compile check of the modified module to ensure there are no syntax/import issues before preparing the final diff for submission.
+
+```bash
+cd /testbed && python -m py_compile sympy/sets/contains.py
+```
+
+THOUGHT: Everything compiles and the reproduced issue is fixed. Now I’ll stage the change and output the git diff for submission as requested.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

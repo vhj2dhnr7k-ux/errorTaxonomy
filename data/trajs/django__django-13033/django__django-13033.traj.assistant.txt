@@ -1,0 +1,174 @@
+THOUGHT: I need to inspect the repository structure to locate the ORM/query compilation code responsible for ORDER BY generation and joins. Listing the files in /testbed is the first step before drilling into the relevant modules.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like a Django ORM query compilation issue around resolving `order_by("...__root_id")` where `root_id` is a ForeignKey attname (not a real model field). I need to find where Django resolves `order_by()` names into joins/columns and whether it has special-case handling for `*_id` in filters but not in ordering. I’ll search the ORM code for `root_id`/`attname`/`_id` handling in ordering resolution paths.
+
+```bash
+cd /testbed && rg -n "order_by\\(|add_ordering|find_ordering_name|names_to_path|attname|_id\\b" django/db/models/sql/query.py django/db/models/sql/compiler.py django/db/models/query.py
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate the ORM code paths that resolve `order_by()` strings into joins/columns (e.g., `add_ordering`, `find_ordering_name`, `names_to_path`) and any logic involving `attname` or `*_id` suffixes. This should point to the place where self-referential FK `root_id` is incorrectly treated as a relation and picks up default ordering.
+
+```bash
+cd /testbed && grep -RInE "add_ordering|find_ordering_name|names_to_path|resolve_ref|attname|\b_id\b" django/db/models/sql/query.py django/db/models/sql/compiler.py django/db/models/query.py
+```
+
+THOUGHT: The grep results show `find_ordering_name()` in `django/db/models/sql/compiler.py` with a condition that applies default ordering for relations unless `field.attname == name`. This likely misbehaves for `record__root_id` because `root_id` isn't an actual field name on the related model, causing it to treat it as the related object's `id` and apply the related model’s default ordering (DESC). I need to inspect that function and surrounding logic to see how it parses `*_id` and when it decides to join/apply default ordering.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '680,780p'
+```
+
+Need run command to view query.names_to_path relevant section.
+THOUGHT: The unexpected extra join and DESC ordering likely come from how `order_by("...__root_id")` is resolved: Django may be interpreting `root_id` as a relation traversal to `root` and then applying the related model’s default ordering. To confirm, I need to inspect `Query.names_to_path()` and related path-resolution logic that treats `*_id` as a ForeignKey attname shortcut (works in filters) but may be mishandled for ordering. I’ll open the relevant portion of `django/db/models/sql/query.py`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1400,1710p'
+```
+
+THOUGHT: The prior excerpt cut out the key middle of `names_to_path()` where it handles relation fields, concrete inheritance, and (possibly) `ForeignKey.attname` shortcuts like `foo_id`. The bug likely stems from `root_id` being resolved as a traversal to the related model’s `id` (thus applying default ordering) rather than as the concrete column `root_id` on the intermediate table. I’ll display a tighter window around the middle of `names_to_path()` to find any `_id`/`attname` special casing.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1480,1625p'
+```
+
+THOUGHT: The ordering resolution goes through `Query.setup_joins()` and then `try_transform()` for any remaining pieces that aren’t fields. To understand why `record__root_id` doesn’t error and instead generates an extra join + inherits default ordering, I need to inspect `Query.try_transform()` and related transform/lookup parsing. I’ll locate and print that function in `django/db/models/sql/query.py`.
+
+```bash
+cd /testbed && grep -n "def try_transform" -n django/db/models/sql/query.py
+```
+
+THOUGHT: I need to see `try_transform()` implementation because `root_id` might be interpreted as a transform rather than a field, which could force a join to the related model and thus apply its default ordering. Viewing that code will reveal if it tries to resolve `name` via `get_transform()` on the output field and whether there’s special casing for `*_id`. Then we can adjust ordering resolution to prefer `attname` columns for relational fields when the lookup ends with `_id`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1160,1235p'
+```
+
+THOUGHT: The incorrect DESC and extra self-join come from `find_ordering_name()` applying the related model’s default ordering whenever the resolved field is a relation. For `record__root_id`, Django resolves `root_id` as the ForeignKey field `root` via its `attname`, but the current check compares `field.attname` to the full lookup path (`record__root_id`) instead of the final path component (`root_id`). That incorrectly triggers default ordering. I’ll patch `django/db/models/sql/compiler.py` to compare against `pieces[-1]` (and likewise for the `pk` shortcut), so `...__*_id` orders by the FK column and allows join trimming.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/compiler.py")
+text = path.read_text(encoding="utf-8")
+
+old = "if field.is_relation and opts.ordering and getattr(field, 'attname', None) != name and name != 'pk':"
+new = "if field.is_relation and opts.ordering and getattr(field, 'attname', None) != pieces[-1] and pieces[-1] != 'pk':"
+
+if old not in text:
+    raise SystemExit("Expected line not found; compiler.py may have changed.")
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: To confirm the patch fixes the reported behavior, I’ll run a minimal standalone Django setup against an in-memory SQLite DB: define the two models (including self-referential FK with Meta.ordering = ("-id",)), create tables via schema_editor, and print the SQL for `order_by("record__root_id")`. The expected outcome is a single join (no extra self-join) and `ORDER BY ...root_id ASC` (no inherited DESC from OneModel’s default ordering).
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    DEBUG=True,
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    MIDDLEWARE=[],
+)
+django.setup()
+
+from django.db import models, connection
+
+class OneModel(models.Model):
+    class Meta:
+        app_label = "repro"
+        ordering = ("-id",)
+    id = models.BigAutoField(primary_key=True)
+    root = models.ForeignKey("self", on_delete=models.CASCADE, null=True)
+    oneval = models.BigIntegerField(null=True)
+
+class TwoModel(models.Model):
+    class Meta:
+        app_label = "repro"
+    id = models.BigAutoField(primary_key=True)
+    record = models.ForeignKey(OneModel, on_delete=models.CASCADE)
+    twoval = models.BigIntegerField(null=True)
+
+with connection.schema_editor() as se:
+    se.create_model(OneModel)
+    se.create_model(TwoModel)
+
+# Seed a bit (not strictly needed to inspect SQL).
+r1 = OneModel.objects.create(root=None, oneval=1)
+r2 = OneModel.objects.create(root=r1, oneval=2)
+TwoModel.objects.create(record=r2, twoval=10)
+
+qs = TwoModel.objects.filter(record__oneval__in=[1,2,3]).order_by("record__root_id")
+print(str(qs.query))
+PY
+```
+
+THOUGHT: The reproduction now matches the expected SQL for ascending order. I should also verify the inverse ordering case `order_by("-record__root_id")` produces a single join and a proper DESC (not the prior weird ASC due to default ordering inversion). I’ll rerun the mini in-memory setup and print that query too.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    DEBUG=True,
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    MIDDLEWARE=[],
+)
+django.setup()
+
+from django.db import models, connection
+
+class OneModel(models.Model):
+    class Meta:
+        app_label = "repro"
+        ordering = ("-id",)
+    id = models.BigAutoField(primary_key=True)
+    root = models.ForeignKey("self", on_delete=models.CASCADE, null=True)
+    oneval = models.BigIntegerField(null=True)
+
+class TwoModel(models.Model):
+    class Meta:
+        app_label = "repro"
+    id = models.BigAutoField(primary_key=True)
+    record = models.ForeignKey(OneModel, on_delete=models.CASCADE)
+    twoval = models.BigIntegerField(null=True)
+
+with connection.schema_editor() as se:
+    se.create_model(OneModel)
+    se.create_model(TwoModel)
+
+qs = TwoModel.objects.filter(record__oneval__in=[1,2,3]).order_by("-record__root_id")
+print(str(qs.query))
+PY
+```
+
+THOUGHT: The fix is in place and the local reproductions now generate the expected SQL. Before submitting, I should at least sanity-check that the modified Django module compiles cleanly (to avoid any accidental syntax/indentation issues) by running `compileall` over the edited file/tree.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/sql/compiler.py
+```
+
+THOUGHT: I’ve implemented the fix in a non-test source file and verified it with a reproduction script. Now I should prepare the submission by staging changes and showing the diff.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The full `git add -A` likely timed out due to the repo size. I only changed one source file, so I’ll stage just that file and then show the staged diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/db/models/sql/compiler.py && git diff --cached
+```

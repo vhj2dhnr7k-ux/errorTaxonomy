@@ -1,0 +1,1599 @@
+user: <pr_description>
+Consider the following PR description:
+Unnecessary joins in admin changelist query
+Description
+	
+Django 1.2.5
+Models:
+class Client(models.Model):
+	name = models.CharField(_('name'), max_length=256)
+	name2 = models.CharField(_('unofficial or obsolete name'), max_length=256, blank=True, null=True)
+	contact_person = models.CharField(_('contact person'), max_length=256, blank=True, null=True)
+	...
+class ClientOffice(models.Model):
+	name = models.CharField(_('name'), max_length=256)
+	name2 = models.CharField(_('unofficial or obsolete name'), max_length=256, blank=True, null=True)
+	...
+	client = models.ForeignKey(Client, verbose_name=_('client'))
+	...
+and admin options like these:
+class ClientAdmin(admin.ModelAdmin):
+	search_fields = ('name', 'name2', 'contact_person', 'clientoffice__name', 'clientoffice__name2')
+	...
+Numbers:
+>>> Client.objects.count()
+10907
+>>> ClientOffice.objects.count()
+16952
+Now, if we try searching for clients in admin by a search query containig several words (>3), got django/admin stalled.
+The problem is going to be that each word in the search query leads to additional JOIN in final SQL query beacause of qs = qs.filter(...) pattern. The attached patch is for Django 1.2.5, but adopting for the current SVN trunk is trivial.
+
+</pr_description>
+
+<instructions>
+# Task Instructions
+
+## Overview
+You're a software engineer interacting continuously with a computer by submitting commands.
+You'll be helping implement necessary changes to meet requirements in the PR description.
+Your task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.
+
+IMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.
+
+For each response:
+1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish
+2. Provide exactly ONE bash command to execute
+
+## Important Boundaries
+- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)
+- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)
+
+## Recommended Workflow
+1. Analyze the codebase by finding and reading relevant files
+2. Create a script to reproduce the issue
+3. Edit the source code to resolve the issue
+4. Verify your fix works by running your script again
+5. Test edge cases to ensure your fix is robust
+
+## Command Execution Rules
+You are operating in an environment where
+1. You write a single command
+2. The system executes that command in a subshell
+3. You see the result
+4. You write your next command
+
+Each response should include:
+1. A **THOUGHT** section where you explain your reasoning and plan
+2. A single bash code block with your command
+
+Format your responses like this:
+
+<format_example>
+THOUGHT: Here I explain my reasoning process, analysis of the current situation,
+and what I'm trying to accomplish with the command below.
+
+```bash
+your_command_here
+```
+</format_example>
+
+Commands must be specified in a single bash code block:
+
+```bash
+your_command_here
+```
+
+**CRITICAL REQUIREMENTS:**
+- Your response SHOULD include a THOUGHT section explaining your reasoning
+- Your response MUST include EXACTLY ONE bash code block
+- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)
+- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL
+- Do NOT try to run multiple independent commands in separate blocks in one response
+- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.
+- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files
+
+Example of a CORRECT response:
+<example_response>
+THOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.
+
+```bash
+ls -la
+```
+</example_response>
+
+Example of an INCORRECT response:
+<example_response>
+THOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.
+
+```bash
+ls -la
+```
+
+Now I'll read the file:
+
+```bash
+cat file.txt
+```
+</example_response>
+
+If you need to run multiple commands, either:
+1. Combine them in one block using && or ||
+```bash
+command1 && command2 || echo "Error occurred"
+```
+
+2. Wait for the first command to complete, see its output, then issue the next command in your following response.
+
+## Environment Details
+- You have a full Linux shell environment
+- Always use non-interactive flags (-y, -f) for commands
+- Avoid interactive tools like vi, nano, or any that require user input
+- If a command isn't available, you can install it
+
+## Useful Command Examples
+
+### Create a new file:
+```bash
+cat <<'EOF' > newfile.py
+import numpy as np
+hello = "world"
+print(hello)
+EOF
+```
+
+### Edit files with sed:
+```bash
+# Replace all occurrences
+sed -i 's/old_string/new_string/g' filename.py
+
+# Replace only first occurrence
+sed -i 's/old_string/new_string/' filename.py
+
+# Replace first occurrence on line 1
+sed -i '1s/old_string/new_string/' filename.py
+
+# Replace all occurrences in lines 1-10
+sed -i '1,10s/old_string/new_string/g' filename.py
+```
+
+### View file content:
+```bash
+# View specific lines with numbers
+nl -ba filename.py | sed -n '10,20p'
+```
+
+### Any other command you want to run
+```bash
+anything
+```
+
+## Submission
+When you've completed your work (reading, editing, testing), and cannot make further progress
+issue exactly the following command:
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+This command will submit your work.
+You cannot continue working (reading, editing, testing) in any way on this task after submitting.
+</instructions>
+
+assistant: THOUGHT: I need to locate where the Django admin changelist search query is constructed in this codebase, so I can see if it’s applying successive `.filter()` calls (which can introduce repeated JOINs) and then adjust it to build a single combined `Q` filter. First I’ll inspect the repository structure and find the relevant admin/search implementation.
+
+```bash
+cd /testbed && ls -ლა && grep -RIn --line-number "search_fields" . | head -n 50
+```
+
+user: <returncode>2</returncode>
+<output>
+ls: invalid option -- '�'
+Try 'ls --help' for more information.
+</output>
+
+assistant: THOUGHT: The previous `ls` flag got corrupted (non-ASCII). I’ll rerun with standard `ls -la` and then search for where `search_fields` is referenced so we can find the admin search code path to optimize joins.
+
+```bash
+cd /testbed && ls -la && grep -RIn --line-number "search_fields" . | head -n 50
+```
+
+user: <returncode>0</returncode>
+<output>
+total 184
+drwxrwxrwx   1 root root  4096 Oct 24  2024 .
+drwxr-xr-x   1 root root  4096 Dec 11 19:16 ..
+-rw-r--r--   1 root root   807 Oct 24  2024 .editorconfig
+-rw-r--r--   1 root root   120 Oct 24  2024 .eslintignore
+-rw-r--r--   1 root root  1407 Oct 24  2024 .eslintrc
+drwxrwxrwx   8 root root  4096 Oct 24  2024 .git
+-rw-r--r--   1 root root   297 Oct 24  2024 .gitattributes
+drwxrwxrwx   3 root root  4096 Oct 24  2024 .github
+-rw-r--r--   1 root root   353 Oct 24  2024 .gitignore
+-rw-r--r--   1 root root   281 Oct 24  2024 .pre-commit-config.yaml
+-rw-r--r--   1 root root   385 Oct 24  2024 .readthedocs.yml
+drwxrwxrwx   2 root root  4096 Oct 24  2024 .tx
+-rw-r--r--   1 root root 39988 Oct 24  2024 AUTHORS
+-rw-r--r--   1 root root  1115 Oct 24  2024 CONTRIBUTING.rst
+drwxr-xr-x   2 root root  4096 Oct 24  2024 Django.egg-info
+-rw-r--r--   1 root root   369 Oct 24  2024 Gruntfile.js
+-rw-r--r--   1 root root   236 Oct 24  2024 INSTALL
+-rw-r--r--   1 root root  1552 Oct 24  2024 LICENSE
+-rw-r--r--   1 root root 14377 Oct 24  2024 LICENSE.python
+-rw-r--r--   1 root root   276 Oct 24  2024 MANIFEST.in
+-rw-r--r--   1 root root  2122 Oct 24  2024 README.rst
+drwxrwxrwx  18 root root  4096 Oct 24  2024 django
+drwxrwxrwx  13 root root  4096 Oct 24  2024 docs
+drwxrwxrwx   2 root root  4096 Oct 24  2024 extras
+drwxrwxrwx   4 root root  4096 Oct 24  2024 js_tests
+-rw-r--r--   1 root root   334 Oct 24  2024 package.json
+-rw-r--r--   1 root root   109 Oct 24  2024 pyproject.toml
+drwxrwxrwx   2 root root  4096 Oct 24  2024 scripts
+-rw-r--r--   1 root root  2167 Oct 24  2024 setup.cfg
+-rw-r--r--   1 root root  1611 Oct 24  2024 setup.py
+drwxrwxrwx 213 root root 12288 Oct 24  2024 tests
+-rw-r--r--   1 root root  1555 Oct 24  2024 tox.ini
+./django/contrib/admin/views/autocomplete.py:65:        search_fields.
+./django/contrib/admin/views/autocomplete.py:95:        if not model_admin.get_search_fields(request):
+./django/contrib/admin/views/autocomplete.py:97:                '%s must have search_fields for the autocomplete_view.' %
+./django/contrib/admin/views/main.py:51:                 list_filter, date_hierarchy, search_fields, list_select_related,
+./django/contrib/admin/views/main.py:65:        self.search_fields = search_fields
+./django/contrib/admin/checks.py:181:        search_fields defined.
+./django/contrib/admin/checks.py:206:            elif not related_admin.search_fields:
+./django/contrib/admin/checks.py:209:                        '%s must define "search_fields", because it\'s '
+./django/contrib/admin/checks.py:661:            *self._check_search_fields(admin_obj),
+./django/contrib/admin/checks.py:954:    def _check_search_fields(self, obj):
+./django/contrib/admin/checks.py:955:        """ Check search_fields is a sequence. """
+./django/contrib/admin/checks.py:957:        if not isinstance(obj.search_fields, (list, tuple)):
+./django/contrib/admin/checks.py:958:            return must_be('a list or tuple', option='search_fields', obj=obj, id='admin.E126')
+./django/contrib/admin/options.py:560:    search_fields = ()
+./django/contrib/admin/options.py:749:            self.get_search_fields(request),
+./django/contrib/admin/options.py:987:    def get_search_fields(self, request):
+./django/contrib/admin/options.py:992:        return self.search_fields
+./django/contrib/admin/options.py:1030:        search_fields = self.get_search_fields(request)
+./django/contrib/admin/options.py:1031:        if search_fields and search_term:
+./django/contrib/admin/options.py:1033:                           for search_field in search_fields]
+./django/contrib/admin/templates/admin/search_form.html:2:{% if cl.search_fields %}
+./django/contrib/flatpages/admin.py:19:    search_fields = ('url', 'title')
+./django/contrib/auth/admin.py:27:    search_fields = ('name',)
+./django/contrib/auth/admin.py:63:    search_fields = ('username', 'first_name', 'last_name', 'email')
+./django/contrib/redirects/admin.py:9:    search_fields = ('old_path', 'new_path')
+./django/contrib/sites/admin.py:8:    search_fields = ('domain', 'name')
+./tests/modeladmin/test_checks.py:815:            search_fields = 10
+./tests/modeladmin/test_checks.py:819:            "The value of 'search_fields' must be a list or tuple.",
+./tests/modeladmin/test_checks.py:1430:                'NoSearchFieldsAdmin must define "search_fields", because '
+./tests/modeladmin/test_checks.py:1440:            search_fields = 'name'
+./tests/modeladmin/test_checks.py:1451:            search_fields = ('name',)
+./tests/modeladmin/tests.py:671:            search_fields = ['name']
+./tests/admin_changelist/admin.py:35:    search_fields = ['child__name']
+./tests/admin_changelist/admin.py:95:    search_fields = ['group__members__name']
+./tests/admin_changelist/admin.py:165:    search_fields = ('name',)
+./tests/admin_changelist/admin.py:167:    def get_search_fields(self, request):
+./tests/admin_changelist/admin.py:168:        search_fields = super().get_search_fields(request)
+./tests/admin_changelist/admin.py:169:        search_fields += ('age',)
+./tests/admin_changelist/admin.py:170:        return search_fields
+./tests/admin_changelist/tests.py:114:    def test_select_related_preserved_when_multi_valued_in_search_fields(self):
+./tests/admin_changelist/tests.py:471:    def test_no_duplicates_for_non_unique_related_object_in_search_fields(self):
+./tests/admin_changelist/tests.py:473:        Regressions tests for #15819: If a field listed in search_fields
+./tests/admin_changelist/tests.py:492:    def test_no_duplicates_for_many_to_many_at_second_level_in_search_fields(self):
+./tests/admin_changelist/tests.py:494:        When using a ManyToMany in search_fields at the second level behind a
+./tests/admin_changelist/tests.py:516:    def test_multiple_search_fields(self):
+./tests/admin_changelist/tests.py:519:        word must be in one of search_fields.
+./tests/admin_changelist/tests.py:530:        concert_model_admin.search_fields = ['group__name', 'name']
+./tests/admin_changelist/tests.py:533:        group_model_admin.search_fields = ['name', 'concert__name', 'members__name']
+./tests/admin_changelist/tests.py:567:    def test_pk_in_search_fields(self):
+./tests/admin_changelist/tests.py:572:        m.search_fields = ['group__pk']
+</output>
+
+assistant: THOUGHT: The reported slowdown comes from admin search building the queryset via repeated `.filter()` calls per search term word, which can create additional JOIN aliases each time. The fix should likely be in `ModelAdmin.get_search_results()` in `django/contrib/admin/options.py`. I’ll inspect that function to see how it combines search bits/fields and where joins could be multiplied.
+
+```bash
+cd /testbed && python -c "import inspect, django; from django.contrib.admin.options import ModelAdmin; import django.contrib.admin.options as o; import re; src=inspect.getsource(o.ModelAdmin.get_search_results); print(src)"
+```
+
+user: <returncode>0</returncode>
+<output>
+    def get_search_results(self, request, queryset, search_term):
+        """
+        Return a tuple containing a queryset to implement the search
+        and a boolean indicating if the results may contain duplicates.
+        """
+        # Apply keyword searches.
+        def construct_search(field_name):
+            if field_name.startswith('^'):
+                return "%s__istartswith" % field_name[1:]
+            elif field_name.startswith('='):
+                return "%s__iexact" % field_name[1:]
+            elif field_name.startswith('@'):
+                return "%s__search" % field_name[1:]
+            # Use field_name if it includes a lookup.
+            opts = queryset.model._meta
+            lookup_fields = field_name.split(LOOKUP_SEP)
+            # Go through the fields, following all relations.
+            prev_field = None
+            for path_part in lookup_fields:
+                if path_part == 'pk':
+                    path_part = opts.pk.name
+                try:
+                    field = opts.get_field(path_part)
+                except FieldDoesNotExist:
+                    # Use valid query lookups.
+                    if prev_field and prev_field.get_lookup(path_part):
+                        return field_name
+                else:
+                    prev_field = field
+                    if hasattr(field, 'path_infos'):
+                        # Update opts to follow the relation.
+                        opts = field.path_infos[-1].to_opts
+            # Otherwise, use the field with icontains.
+            return "%s__icontains" % field_name
+
+        may_have_duplicates = False
+        search_fields = self.get_search_fields(request)
+        if search_fields and search_term:
+            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                queryset = queryset.filter(or_queries)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )
+        return queryset, may_have_duplicates
+
+</output>
+
+assistant: THOUGHT: The slowdown described matches `ModelAdmin.get_search_results()` applying `queryset = queryset.filter(or_queries)` once per search term “bit”, which can cause repeated joins/aliases when the lookups traverse relations (e.g., `clientoffice__name`). The fix is to build a single combined `Q` object that ANDs together each per-bit OR query, then apply `.filter()` once, preserving semantics (all words must match somewhere) while avoiding redundant joins.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/contrib/admin/options.py
+@@
+         may_have_duplicates = False
+         search_fields = self.get_search_fields(request)
+         if search_fields and search_term:
+             orm_lookups = [construct_search(str(search_field))
+                            for search_field in search_fields]
++            # Combine the queries for all search terms into one filter().
++            #
++            # Applying one filter() per search term can lead to unnecessary
++            # extra joins (and thus slow queries) when the lookups traverse
++            # relations. Building a single Q object keeps the semantics (each
++            # term must match at least one of the search_fields) while allowing
++            # the ORM to reuse joins.
++            combined_query = None
+             for bit in smart_split(search_term):
+                 if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                     bit = unescape_string_literal(bit)
+                 or_queries = models.Q(
+                     *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                     _connector=models.Q.OR,
+                 )
+-                queryset = queryset.filter(or_queries)
++                combined_query = or_queries if combined_query is None else combined_query & or_queries
++            if combined_query is not None:
++                queryset = queryset.filter(combined_query)
+             may_have_duplicates |= any(
+                 lookup_spawns_duplicates(self.opts, search_spec)
+                 for search_spec in orm_lookups
+             )
+         return queryset, may_have_duplicates
+*** End Patch
+PATCH
+```
+
+user: <returncode>127</returncode>
+<output>
+bash: line 1: apply_patch: command not found
+</output>
+
+assistant: THOUGHT: The environment doesn’t provide `apply_patch`, so I’ll edit the source file by running a small Python one-off that reads `django/contrib/admin/options.py`, replaces the specific `for bit in smart_split(search_term): ... queryset = queryset.filter(or_queries)` block with a version that accumulates a combined `Q` and calls `.filter()` once, then writes the file back. This keeps the change localized and avoids manual interactive editing.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/admin/options.py")
+data = path.read_text(encoding="utf-8")
+
+old = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                queryset = queryset.filter(or_queries)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )"""
+
+new = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            # Combine the queries for all search terms into one filter().
+            #
+            # Applying one filter() per search term can lead to unnecessary
+            # extra joins (and thus slow queries) when the lookups traverse
+            # relations. Building a single Q object keeps the semantics (each
+            # term must match at least one of the search_fields) while allowing
+            # the ORM to reuse joins.
+            combined_query = None
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                combined_query = or_queries if combined_query is None else combined_query & or_queries
+            if combined_query is not None:
+                queryset = queryset.filter(combined_query)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )"""
+
+if old not in data:
+    raise SystemExit("Expected block not found; aborting edit to avoid corrupting file.")
+
+path.write_text(data.replace(old, new, 1), encoding="utf-8")
+print(f"Patched {path}")
+PY
+```
+
+user: <returncode>0</returncode>
+<output>
+Patched django/contrib/admin/options.py
+</output>
+
+assistant: THOUGHT: Now I should verify the edit looks correct in context and that the module still parses. I’ll show the modified section around `get_search_results` and run a quick `python -m py_compile` on the file to ensure no syntax errors.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/options.py | sed -n '980,1080p' && python -m py_compile django/contrib/admin/options.py
+```
+
+user: <returncode>0</returncode>
+<output>
+   980	    def get_list_select_related(self, request):
+   981	        """
+   982	        Return a list of fields to add to the select_related() part of the
+   983	        changelist items query.
+   984	        """
+   985	        return self.list_select_related
+   986	
+   987	    def get_search_fields(self, request):
+   988	        """
+   989	        Return a sequence containing the fields to be searched whenever
+   990	        somebody submits a search query.
+   991	        """
+   992	        return self.search_fields
+   993	
+   994	    def get_search_results(self, request, queryset, search_term):
+   995	        """
+   996	        Return a tuple containing a queryset to implement the search
+   997	        and a boolean indicating if the results may contain duplicates.
+   998	        """
+   999	        # Apply keyword searches.
+  1000	        def construct_search(field_name):
+  1001	            if field_name.startswith('^'):
+  1002	                return "%s__istartswith" % field_name[1:]
+  1003	            elif field_name.startswith('='):
+  1004	                return "%s__iexact" % field_name[1:]
+  1005	            elif field_name.startswith('@'):
+  1006	                return "%s__search" % field_name[1:]
+  1007	            # Use field_name if it includes a lookup.
+  1008	            opts = queryset.model._meta
+  1009	            lookup_fields = field_name.split(LOOKUP_SEP)
+  1010	            # Go through the fields, following all relations.
+  1011	            prev_field = None
+  1012	            for path_part in lookup_fields:
+  1013	                if path_part == 'pk':
+  1014	                    path_part = opts.pk.name
+  1015	                try:
+  1016	                    field = opts.get_field(path_part)
+  1017	                except FieldDoesNotExist:
+  1018	                    # Use valid query lookups.
+  1019	                    if prev_field and prev_field.get_lookup(path_part):
+  1020	                        return field_name
+  1021	                else:
+  1022	                    prev_field = field
+  1023	                    if hasattr(field, 'path_infos'):
+  1024	                        # Update opts to follow the relation.
+  1025	                        opts = field.path_infos[-1].to_opts
+  1026	            # Otherwise, use the field with icontains.
+  1027	            return "%s__icontains" % field_name
+  1028	
+  1029	        may_have_duplicates = False
+  1030	        search_fields = self.get_search_fields(request)
+  1031	        if search_fields and search_term:
+  1032	            orm_lookups = [construct_search(str(search_field))
+  1033	                           for search_field in search_fields]
+  1034	            # Combine the queries for all search terms into one filter().
+  1035	            #
+  1036	            # Applying one filter() per search term can lead to unnecessary
+  1037	            # extra joins (and thus slow queries) when the lookups traverse
+  1038	            # relations. Building a single Q object keeps the semantics (each
+  1039	            # term must match at least one of the search_fields) while allowing
+  1040	            # the ORM to reuse joins.
+  1041	            combined_query = None
+  1042	            for bit in smart_split(search_term):
+  1043	                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+  1044	                    bit = unescape_string_literal(bit)
+  1045	                or_queries = models.Q(
+  1046	                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+  1047	                    _connector=models.Q.OR,
+  1048	                )
+  1049	                combined_query = or_queries if combined_query is None else combined_query & or_queries
+  1050	            if combined_query is not None:
+  1051	                queryset = queryset.filter(combined_query)
+  1052	            may_have_duplicates |= any(
+  1053	                lookup_spawns_duplicates(self.opts, search_spec)
+  1054	                for search_spec in orm_lookups
+  1055	            )
+  1056	        return queryset, may_have_duplicates
+  1057	
+  1058	    def get_preserved_filters(self, request):
+  1059	        """
+  1060	        Return the preserved filters querystring.
+  1061	        """
+  1062	        match = request.resolver_match
+  1063	        if self.preserve_filters and match:
+  1064	            opts = self.model._meta
+  1065	            current_url = '%s:%s' % (match.app_name, match.url_name)
+  1066	            changelist_url = 'admin:%s_%s_changelist' % (opts.app_label, opts.model_name)
+  1067	            if current_url == changelist_url:
+  1068	                preserved_filters = request.GET.urlencode()
+  1069	            else:
+  1070	                preserved_filters = request.GET.get('_changelist_filters')
+  1071	
+  1072	            if preserved_filters:
+  1073	                return urlencode({'_changelist_filters': preserved_filters})
+  1074	        return ''
+  1075	
+  1076	    def construct_change_message(self, request, form, formsets, add=False):
+  1077	        """
+  1078	        Construct a JSON structure describing changes from a changed object.
+  1079	        """
+  1080	        return construct_change_message(form, formsets, add)
+</output>
+
+assistant: THOUGHT: The change compiles; next I should run a focused regression test suite for admin changelist/search behavior to ensure semantics didn’t change and no unexpected duplicate/join issues appear. The most relevant existing tests appear under `tests/admin_changelist`, so I’ll run Django’s test runner for that label.
+
+```bash
+cd /testbed && python tests/runtests.py admin_changelist --verbosity 2
+```
+
+user: <returncode>1</returncode>
+<warning>
+The output of your last command was too long.
+Please try a different command that produces less output.
+If you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.
+If you're using grep or find and it produced too much output, you can use a more selective search pattern.
+If you really need to see something from the full command's output, you can redirect output to a file and then search in that file.
+</warning><output_head>
+Creating test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Testing against Django installed in '/testbed/django' with up to 8 processes
+Importing application admin_changelist
+Found 71 test(s).
+Skipping setup of unused database(s): other.
+Operations to perform:
+  Synchronize unmigrated apps: admin_changelist, auth, contenttypes, messages, sessions, staticfiles
+  Apply all migrations: admin, sites
+Synchronizing apps without migrations:
+  Creating tables...
+    Creating table django_content_type
+    Creating table auth_permission
+    Creating table auth_group
+    Creating table auth_user
+    Creating table django_session
+    Creating table admin_changelist_event
+    Creating table admin_changelist_parent
+    Creating table admin_changelist_child
+    Creating table admin_changelist_genre
+    Creating table admin_changelist_band
+    Creating table admin_changelist_musician
+    Creating table admin_changelist_group
+    Creating table admin_changelist_concert
+    Creating table admin_changelist_membership
+    Creating table admin_changelist_quartet
+    Creating table admin_changelist_chordsmusician
+    Creating table admin_changelist_chordsband
+    Creating table admin_changelist_invitation
+    Creating table admin_changelist_swallow
+    Creating table admin_changelist_swallowonetoone
+    Creating table admin_changelist_unorderedobject
+    Creating table admin_changelist_orderedobject
+    Creating table admin_changelist_customiduser
+    Creating table admin_changelist_charpk
+    Running deferred SQL...
+Running migrations:
+  Applying admin.0001_initial... OK
+  Applying admin.0002_logentry_remove_auto_add... OK
+  Applying admin.0003_logentry_add_action_flag_choices... OK
+  Applying sites.0001_initial... OK
+  Applying sites.0002_alter_domain_unique... OK
+Cloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Cloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Cloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Cloning test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+System check identified no issues (0 silenced).
+test_actions_warn_on_pending_edits (admin_changelist.tests.SeleniumTests) ... skipped 'No browsers specified.'
+test_add_row_selection (admin_changelist.tests.SeleniumTests)
+The status line for selected rows gets updated correctly (#22038). ... skipped 'No browsers specified.'
+test_modifier_allows_multiple_section (admin_changelist.tests.SeleniumTests)
+Selecting a row and then selecting another row whilst holding shift ... skipped 'No browsers specified.'
+test_save_with_changes_warns_on_pending_action (admin_changelist.tests.SeleniumTests) ... skipped 'No browsers specified.'
+test_save_without_changes_warns_on_pending_action (admin_changelist.tests.SeleniumTests) ... skipped 'No browsers specified.'
+test_select_all_across_pages (admin_changelist.tests.SeleniumTests) ... skipped 'No browsers specified.'
+test_custom_user_pk_not_named_id (admin_changelist.tests.GetAdminLogTests)
+{% get_admin_log %} works if the user model's primary key isn't named ... ok
+test_missing_args (admin_changelist.tests.GetAdminLogTests) ... ok
+test_no_user (admin_changelist.tests.GetAdminLogTests)
+{% get_admin_log %} works without specifying a user. ... ok
+test_non_integer_limit (admin_changelist.tests.GetAdminLogTests) ... ok
+test_without_as (admin_changelist.tests.GetAdminLogTests) ... ok
+test_without_for_user (admin_changelist.tests.GetAdminLogTests) ... ok
+test_bounded_params (admin_changelist.test_date_hierarchy.DateHierarchyTests) ... ok
+test_bounded_params_with_dst_time_zone (admin_changelist.test_date_hierarchy.DateHierarchyTests) ... ok
+test_bounded_params_with_time_zone (admin_changelist.test_date_hierarchy.DateHierarchyTests) ... ok
+test_invalid_params (admin_changelist.test_date_hierarchy.DateHierarchyTests) ... ok
+test_builtin_lookup_in_search_fields (admin_changelist.tests.ChangeListTests) ... ok
+test_changelist_search_form_validation (admin_changelist.tests.ChangeListTests) ... ok
+test_changelist_view_list_editable_changed_objects_uses_filter (admin_changelist.tests.ChangeListTests)
+list_editable edits use a filtered queryset to limit memory usage. ... ok
+test_clear_all_filters_link (admin_changelist.tests.ChangeListTests) ... ok
+test_clear_all_filters_link_callable_filter (admin_changelist.tests.ChangeListTests) ... ok
+test_computed_list_display_localization (admin_changelist.tests.ChangeListTests)
+Regression test for #13196: output of functions should be  localized ... ok
+test_custom_lookup_in_search_fields (admin_changelist.tests.ChangeListTests) ... ok
+test_custom_lookup_with_pk_shortcut (admin_changelist.tests.ChangeListTests) ... ok
+test_custom_paginator (admin_changelist.tests.ChangeListTests) ... ok
+test_deterministic_order_for_model_ordered_by_its_manager (admin_changelist.tests.ChangeListTests)
+The primary ke
+</output_head>
+<elided_chars>
+2360 characters elided
+</elided_chars>
+<output_tail>
+_changelist.tests.ChangeListTests)
+Regressions tests for #15819: If a field listed in search_fields ... ok
+test_no_duplicates_for_through_m2m_at_second_level_in_list_filter (admin_changelist.tests.ChangeListTests)
+When using a ManyToMany in list_filter at the second level behind a ... ok
+test_no_duplicates_for_through_m2m_in_list_filter (admin_changelist.tests.ChangeListTests)
+Regression test for #13902: When using a ManyToMany in list_filter, ... ok
+test_no_exists_for_m2m_in_list_filter_without_params (admin_changelist.tests.ChangeListTests)
+If a ManyToManyField is in list_filter but isn't in any lookup params, ... ok
+test_no_list_display_links (admin_changelist.tests.ChangeListTests)
+#15185 -- Allow no links from the 'change list' view grid. ... ok
+test_object_tools_displayed_no_add_permission (admin_changelist.tests.ChangeListTests)
+When ModelAdmin.has_add_permission() returns False, the object-tools ... ok
+test_pagination (admin_changelist.tests.ChangeListTests)
+Regression tests for #12893: Pagination in admins changelist doesn't ... ok
+test_pagination_page_range (admin_changelist.tests.ChangeListTests)
+Regression tests for ticket #15653: ensure the number of pages ... ok
+test_pk_in_search_fields (admin_changelist.tests.ChangeListTests) ... ok
+test_repr (admin_changelist.tests.ChangeListTests) ... ok
+test_result_list_editable (admin_changelist.tests.ChangeListTests)
+Regression test for #14312: list_editable with pagination ... ok
+test_result_list_editable_html (admin_changelist.tests.ChangeListTests)
+Regression tests for #11791: Inclusion tag result_list generates a ... ok
+test_result_list_empty_changelist_value (admin_changelist.tests.ChangeListTests)
+Regression test for #14982: EMPTY_CHANGELIST_VALUE should be honored ... ok
+test_result_list_html (admin_changelist.tests.ChangeListTests)
+Inclusion tag result_list generates a table when with default ... ok
+test_result_list_set_empty_value_display_in_model_admin (admin_changelist.tests.ChangeListTests)
+Empty value display can be set in ModelAdmin or individual fields. ... ok
+test_result_list_set_empty_value_display_on_admin_site (admin_changelist.tests.ChangeListTests)
+Empty value display can be set on AdminSite. ... ok
+test_search_help_text (admin_changelist.tests.ChangeListTests) ... ok
+test_select_related_as_empty_tuple (admin_changelist.tests.ChangeListTests) ... ok
+test_select_related_as_tuple (admin_changelist.tests.ChangeListTests) ... ok
+test_select_related_preserved (admin_changelist.tests.ChangeListTests)
+Regression test for #10348: ChangeList.get_queryset() shouldn't ... ok
+test_select_related_preserved_when_multi_valued_in_search_fields (admin_changelist.tests.ChangeListTests) ... ok
+test_show_all (admin_changelist.tests.ChangeListTests) ... ok
+test_spanning_relations_with_custom_lookup_in_search_fields (admin_changelist.tests.ChangeListTests) ... ok
+test_specified_ordering_by_f_expression (admin_changelist.tests.ChangeListTests) ... ok
+test_specified_ordering_by_f_expression_without_asc_desc (admin_changelist.tests.ChangeListTests) ... ok
+test_total_ordering_optimization (admin_changelist.tests.ChangeListTests) ... ok
+test_total_ordering_optimization_meta_constraints (admin_changelist.tests.ChangeListTests) ... ok
+test_tuple_list_display (admin_changelist.tests.ChangeListTests) ... ok
+
+======================================================================
+FAIL: test_multiple_search_fields (admin_changelist.tests.ChangeListTests) [<object object at 0x7835046c1310>] (search_string='Mary Jonathan Duo')
+All rows containing each of the searched words are returned, where each
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/opt/miniconda3/envs/testbed/lib/python3.9/unittest/case.py", line 59, in testPartExecutor
+    yield
+  File "/opt/miniconda3/envs/testbed/lib/python3.9/unittest/case.py", line 499, in subTest
+    yield
+  File "/testbed/tests/admin_changelist/tests.py", line 565, in test_multiple_search_fields
+    self.assertEqual(group_changelist.queryset.count(), result_count)
+  File "/opt/miniconda3/envs/testbed/lib/python3.9/unittest/case.py", line 837, in assertEqual
+    assertion_func(first, second, msg=msg)
+  File "/opt/miniconda3/envs/testbed/lib/python3.9/unittest/case.py", line 830, in _baseAssertEqual
+    raise self.failureException(msg)
+AssertionError: 0 != 1
+
+----------------------------------------------------------------------
+Ran 71 tests in 2.258s
+
+FAILED (failures=1, skipped=6)
+Destroying test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Destroying test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Destroying test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Destroying test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+Destroying test database for alias 'default' ('file:memorydb_default?mode=memory&cache=shared')...
+
+</output_tail>
+
+assistant: Need one command. We'll inspect Query.add_q docs. Use python to inspect signature.
+THOUGHT: The failing admin_changelist test shows my “single combined Q then filter once” change altered semantics for multi-valued relations (e.g., M2M / reverse FK): separate `.filter()` calls intentionally create separate JOIN aliases so different search words can match different related rows. The correct fix must preserve that behavior while still avoiding redundant joins for single-valued relations (FK/OneToOne). Next I need to inspect Django’s ORM query-building API (Query.add_q / join reuse controls) to see how admin could force join reuse when it’s safe. I’ll search the ORM SQL query implementation for `add_q` and any `reuse`/`used_aliases` mechanisms.
+
+```bash
+cd /testbed && grep -RIn --line-number "def add_q" django/db/models/sql/query.py django/db/models/sql/* | head -n 80
+```
+
+user: <returncode>0</returncode>
+<output>
+django/db/models/sql/query.py:1383:    def add_q(self, q_object):
+django/db/models/sql/query.py:1383:    def add_q(self, q_object):
+</output>
+
+assistant: THOUGHT: I need to read `Query.add_q()` and related join-reuse logic to see if there’s a supported way to combine conditions without multiplying joins, or conversely, to control alias reuse between successive filters. I’ll print a relevant slice of `django/db/models/sql/query.py` around that method.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1320,1505p'
+```
+
+user: <returncode>0</returncode>
+<warning>
+The output of your last command was too long.
+Please try a different command that produces less output.
+If you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.
+If you're using grep or find and it produced too much output, you can use a more selective search pattern.
+If you really need to see something from the full command's output, you can redirect output to a file and then search in that file.
+</warning><output_head>
+  1320	            if isinstance(value, Iterator):
+  1321	                value = list(value)
+  1322	            self.check_related_objects(join_info.final_field, value, join_info.opts)
+  1323	
+  1324	            # split_exclude() needs to know which joins were generated for the
+  1325	            # lookup parts
+  1326	            self._lookup_joins = join_info.joins
+  1327	        except MultiJoin as e:
+  1328	            return self.split_exclude(filter_expr, can_reuse, e.names_with_path)
+  1329	
+  1330	        # Update used_joins before trimming since they are reused to determine
+  1331	        # which joins could be later promoted to INNER.
+  1332	        used_joins.update(join_info.joins)
+  1333	        targets, alias, join_list = self.trim_joins(join_info.targets, join_info.joins, join_info.path)
+  1334	        if can_reuse is not None:
+  1335	            can_reuse.update(join_list)
+  1336	
+  1337	        if join_info.final_field.is_relation:
+  1338	            # No support for transforms for relational fields
+  1339	            num_lookups = len(lookups)
+  1340	            if num_lookups > 1:
+  1341	                raise FieldError('Related Field got invalid lookup: {}'.format(lookups[0]))
+  1342	            if len(targets) == 1:
+  1343	                col = self._get_col(targets[0], join_info.final_field, alias)
+  1344	            else:
+  1345	                col = MultiColSource(alias, targets, join_info.targets, join_info.final_field)
+  1346	        else:
+  1347	            col = self._get_col(targets[0], join_info.final_field, alias)
+  1348	
+  1349	        condition = self.build_lookup(lookups, col, value)
+  1350	        lookup_type = condition.lookup_name
+  1351	        clause = WhereNode([condition], connector=AND)
+  1352	
+  1353	        require_outer = lookup_type == 'isnull' and condition.rhs is True and not current_negated
+  1354	        if current_negated and (lookup_type != 'isnull' or condition.rhs is False) and condition.rhs is not None:
+  1355	            require_outer = True
+  1356	            if lookup_type != 'isnull':
+  1357	                # The condition added here will be SQL like this:
+  1358	                # NOT (col IS NOT NULL), where the first NOT is added in
+  1359	                # upper layers of code. The reason for addition is that if col
+  1360	                # is null, then col != someval will result in SQL "unknown"
+  1361	                # which isn't the same as in Python. The Python None handling
+  1362	                # is wanted, and it can be gotten by
+  1363	                # (col IS NULL OR col != someval)
+  1364	                #   <=>
+  1365	                # NOT (col IS NOT NULL AND col = someval).
+  1366	                if (
+  1367	                    self.is_nullable(targets[0]) or
+  1368	                    self.alias_map[join_list[-1]].join_type == LOUTER
+  1369	                ):
+  1370	                    lookup_class = targets[0].get_lookup('isnull')
+  1371	                    col = self._get_col(targets[0], join_info.targets[0], alias)
+  1372	                    clause.add(lookup_class(col, False), AND)
+  1373	                # If someval is a nullable column, someval IS NOT NULL is
+  1374	                # added.
+  1375	                if isinstance(value, Col) and self.is_nullable(value.target):
+  1376	                    lookup_class = value.target.get_lookup('isnull')
+  1377	                    clause.add(lookup_class(value, False), AND)
+  1378	        return clause, used_joins if not require_outer else ()
+  1379	
+  1380	    def add_filter(self, filter_lhs, filter_rhs):
+  1381	        self.add_q(Q((filter_lhs, filter_rhs)))
+  1382	
+  1383	    def add_q(self, q_object):
+  1384	        """
+  1385	        A preprocessor for the internal _add_q(). Responsible for doing final
+  1386	        join promotion.
+  1387	        """
+  1388	        # For join promotion this case is doing an AND for the added q_object
+  1389	        # and existing conditions. So, any existing inner join forces the join
+  1390	        # type to remain inner. Existing outer joins can however be demoted.
+  1391	        # (Consider case where rel_a is LOUTER and rel_a__col=1 is added - if
+  1392	        # rel_a doesn't produce any rows, then the whole condition must fail.
+  1393	        # So, demotion is OK.
+  1394	        existing_inner = {a for a in self.alias_map if self.alias_map[a].join_type == INNER}
+  1395	        clause, _ = self._add_q(q_object, self.used_aliases)
+  1396	        if clause:
+  1397	            self.where.add(clause, AND)
+  1398	        self.demote_joins(existing_inner)
+  1399	
+  1400	    def build_where(self, filter_expr):
+  1401	        return self.build_filter(filter_expr, allow_joins=False)[0]
+  1402	
+  1403	    def clear_where(self):
+  1404	        self.where = WhereNode()
+  1405	
+  1406	    def _add_q(self, q_object, used_aliases, branch_negated=False,
+  1407	               current_negated=False, allow_joins=True, split_subq=True,
+  1408	           
+</output_head>
+<elided_chars>
+706 characters elided
+</elided_chars>
+<output_tail>
+negated, allow_joins=allow_joins,
+  1419	                split_subq=split_subq, check_filterable=check_filterable,
+  1420	            )
+  1421	            joinpromoter.add_votes(needed_inner)
+  1422	            if child_clause:
+  1423	                target_clause.add(child_clause, connector)
+  1424	        needed_inner = joinpromoter.update_join_types(self)
+  1425	        return target_clause, needed_inner
+  1426	
+  1427	    def build_filtered_relation_q(self, q_object, reuse, branch_negated=False, current_negated=False):
+  1428	        """Add a FilteredRelation object to the current filter."""
+  1429	        connector = q_object.connector
+  1430	        current_negated ^= q_object.negated
+  1431	        branch_negated = branch_negated or q_object.negated
+  1432	        target_clause = WhereNode(connector=connector, negated=q_object.negated)
+  1433	        for child in q_object.children:
+  1434	            if isinstance(child, Node):
+  1435	                child_clause = self.build_filtered_relation_q(
+  1436	                    child, reuse=reuse, branch_negated=branch_negated,
+  1437	                    current_negated=current_negated,
+  1438	                )
+  1439	            else:
+  1440	                child_clause, _ = self.build_filter(
+  1441	                    child, can_reuse=reuse, branch_negated=branch_negated,
+  1442	                    current_negated=current_negated,
+  1443	                    allow_joins=True, split_subq=False,
+  1444	                )
+  1445	            target_clause.add(child_clause, connector)
+  1446	        return target_clause
+  1447	
+  1448	    def add_filtered_relation(self, filtered_relation, alias):
+  1449	        filtered_relation.alias = alias
+  1450	        lookups = dict(get_children_from_q(filtered_relation.condition))
+  1451	        relation_lookup_parts, relation_field_parts, _ = self.solve_lookup_type(filtered_relation.relation_name)
+  1452	        if relation_lookup_parts:
+  1453	            raise ValueError(
+  1454	                "FilteredRelation's relation_name cannot contain lookups "
+  1455	                "(got %r)." % filtered_relation.relation_name
+  1456	            )
+  1457	        for lookup in chain(lookups):
+  1458	            lookup_parts, lookup_field_parts, _ = self.solve_lookup_type(lookup)
+  1459	            shift = 2 if not lookup_parts else 1
+  1460	            lookup_field_path = lookup_field_parts[:-shift]
+  1461	            for idx, lookup_field_part in enumerate(lookup_field_path):
+  1462	                if len(relation_field_parts) > idx:
+  1463	                    if relation_field_parts[idx] != lookup_field_part:
+  1464	                        raise ValueError(
+  1465	                            "FilteredRelation's condition doesn't support "
+  1466	                            "relations outside the %r (got %r)."
+  1467	                            % (filtered_relation.relation_name, lookup)
+  1468	                        )
+  1469	                else:
+  1470	                    raise ValueError(
+  1471	                        "FilteredRelation's condition doesn't support nested "
+  1472	                        "relations deeper than the relation_name (got %r for "
+  1473	                        "%r)." % (lookup, filtered_relation.relation_name)
+  1474	                    )
+  1475	        self._filtered_relations[filtered_relation.alias] = filtered_relation
+  1476	
+  1477	    def names_to_path(self, names, opts, allow_many=True, fail_on_missing=False):
+  1478	        """
+  1479	        Walk the list of names and turns them into PathInfo tuples. A single
+  1480	        name in 'names' can generate multiple PathInfos (m2m, for example).
+  1481	
+  1482	        'names' is the path of names to travel, 'opts' is the model Options we
+  1483	        start the name resolving from, 'allow_many' is as for setup_joins().
+  1484	        If fail_on_missing is set to True, then a name that can't be resolved
+  1485	        will generate a FieldError.
+  1486	
+  1487	        Return a list of PathInfo tuples. In addition return the final field
+  1488	        (the last used join field) and target (which is a field guaranteed to
+  1489	        contain the same value as the final field). Finally, return those names
+  1490	        that weren't found (which are likely transforms and the final lookup).
+  1491	        """
+  1492	        path, names_with_path = [], []
+  1493	        for pos, name in enumerate(names):
+  1494	            cur_names_with_path = (name, [])
+  1495	            if name == 'pk':
+  1496	                name = opts.pk.name
+  1497	
+  1498	            field = None
+  1499	            filtered_relation = None
+  1500	            try:
+  1501	                field = opts.get_field(name)
+  1502	            except FieldDoesNotExist:
+  1503	                if name in self.annotation_select:
+  1504	                    field = self.annotation_select[name].output_field
+  1505	                elif name in self._filtered_relations and pos == 0:
+
+</output_tail>
+
+assistant: THOUGHT: To fix this properly, I need to understand why successive `.filter()` calls create extra JOINs and how Django decides whether to reuse existing aliases (`used_aliases`). That behavior is likely in `QuerySet._filter_or_exclude()` (or similar) where `query.used_aliases` is managed. I’ll locate and inspect the relevant code in `django/db/models/query.py` around filtering and `used_aliases`.
+
+```bash
+cd /testbed && grep -RIn --line-number "used_aliases|_filter_or_exclude|add_q\(" django/db/models/query.py | head -n 120
+```
+
+user: <returncode>0</returncode>
+<output>
+grep: Unmatched ( or \(
+</output>
+
+assistant: THOUGHT: I need to find where QuerySet filtering manages `query.used_aliases` and calls `query.add_q()`, since join reuse vs. creating new aliases is controlled there. My previous grep failed due to unescaped parentheses, so I’ll rerun with a properly escaped regex to locate `_filter_or_exclude`, `used_aliases`, and `add_q(` in `django/db/models/query.py`.
+
+```bash
+cd /testbed && grep -nE "used_aliases|_filter_or_exclude|add_q\\(" django/db/models/query.py | head -n 160
+```
+
+user: <returncode>0</returncode>
+<output>
+198:            self._filter_or_exclude_inplace(negate, args, kwargs)
+979:        return self._filter_or_exclude(False, args, kwargs)
+987:        return self._filter_or_exclude(True, args, kwargs)
+989:    def _filter_or_exclude(self, negate, args, kwargs):
+997:            clone._filter_or_exclude_inplace(negate, args, kwargs)
+1000:    def _filter_or_exclude_inplace(self, negate, args, kwargs):
+1002:            self._query.add_q(~Q(*args, **kwargs))
+1004:            self._query.add_q(Q(*args, **kwargs))
+1018:            clone.query.add_q(filter_obj)
+1021:            return self._filter_or_exclude(False, args=(), kwargs=filter_obj)
+</output>
+
+assistant: THOUGHT: Now I’ll read the section of `django/db/models/query.py` that defines `_filter_or_exclude()` and `_filter_or_exclude_inplace()`. This should show how `used_aliases` is reset or copied between successive filters, which explains the extra joins and will guide a targeted fix in admin search (likely toggling join reuse only for single-valued relations).
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '940,1045p'
+```
+
+user: <returncode>0</returncode>
+<output>
+   940	                tzinfo = timezone.get_current_timezone()
+   941	        else:
+   942	            tzinfo = None
+   943	        return self.annotate(
+   944	            datetimefield=Trunc(
+   945	                field_name,
+   946	                kind,
+   947	                output_field=DateTimeField(),
+   948	                tzinfo=tzinfo,
+   949	                is_dst=is_dst,
+   950	            ),
+   951	            plain_field=F(field_name)
+   952	        ).values_list(
+   953	            'datetimefield', flat=True
+   954	        ).distinct().filter(plain_field__isnull=False).order_by(('-' if order == 'DESC' else '') + 'datetimefield')
+   955	
+   956	    def none(self):
+   957	        """Return an empty QuerySet."""
+   958	        clone = self._chain()
+   959	        clone.query.set_empty()
+   960	        return clone
+   961	
+   962	    ##################################################################
+   963	    # PUBLIC METHODS THAT ALTER ATTRIBUTES AND RETURN A NEW QUERYSET #
+   964	    ##################################################################
+   965	
+   966	    def all(self):
+   967	        """
+   968	        Return a new QuerySet that is a copy of the current one. This allows a
+   969	        QuerySet to proxy for a model manager in some cases.
+   970	        """
+   971	        return self._chain()
+   972	
+   973	    def filter(self, *args, **kwargs):
+   974	        """
+   975	        Return a new QuerySet instance with the args ANDed to the existing
+   976	        set.
+   977	        """
+   978	        self._not_support_combined_queries('filter')
+   979	        return self._filter_or_exclude(False, args, kwargs)
+   980	
+   981	    def exclude(self, *args, **kwargs):
+   982	        """
+   983	        Return a new QuerySet instance with NOT (args) ANDed to the existing
+   984	        set.
+   985	        """
+   986	        self._not_support_combined_queries('exclude')
+   987	        return self._filter_or_exclude(True, args, kwargs)
+   988	
+   989	    def _filter_or_exclude(self, negate, args, kwargs):
+   990	        if (args or kwargs) and self.query.is_sliced:
+   991	            raise TypeError('Cannot filter a query once a slice has been taken.')
+   992	        clone = self._chain()
+   993	        if self._defer_next_filter:
+   994	            self._defer_next_filter = False
+   995	            clone._deferred_filter = negate, args, kwargs
+   996	        else:
+   997	            clone._filter_or_exclude_inplace(negate, args, kwargs)
+   998	        return clone
+   999	
+  1000	    def _filter_or_exclude_inplace(self, negate, args, kwargs):
+  1001	        if negate:
+  1002	            self._query.add_q(~Q(*args, **kwargs))
+  1003	        else:
+  1004	            self._query.add_q(Q(*args, **kwargs))
+  1005	
+  1006	    def complex_filter(self, filter_obj):
+  1007	        """
+  1008	        Return a new QuerySet instance with filter_obj added to the filters.
+  1009	
+  1010	        filter_obj can be a Q object or a dictionary of keyword lookup
+  1011	        arguments.
+  1012	
+  1013	        This exists to support framework features such as 'limit_choices_to',
+  1014	        and usually it will be more natural to use other methods.
+  1015	        """
+  1016	        if isinstance(filter_obj, Q):
+  1017	            clone = self._chain()
+  1018	            clone.query.add_q(filter_obj)
+  1019	            return clone
+  1020	        else:
+  1021	            return self._filter_or_exclude(False, args=(), kwargs=filter_obj)
+  1022	
+  1023	    def _combinator_query(self, combinator, *other_qs, all=False):
+  1024	        # Clone the query to inherit the select list and everything
+  1025	        clone = self._chain()
+  1026	        # Clear limits and ordering so they can be reapplied
+  1027	        clone.query.clear_ordering(force=True)
+  1028	        clone.query.clear_limits()
+  1029	        clone.query.combined_queries = (self.query,) + tuple(qs.query for qs in other_qs)
+  1030	        clone.query.combinator = combinator
+  1031	        clone.query.combinator_all = all
+  1032	        return clone
+  1033	
+  1034	    def union(self, *other_qs, all=False):
+  1035	        # If the query is an EmptyQuerySet, combine all nonempty querysets.
+  1036	        if isinstance(self, EmptyQuerySet):
+  1037	            qs = [q for q in other_qs if not isinstance(q, EmptyQuerySet)]
+  1038	            if not qs:
+  1039	                return self
+  1040	            if len(qs) == 1:
+  1041	                return qs[0]
+  1042	            return qs[0]._combinator_query('union', *qs[1:], all=all)
+  1043	        return self._combinator_query('union', *other_qs, all=all)
+  1044	
+  1045	    def intersection(self, *other_qs):
+</output>
+
+assistant: THOUGHT: The alias reuse control is happening in `Query.add_q()` via `self.used_aliases`, but the QuerySet filter code doesn’t show how `used_aliases` is populated/reset between successive `.filter()` calls. To understand how repeated filters can force new joins, I need to inspect `Query.clone()` / `Query.chain()` and where `used_aliases` is set/cleared. I’ll search in `django/db/models/sql/query.py` for `used_aliases` assignments and clone-related methods.
+
+```bash
+cd /testbed && grep -nE "used_aliases|def clone\\(|def chain\\(|def __init__\\(" django/db/models/sql/query.py | head -n 200
+```
+
+user: <returncode>0</returncode>
+<output>
+68:    def __init__(self, sql, using, params=()):
+80:    def chain(self, using):
+83:    def clone(self, using):
+154:    def __init__(self, model, alias_cols=True):
+174:        self.used_aliases = set()
+295:    def clone(self):
+334:        obj.used_aliases = self.used_aliases.copy()
+343:    def chain(self, klass=None):
+352:            obj.used_aliases = set()
+1276:                used_aliases=can_reuse,
+1395:        clause, _ = self._add_q(q_object, self.used_aliases)
+1406:    def _add_q(self, q_object, used_aliases, branch_negated=False,
+1417:                child, can_reuse=used_aliases, branch_negated=branch_negated,
+2408:    def __init__(self, connector, num_children, negated):
+</output>
+
+assistant: THOUGHT: I’ll inspect the `Query.clone()` and `Query.chain()` implementations around where `used_aliases` is copied or reset. This should reveal how a new queryset’s query object resets alias reuse, which drives the extra joins across repeated filters; then we can decide the correct admin-side approach.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '260,380p'
+```
+
+user: <returncode>0</returncode>
+<output>
+   260	
+   261	        Parameter values won't necessarily be quoted correctly, since that is
+   262	        done by the database interface at execution time.
+   263	        """
+   264	        sql, params = self.sql_with_params()
+   265	        return sql % params
+   266	
+   267	    def sql_with_params(self):
+   268	        """
+   269	        Return the query as an SQL string and the parameters that will be
+   270	        substituted into the query.
+   271	        """
+   272	        return self.get_compiler(DEFAULT_DB_ALIAS).as_sql()
+   273	
+   274	    def __deepcopy__(self, memo):
+   275	        """Limit the amount of work when a Query is deepcopied."""
+   276	        result = self.clone()
+   277	        memo[id(self)] = result
+   278	        return result
+   279	
+   280	    def get_compiler(self, using=None, connection=None, elide_empty=True):
+   281	        if using is None and connection is None:
+   282	            raise ValueError("Need either using or connection")
+   283	        if using:
+   284	            connection = connections[using]
+   285	        return connection.ops.compiler(self.compiler)(self, connection, using, elide_empty)
+   286	
+   287	    def get_meta(self):
+   288	        """
+   289	        Return the Options instance (the model._meta) from which to start
+   290	        processing. Normally, this is self.model._meta, but it can be changed
+   291	        by subclasses.
+   292	        """
+   293	        return self.model._meta
+   294	
+   295	    def clone(self):
+   296	        """
+   297	        Return a copy of the current Query. A lightweight alternative to
+   298	        to deepcopy().
+   299	        """
+   300	        obj = Empty()
+   301	        obj.__class__ = self.__class__
+   302	        # Copy references to everything.
+   303	        obj.__dict__ = self.__dict__.copy()
+   304	        # Clone attributes that can't use shallow copy.
+   305	        obj.alias_refcount = self.alias_refcount.copy()
+   306	        obj.alias_map = self.alias_map.copy()
+   307	        obj.external_aliases = self.external_aliases.copy()
+   308	        obj.table_map = self.table_map.copy()
+   309	        obj.where = self.where.clone()
+   310	        obj.annotations = self.annotations.copy()
+   311	        if self.annotation_select_mask is not None:
+   312	            obj.annotation_select_mask = self.annotation_select_mask.copy()
+   313	        if self.combined_queries:
+   314	            obj.combined_queries = tuple([
+   315	                query.clone() for query in self.combined_queries
+   316	            ])
+   317	        # _annotation_select_cache cannot be copied, as doing so breaks the
+   318	        # (necessary) state in which both annotations and
+   319	        # _annotation_select_cache point to the same underlying objects.
+   320	        # It will get re-populated in the cloned queryset the next time it's
+   321	        # used.
+   322	        obj._annotation_select_cache = None
+   323	        obj.extra = self.extra.copy()
+   324	        if self.extra_select_mask is not None:
+   325	            obj.extra_select_mask = self.extra_select_mask.copy()
+   326	        if self._extra_select_cache is not None:
+   327	            obj._extra_select_cache = self._extra_select_cache.copy()
+   328	        if self.select_related is not False:
+   329	            # Use deepcopy because select_related stores fields in nested
+   330	            # dicts.
+   331	            obj.select_related = copy.deepcopy(obj.select_related)
+   332	        if 'subq_aliases' in self.__dict__:
+   333	            obj.subq_aliases = self.subq_aliases.copy()
+   334	        obj.used_aliases = self.used_aliases.copy()
+   335	        obj._filtered_relations = self._filtered_relations.copy()
+   336	        # Clear the cached_property
+   337	        try:
+   338	            del obj.base_table
+   339	        except AttributeError:
+   340	            pass
+   341	        return obj
+   342	
+   343	    def chain(self, klass=None):
+   344	        """
+   345	        Return a copy of the current Query that's ready for another operation.
+   346	        The klass argument changes the type of the Query, e.g. UpdateQuery.
+   347	        """
+   348	        obj = self.clone()
+   349	        if klass and obj.__class__ != klass:
+   350	            obj.__class__ = klass
+   351	        if not obj.filter_is_sticky:
+   352	            obj.used_aliases = set()
+   353	        obj.filter_is_sticky = False
+   354	        if hasattr(obj, '_setup_query'):
+   355	            obj._setup_query()
+   356	        return obj
+   357	
+   358	    def relabeled_clone(self, change_map):
+   359	        clone = self.clone()
+   360	        clone.change_aliases(change_map)
+   361	        return clone
+   362	
+   363	    def _get_col(self, target, field, alias):
+   364	        if not self.alias_cols:
+   365	            alias = None
+   366	        return target.get_col(alias, field)
+   367	
+   368	    def rewrite_cols(self, annotation, col_cnt):
+   369	        # We must make sure the inner query has the referred columns in it.
+   370	        # If we are aggregating over an annotation, then Django uses Ref()
+   371	        # instances to note this. However, if we are annotating over a column
+   372	        # of a related model, then it might be that column isn't part of the
+   373	        # SELECT clause of the inner query, and we must manually make sure
+   374	        # the column is selected. An example case is:
+   375	        #    .aggregate(Sum('author__awards'))
+   376	        # Resolving this expression results in a join to author, but there
+   377	        # is no guarantee the awards column of author is in the select clause
+   378	        # of the query. Thus we must manually add the column to the inner
+   379	        # query.
+   380	        orig_exprs = annotation.get_source_expressions()
+</output>
+
+assistant: THOUGHT: To preserve correct search semantics for multi-valued relations while reducing redundant joins, I need to leverage Django’s “sticky” filter mechanism (`filter_is_sticky`/`used_aliases`). There’s likely a `QuerySet._next_is_sticky()` helper that marks the next filter to reuse aliases. I’ll locate that method in the codebase to confirm how it works before adjusting `ModelAdmin.get_search_results()`.
+
+```bash
+cd /testbed && grep -RIn --line-number "def _next_is_sticky" django/db/models/query.py django/db/models/* | head -n 80
+```
+
+user: <returncode>0</returncode>
+<output>
+django/db/models/query.py:1364:    def _next_is_sticky(self):
+django/db/models/query.py:1364:    def _next_is_sticky(self):
+</output>
+
+assistant: THOUGHT: I’ll inspect `_next_is_sticky()` implementation and surrounding context to see how it affects join reuse across chained `.filter()` calls. This will let me selectively enable sticky behavior for admin search bits when it’s safe (single-valued relations) to prevent unnecessary extra joins, while keeping the current behavior for multi-valued relations to avoid changing semantics.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1340,1395p'
+```
+
+user: <returncode>0</returncode>
+<output>
+  1340	            obj.query.filter_is_sticky = True
+  1341	            obj._sticky_filter = False
+  1342	        return obj
+  1343	
+  1344	    def _clone(self):
+  1345	        """
+  1346	        Return a copy of the current QuerySet. A lightweight alternative
+  1347	        to deepcopy().
+  1348	        """
+  1349	        c = self.__class__(model=self.model, query=self.query.chain(), using=self._db, hints=self._hints)
+  1350	        c._sticky_filter = self._sticky_filter
+  1351	        c._for_write = self._for_write
+  1352	        c._prefetch_related_lookups = self._prefetch_related_lookups[:]
+  1353	        c._known_related_objects = self._known_related_objects
+  1354	        c._iterable_class = self._iterable_class
+  1355	        c._fields = self._fields
+  1356	        return c
+  1357	
+  1358	    def _fetch_all(self):
+  1359	        if self._result_cache is None:
+  1360	            self._result_cache = list(self._iterable_class(self))
+  1361	        if self._prefetch_related_lookups and not self._prefetch_done:
+  1362	            self._prefetch_related_objects()
+  1363	
+  1364	    def _next_is_sticky(self):
+  1365	        """
+  1366	        Indicate that the next filter call and the one following that should
+  1367	        be treated as a single filter. This is only important when it comes to
+  1368	        determining when to reuse tables for many-to-many filters. Required so
+  1369	        that we can filter naturally on the results of related managers.
+  1370	
+  1371	        This doesn't return a clone of the current QuerySet (it returns
+  1372	        "self"). The method is only used internally and should be immediately
+  1373	        followed by a filter() that does create a clone.
+  1374	        """
+  1375	        self._sticky_filter = True
+  1376	        return self
+  1377	
+  1378	    def _merge_sanity_check(self, other):
+  1379	        """Check that two QuerySet classes may be merged."""
+  1380	        if self._fields is not None and (
+  1381	                set(self.query.values_select) != set(other.query.values_select) or
+  1382	                set(self.query.extra_select) != set(other.query.extra_select) or
+  1383	                set(self.query.annotation_select) != set(other.query.annotation_select)):
+  1384	            raise TypeError(
+  1385	                "Merging '%s' classes must involve the same values in each case."
+  1386	                % self.__class__.__name__
+  1387	            )
+  1388	
+  1389	    def _merge_known_related_objects(self, other):
+  1390	        """
+  1391	        Keep track of all known related objects from either QuerySet instance.
+  1392	        """
+  1393	        for field, objects in other._known_related_objects.items():
+  1394	            self._known_related_objects.setdefault(field, {}).update(objects)
+  1395	
+</output>
+
+assistant: THOUGHT: `_next_is_sticky()` is designed specifically to control when joins are reused for many-to-many filters. The failing test indicates we must *not* force join reuse for multi-valued relations across separate search terms. Therefore, the right solution is likely: keep per-bit `.filter(or_queries)` behavior, but mark the queryset as sticky only when all search lookups traverse *single-valued* relations (FK/OneToOne) so reusing joins is safe and reduces redundant JOINs. Next, I need to inspect how `_sticky_filter` is applied during cloning (`_chain()` / `_clone()`), to understand exactly when to call `_next_is_sticky()` in admin search.
+
+```bash
+cd /testbed && grep -nE "def _chain\\(|_sticky_filter|filter_is_sticky" -n django/db/models/query.py | head -n 120
+```
+
+user: <returncode>0</returncode>
+<output>
+184:        self._sticky_filter = False
+1333:    def _chain(self):
+1339:        if obj._sticky_filter:
+1340:            obj.query.filter_is_sticky = True
+1341:            obj._sticky_filter = False
+1350:        c._sticky_filter = self._sticky_filter
+1375:        self._sticky_filter = True
+</output>
+
+assistant: THOUGHT: I’ll read the `_chain()` method to confirm how `_sticky_filter` affects `query.filter_is_sticky`, and therefore `used_aliases` resetting behavior. Once I understand it, I can modify `ModelAdmin.get_search_results()` to call `_next_is_sticky()` before each additional `.filter()` when safe.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1315,1355p'
+```
+
+user: <returncode>0</returncode>
+<output>
+  1315	        if ignore_conflicts and not connection.features.supports_ignore_conflicts:
+  1316	            raise NotSupportedError('This database backend does not support ignoring conflicts.')
+  1317	        ops = connection.ops
+  1318	        max_batch_size = max(ops.bulk_batch_size(fields, objs), 1)
+  1319	        batch_size = min(batch_size, max_batch_size) if batch_size else max_batch_size
+  1320	        inserted_rows = []
+  1321	        bulk_return = connection.features.can_return_rows_from_bulk_insert
+  1322	        for item in [objs[i:i + batch_size] for i in range(0, len(objs), batch_size)]:
+  1323	            if bulk_return and not ignore_conflicts:
+  1324	                inserted_rows.extend(self._insert(
+  1325	                    item, fields=fields, using=self.db,
+  1326	                    returning_fields=self.model._meta.db_returning_fields,
+  1327	                    ignore_conflicts=ignore_conflicts,
+  1328	                ))
+  1329	            else:
+  1330	                self._insert(item, fields=fields, using=self.db, ignore_conflicts=ignore_conflicts)
+  1331	        return inserted_rows
+  1332	
+  1333	    def _chain(self):
+  1334	        """
+  1335	        Return a copy of the current QuerySet that's ready for another
+  1336	        operation.
+  1337	        """
+  1338	        obj = self._clone()
+  1339	        if obj._sticky_filter:
+  1340	            obj.query.filter_is_sticky = True
+  1341	            obj._sticky_filter = False
+  1342	        return obj
+  1343	
+  1344	    def _clone(self):
+  1345	        """
+  1346	        Return a copy of the current QuerySet. A lightweight alternative
+  1347	        to deepcopy().
+  1348	        """
+  1349	        c = self.__class__(model=self.model, query=self.query.chain(), using=self._db, hints=self._hints)
+  1350	        c._sticky_filter = self._sticky_filter
+  1351	        c._for_write = self._for_write
+  1352	        c._prefetch_related_lookups = self._prefetch_related_lookups[:]
+  1353	        c._known_related_objects = self._known_related_objects
+  1354	        c._iterable_class = self._iterable_class
+  1355	        c._fields = self._fields
+</output>
+
+assistant: THOUGHT: The combined single `.filter()` changed semantics for multi-valued relations (M2M/reverse FK), as confirmed by the failing `test_multiple_search_fields`. The correct approach is to preserve per-term `.filter()` (so different words can match different related rows) but avoid redundant joins when it’s safe (single-valued relations). Django has a built-in mechanism for join reuse across consecutive filters: `QuerySet._next_is_sticky()`. I’ll update `ModelAdmin.get_search_results()` to (a) restore the original per-bit filtering and (b) call `_next_is_sticky()` for all but the last bit only when the search lookups don’t spawn duplicates (i.e., don’t traverse multi-valued relations), which prevents the unnecessary extra joins while keeping correct behavior for M2M/reverse relations.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/admin/options.py")
+data = path.read_text(encoding="utf-8")
+
+old = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            # Combine the queries for all search terms into one filter().
+            #
+            # Applying one filter() per search term can lead to unnecessary
+            # extra joins (and thus slow queries) when the lookups traverse
+            # relations. Building a single Q object keeps the semantics (each
+            # term must match at least one of the search_fields) while allowing
+            # the ORM to reuse joins.
+            combined_query = None
+            for bit in smart_split(search_term):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                combined_query = or_queries if combined_query is None else combined_query & or_queries
+            if combined_query is not None:
+                queryset = queryset.filter(combined_query)
+            may_have_duplicates |= any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )"""
+
+new = """            orm_lookups = [construct_search(str(search_field))
+                           for search_field in search_fields]
+            # Apply each search term to the queryset.
+            #
+            # Using one filter() per term preserves the expected semantics for
+            # multi-valued relations (e.g. M2M/reverse FK): different words can
+            # match different related rows.
+            #
+            # However, when the lookups don't traverse multi-valued relations,
+            # successive filter() calls can create unnecessary extra joins. In
+            # that case, mark the filters as "sticky" to allow join reuse.
+            bits = list(smart_split(search_term))
+            lookup_may_have_duplicates = any(
+                lookup_spawns_duplicates(self.opts, search_spec)
+                for search_spec in orm_lookups
+            )
+            reuse_joins = not lookup_may_have_duplicates
+            for i, bit in enumerate(bits):
+                if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                    bit = unescape_string_literal(bit)
+                or_queries = models.Q(
+                    *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                    _connector=models.Q.OR,
+                )
+                if reuse_joins and i != len(bits) - 1:
+                    queryset = queryset._next_is_sticky()
+                queryset = queryset.filter(or_queries)
+            may_have_duplicates |= lookup_may_have_duplicates"""
+
+if old not in data:
+    raise SystemExit("Expected modified block not found; aborting edit to avoid corrupting file.")
+
+path.write_text(data.replace(old, new, 1), encoding="utf-8")
+print(f"Reworked admin search join reuse in {path}")
+PY
+```
+
+user: <returncode>0</returncode>
+<output>
+Reworked admin search join reuse in django/contrib/admin/options.py
+</output>
+
+assistant: THOUGHT: Now I need to ensure the updated admin search code still compiles and that the previously failing admin_changelist test passes. I’ll run the specific failing test method to keep output smaller and verify semantics are restored.
+
+```bash
+cd /testbed && python -m py_compile django/contrib/admin/options.py && python tests/runtests.py admin_changelist.ChangeListTests.test_multiple_search_fields --verbosity 1
+```
+
+user: <returncode>1</returncode>
+<output>
+E
+======================================================================
+Testing against Django installed in '/testbed/django' with up to 8 processes
+Found 1 test(s).
+System check identified no issues (0 silenced).
+ERROR: ChangeListTests (unittest.loader._FailedTest)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: ChangeListTests
+Traceback (most recent call last):
+  File "/opt/miniconda3/envs/testbed/lib/python3.9/unittest/loader.py", line 154, in loadTestsFromName
+    module = __import__(module_name)
+ModuleNotFoundError: No module named 'admin_changelist.ChangeListTests'
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (errors=1)
+</output>
+
+assistant: THOUGHT: The test label I used was in the wrong format for Django’s `runtests.py`. I should rerun targeting the correct dotted test path inside the `admin_changelist` app: `admin_changelist.tests.ChangeListTests.test_multiple_search_fields`. This will confirm the semantics regression is fixed while keeping output minimal.
+
+```bash
+cd /testbed && python tests/runtests.py admin_changelist.tests.ChangeListTests.test_multiple_search_fields --verbosity 1
+```
+
+user: <returncode>0</returncode>
+<output>
+Creating test database for alias 'default'...
+Testing against Django installed in '/testbed/django' with up to 8 processes
+Found 1 test(s).
+System check identified no issues (0 silenced).
+.
+----------------------------------------------------------------------
+Ran 1 test in 0.053s
+
+OK
+Destroying test database for alias 'default'...
+</output>
+
+assistant: THOUGHT: The specific regression test now passes. To be confident the change doesn’t break other admin changelist/search behavior, I’ll run the full `admin_changelist` test label again but with low verbosity and redirect output to a file, then just show the summary tail to avoid the “too long output” constraint.
+
+```bash
+cd /testbed && python tests/runtests.py admin_changelist --verbosity 1 > /tmp/test_admin_changelist.out 2>&1 && tail -n 30 /tmp/test_admin_changelist.out
+```
+
+user: <returncode>0</returncode>
+<output>
+Creating test database for alias 'default'...
+Testing against Django installed in '/testbed/django' with up to 8 processes
+Found 71 test(s).
+Cloning test database for alias 'default'...
+Cloning test database for alias 'default'...
+Cloning test database for alias 'default'...
+Cloning test database for alias 'default'...
+System check identified no issues (0 silenced).
+ssssss.................................................................
+----------------------------------------------------------------------
+Ran 71 tests in 0.950s
+
+OK (skipped=6)
+Destroying test database for alias 'default'...
+Destroying test database for alias 'default'...
+Destroying test database for alias 'default'...
+Destroying test database for alias 'default'...
+Destroying test database for alias 'default'...
+</output>
+
+assistant: THOUGHT: The fix is implemented in `ModelAdmin.get_search_results()` to avoid redundant joins without breaking semantics for multi-valued relations. Now I’ll stage the changes and output the final diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+user: diff --git a/django/contrib/admin/options.py b/django/contrib/admin/options.py
+index 66f3396a6b..60e052ab70 100644
+--- a/django/contrib/admin/options.py
++++ b/django/contrib/admin/options.py
+@@ -1031,18 +1031,32 @@ class ModelAdmin(BaseModelAdmin):
+         if search_fields and search_term:
+             orm_lookups = [construct_search(str(search_field))
+                            for search_field in search_fields]
+-            for bit in smart_split(search_term):
++            # Apply each search term to the queryset.
++            #
++            # Using one filter() per term preserves the expected semantics for
++            # multi-valued relations (e.g. M2M/reverse FK): different words can
++            # match different related rows.
++            #
++            # However, when the lookups don't traverse multi-valued relations,
++            # successive filter() calls can create unnecessary extra joins. In
++            # that case, mark the filters as "sticky" to allow join reuse.
++            bits = list(smart_split(search_term))
++            lookup_may_have_duplicates = any(
++                lookup_spawns_duplicates(self.opts, search_spec)
++                for search_spec in orm_lookups
++            )
++            reuse_joins = not lookup_may_have_duplicates
++            for i, bit in enumerate(bits):
+                 if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                     bit = unescape_string_literal(bit)
+                 or_queries = models.Q(
+                     *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                     _connector=models.Q.OR,
+                 )
++                if reuse_joins and i != len(bits) - 1:
++                    queryset = queryset._next_is_sticky()
+                 queryset = queryset.filter(or_queries)
+-            may_have_duplicates |= any(
+-                lookup_spawns_duplicates(self.opts, search_spec)
+-                for search_spec in orm_lookups
+-            )
++            may_have_duplicates |= lookup_may_have_duplicates
+         return queryset, may_have_duplicates
+ 
+     def get_preserved_filters(self, request):

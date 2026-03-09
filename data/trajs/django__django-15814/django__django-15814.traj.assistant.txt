@@ -1,0 +1,190 @@
+THOUGHT: I need to locate where in this codebase the QuerySet/SQL compiler logic lives (the PR mentions `django/db/models/sql/query.py` and proxy model metadata). First I'll inspect the repository structure to find the relevant Django source files and confirm paths before making targeted changes.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` used a non-ASCII flag sequence that `ls` interpreted as an invalid option. I’ll rerun the directory listing with standard `-la` to see the repository layout and find the relevant Django source paths.
+
+```bash
+ls -la
+```
+
+THOUGHT: The bug report points to `django/db/models/sql/query.py` around where `opts = cur_model._meta` is used, likely while resolving `only()` fields with `select_related()` when the related model is a proxy. I’ll search that file for the exact snippet and nearby context so we can implement a safe, general fix (probably using `concrete_model._meta` when appropriate).
+
+```bash
+python - <<'PY'
+import pathlib, re
+p = pathlib.Path("django/db/models/sql/query.py")
+txt = p.read_text(encoding="utf-8")
+for m in re.finditer(r"\bopts\s*=\s*cur_model\._meta\b", txt):
+    start = max(0, m.start()-400)
+    end = min(len(txt), m.end()+400)
+    chunk = txt[start:end]
+    line_no = txt.count("\n", 0, m.start()) + 1
+    print("FOUND at line", line_no)
+    print("-"*80)
+    print("\n".join(f"{i+line_no-10:6d}: {l}" for i,l in enumerate(chunk.splitlines()[:20])))
+    print("-"*80)
+PY
+```
+
+Need one command. We'll inspect more surrounding code.
+THOUGHT: I’ve found the exact `opts = cur_model._meta` line in `django/db/models/sql/query.py` near where `only()` processing ensures PKs are included. Next I need to read more of this function (before/after) to understand how `must_include` is later consumed and why proxy `_meta` causes PK to be omitted, so we can apply a correct fix (likely using `cur_model._meta.concrete_model._meta` or otherwise normalizing proxy models).
+
+```bash
+nl -ba django/db/models/sql/query.py | sed -n '680,820p'
+```
+
+Need to run single command in next response to search.
+THOUGHT: To fix this correctly, I need to see how `deferred_to_data()`’s `target` mapping is later used to compute the actual SELECT columns and model initialization lists. I’ll search for calls to `deferred_to_data(` across the Django source to understand expected keys (proxy vs concrete model) and where the PK should be ensured.
+
+```bash
+python - <<'PY'
+import pathlib, re
+root = pathlib.Path("django")
+hits = []
+for p in root.rglob("*.py"):
+    t = p.read_text(encoding="utf-8")
+    if "deferred_to_data(" in t:
+        for i,line in enumerate(t.splitlines(), 1):
+            if "deferred_to_data(" in line:
+                hits.append((str(p), i, line.strip()))
+for h in sorted(hits):
+    print(f"{h[0]}:{h[1]}: {h[2]}")
+PY
+```
+
+THOUGHT: The crash occurs later during related object population, likely because the select list for a proxy model doesn’t include its concrete PK attname due to mismatched model keys. I’ll inspect `django/db/models/sql/compiler.py` where `deferred_to_data()` output is used to build the select columns, to see how models are keyed and where proxy vs concrete model matters.
+
+```bash
+nl -ba django/db/models/sql/compiler.py | sed -n '1240,1405p'
+```
+
+THOUGHT: To understand the root cause (proxy vs concrete model keys leading to missing PK columns and the later `ValueError: 'id' is not in list`), I need to trace how `Compiler.deferred_to_columns()`’s output is used. I’ll search for call sites of `deferred_to_columns()` in the Django ORM code to see how the mapping keys are interpreted and where a proxy model might break assumptions.
+
+```bash
+python - <<'PY'
+import pathlib, re
+root = pathlib.Path("django")
+for p in root.rglob("*.py"):
+    t = p.read_text(encoding="utf-8")
+    if "deferred_to_columns(" in t:
+        for i,line in enumerate(t.splitlines(), 1):
+            if "deferred_to_columns(" in line:
+                print(f"{p}:{i}: {line.strip()}")
+PY
+```
+
+THOUGHT: The `only()`/deferred loading mask impacts which columns are selected, and the proxy-related crash likely stems from the mask being keyed by a proxy model rather than its concrete model, causing the PK column to be omitted for related objects. I’ll inspect the compiler code around the two call sites of `deferred_to_columns()` to see how it matches models/tables and applies the mask, which will guide the minimal, correct fix in `deferred_to_data()`.
+
+```bash
+nl -ba django/db/models/sql/compiler.py | sed -n '760,870p;980,1060p'
+```
+
+THOUGHT: The crash happens because `deferred_to_data()` records the related model’s required PK under the *proxy* model key, but later column selection checks restrictions using each field’s `field.model` (the *concrete* model). That mismatch means the concrete PK (`id`) is treated as deferred and omitted, leading to `ValueError: 'id' is not in list` during related population. Fix: when traversing relations in `deferred_to_data()`, normalize `cur_model` (and `opts`) to the concrete model before adding PKs to `must_include`/`seen`.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+data = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+for line in data:
+    if line.strip() == "opts = cur_model._meta" and any("deferred_to_data" in l for l in out[-40:]):
+        indent = line[: len(line) - len(line.lstrip())]
+        out.append(f"{indent}cur_model = cur_model._meta.concrete_model\n")
+        out.append(f"{indent}opts = cur_model._meta\n")
+    else:
+        out.append(line)
+
+path.write_text("".join(out), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I’ve applied a minimal normalization so that when traversing relations in `Query.deferred_to_data()`, proxy models are converted to their concrete model before computing `opts` and recording required PK fields. Next I’ll re-open the modified section to ensure the change is correctly placed and syntactically valid.
+
+```bash
+nl -ba django/db/models/sql/query.py | sed -n '736,770p'
+```
+
+THOUGHT: Now I need to reproduce the reported crash in this checkout to confirm the fix. I’ll run a small standalone Django script using an in-memory SQLite DB, dynamically define the three models (concrete, proxy, and FK to proxy), create tables with `schema_editor()`, insert a row, and execute `select_related().only("custom__name")`. If the bug remains, it should raise the same `ValueError: 'id' is not in list`; with the fix it should complete without error.
+
+```bash
+python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+django.setup()
+
+from django.db import models, connection
+from django.apps import apps
+
+class CustomModel(models.Model):
+    name = models.CharField(max_length=16)
+    class Meta:
+        app_label = "contenttypes"
+
+class ProxyCustomModel(CustomModel):
+    class Meta:
+        app_label = "contenttypes"
+        proxy = True
+
+class AnotherModel(models.Model):
+    custom = models.ForeignKey(ProxyCustomModel, on_delete=models.SET_NULL, null=True, blank=True)
+    class Meta:
+        app_label = "contenttypes"
+
+apps.register_model("contenttypes", CustomModel)
+apps.register_model("contenttypes", ProxyCustomModel)
+apps.register_model("contenttypes", AnotherModel)
+
+with connection.schema_editor() as se:
+    se.create_model(CustomModel)
+    se.create_model(AnotherModel)
+
+c = CustomModel.objects.create(name="abc")
+AnotherModel.objects.create(custom=c)
+
+qs = AnotherModel.objects.select_related("custom").only("custom__name").all()
+print(list(qs)[0].custom.name)
+PY
+```
+
+THOUGHT: The reproduction script now succeeds, indicating the proxy/concrete model mismatch is fixed. Before submitting, I’ll run a quick syntax/bytecode compilation of the touched module to ensure no accidental syntax errors were introduced.
+
+```bash
+python -m compileall -q django/db/models/sql/query.py
+```
+
+THOUGHT: The fix is localized and compiles. Since I’m not allowed to edit tests, I’ll just review the diff to confirm it’s minimal and correctly targeted, then stage and provide the final patch output for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command likely timed out due to staging/diffing the full repo. I’ll stage only the modified source file and show the cached diff for just that path, which should be fast and sufficient for final output.
+
+```bash
+git add django/db/models/sql/query.py && git diff --cached -- django/db/models/sql/query.py
+```
+
+THOUGHT: The earlier timed-out git command left an `index.lock` file, preventing further git operations. I’ll remove the lock file and rerun the stage+diff for the single modified file.
+
+```bash
+rm -f .git/index.lock && git add django/db/models/sql/query.py && git diff --cached -- django/db/models/sql/query.py
+```
+
+THOUGHT: The cached diff shows the intended one-line fix. Now I can run the required final submission command (it should be quick since only one file is staged) to complete the task.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

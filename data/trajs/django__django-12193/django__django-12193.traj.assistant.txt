@@ -1,0 +1,339 @@
+THOUGHT: I need to locate where SplitArrayField and its widget rendering live in this codebase so I can see how attrs are built and passed to subwidgets. First, I’ll scan the repository layout to find the relevant Django form/widget code.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed due to an invalid dash character. I’ll rerun using standard ASCII flags to inspect the repository structure and then proceed to search for the SplitArrayField/widget code.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I’ll search the Django source for `SplitArrayField` and related widget logic to find where attrs are shared across subwidgets and might be mutated by CheckboxInput.get_context(). That will point to the correct place to copy attrs per widget.
+
+```bash
+cd /testbed && rg -n "SplitArrayField|SplitArrayWidget|splitarray" django
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate `SplitArrayField`/`SplitArrayWidget` definitions in the Django source. Once found, I can inspect how attrs are propagated to each subwidget and where copying is needed to prevent CheckboxInput from mutating shared attrs.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='*.egg-info' --exclude-dir='.git' "SplitArrayField\|SplitArrayWidget" django
+```
+
+THOUGHT: I’ve found the relevant implementation in `django/contrib/postgres/forms/array.py`. Next I need to read `SplitArrayWidget` (especially its `get_context()`/`render()`/`value_from_datadict()` paths) to see where a single `final_attrs` dict is reused across subwidgets, causing mutation by `CheckboxInput.get_context()` to leak. I’ll print the key portion of the file with line numbers.
+
+```bash
+cd /testbed && nl -ba django/contrib/postgres/forms/array.py | sed -n '1,260p'
+```
+
+THOUGHT: The bug is in `SplitArrayWidget.get_context()`: it builds one `final_attrs` dict and reuses it for each subwidget, but `CheckboxInput.get_context()` mutates the passed-in attrs by setting `checked`, causing later widgets to inherit it. The fix is to treat the built attrs as a base and pass a fresh copy per iteration (and avoid reassigning the shared dict when adding per-index `id`). I’ll patch `django/contrib/postgres/forms/array.py` accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/postgres/forms/array.py")
+s = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+for line in s:
+    out.append(line)
+
+text = "".join(out)
+
+old = """\t\tcontext['widget']['subwidgets'] = []
+\t\tfinal_attrs = self.build_attrs(attrs)
+\t\tid_ = final_attrs.get('id')
+\t\tfor i in range(max(len(value), self.size)):
+\t\t\ttry:
+\t\t\t\twidget_value = value[i]
+\t\t\texcept IndexError:
+\t\t\t\twidget_value = None
+\t\t\tif id_:
+\t\t\t\tfinal_attrs = {**final_attrs, 'id': '%s_%s' % (id_, i)}
+\t\t\tcontext['widget']['subwidgets'].append(
+\t\t\t\tself.widget.get_context(name + '_%s' % i, widget_value, final_attrs)['widget']
+\t\t\t)
+\t\treturn context
+"""
+
+new = """\t\tcontext['widget']['subwidgets'] = []
+\t\tbase_attrs = self.build_attrs(attrs)
+\t\tid_ = base_attrs.get('id')
+\t\tfor i in range(max(len(value), self.size)):
+\t\t\ttry:
+\t\t\t\twidget_value = value[i]
+\t\t\texcept IndexError:
+\t\t\t\twidget_value = None
+\t\t\t# Use a fresh attrs dict per subwidget because some widgets (e.g.
+\t\t\t# CheckboxInput) mutate the attrs dict passed to get_context().
+\t\t\tsubwidget_attrs = base_attrs.copy()
+\t\t\tif id_:
+\t\t\t\tsubwidget_attrs['id'] = '%s_%s' % (id_, i)
+\t\t\tcontext['widget']['subwidgets'].append(
+\t\t\t\tself.widget.get_context(name + '_%s' % i, widget_value, subwidget_attrs)['widget']
+\t\t\t)
+\t\treturn context
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting without changes.")
+
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: My earlier patch attempt failed because the exact text block didn’t match (likely due to indentation/spaces differences). I’ll inspect the raw `get_context()` section with visible whitespace so I can craft a robust, line-based replacement that doesn’t depend on exact tab/space characters.
+
+```bash
+cd /testbed && sed -n '125,160p' django/contrib/postgres/forms/array.py | cat -vet
+```
+
+THOUGHT: Now that I can see the exact spacing, I’ll apply a precise, stateful edit to `SplitArrayWidget.get_context()` to avoid reusing a single attrs dict. The change will introduce a `base_attrs` and make a per-iteration `subwidget_attrs = base_attrs.copy()` (so CheckboxInput can’t leak a mutated `checked` attribute into later widgets).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/postgres/forms/array.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+i = 0
+changed = False
+
+while i < len(lines):
+    line = lines[i]
+    # Find the exact section inside SplitArrayWidget.get_context().
+    if line == "        context['widget']['subwidgets'] = []\n":
+        # Verify the following structure matches what we expect, then replace.
+        expected = [
+            "        final_attrs = self.build_attrs(attrs)\n",
+            "        id_ = final_attrs.get('id')\n",
+            "        for i in range(max(len(value), self.size)):\n",
+        ]
+        if lines[i+1:i+4] != expected:
+            raise SystemExit("Unexpected get_context() structure; aborting.")
+        out.append(line)
+        out.append("        base_attrs = self.build_attrs(attrs)\n")
+        out.append("        id_ = base_attrs.get('id')\n")
+        out.append("        for i in range(max(len(value), self.size)):\n")
+        i += 4
+        changed = True
+        continue
+
+    if changed and line == "            if id_:\n":
+        # Replace the per-iteration attrs mutation + downstream usage.
+        expected_tail = [
+            "                final_attrs = {**final_attrs, 'id': '%s_%s' % (id_, i)}\n",
+            "            context['widget']['subwidgets'].append(\n",
+            "                self.widget.get_context(name + '_%s' % i, widget_value, final_attrs)['widget']\n",
+            "            )\n",
+        ]
+        if lines[i:i+4] != ["            if id_:\n", *expected_tail]:
+            raise SystemExit("Unexpected attrs/id block; aborting.")
+        out.append("            # Use a fresh attrs dict per subwidget because some widgets (e.g.\n")
+        out.append("            # CheckboxInput) mutate the attrs dict passed to get_context().\n")
+        out.append("            subwidget_attrs = base_attrs.copy()\n")
+        out.append("            if id_:\n")
+        out.append("                subwidget_attrs['id'] = '%s_%s' % (id_, i)\n")
+        out.append("            context['widget']['subwidgets'].append(\n")
+        out.append("                self.widget.get_context(name + '_%s' % i, widget_value, subwidget_attrs)['widget']\n")
+        out.append("            )\n")
+        i += 5  # consumed "if id_:" plus the 4 expected_tail lines
+        continue
+
+    out.append(line)
+    i += 1
+
+if not changed:
+    raise SystemExit("Did not find target block to patch.")
+
+path.write_text("".join(out), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: My second patch failed because the exact `if id_:` block didn’t match my expected slice; I need to re-check the precise lines around that block (with line numbers) so I can patch it accurately without guessing.
+
+```bash
+cd /testbed && nl -ba django/contrib/postgres/forms/array.py | sed -n '133,155p'
+```
+
+THOUGHT: To avoid fragile partial matching, I’ll replace the entire `SplitArrayWidget.get_context()` method body with a corrected version that uses `base_attrs` and a fresh `subwidget_attrs` dict per subwidget. This prevents `CheckboxInput.get_context()` from mutating shared attrs (leaking `checked=True` to subsequent widgets).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/postgres/forms/array.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+start = end = None
+for idx, line in enumerate(lines):
+    if line == "    def get_context(self, name, value, attrs=None):\n":
+        start = idx
+        continue
+    if start is not None and line == "        return context\n":
+        end = idx
+        break
+
+if start is None or end is None:
+    raise SystemExit("Could not locate SplitArrayWidget.get_context() to patch.")
+
+new_block = [
+"    def get_context(self, name, value, attrs=None):\n",
+"        attrs = {} if attrs is None else attrs\n",
+"        context = super().get_context(name, value, attrs)\n",
+"        if self.is_localized:\n",
+"            self.widget.is_localized = self.is_localized\n",
+"        value = value or []\n",
+"        context['widget']['subwidgets'] = []\n",
+"        base_attrs = self.build_attrs(attrs)\n",
+"        id_ = base_attrs.get('id')\n",
+"        for i in range(max(len(value), self.size)):\n",
+"            try:\n",
+"                widget_value = value[i]\n",
+"            except IndexError:\n",
+"                widget_value = None\n",
+"            # Use a fresh attrs dict per subwidget because some widgets (e.g.\n",
+"            # CheckboxInput) mutate the attrs dict passed to get_context().\n",
+"            subwidget_attrs = base_attrs.copy()\n",
+"            if id_:\n",
+"                subwidget_attrs['id'] = '%s_%s' % (id_, i)\n",
+"            context['widget']['subwidgets'].append(\n",
+"                self.widget.get_context(name + '_%s' % i, widget_value, subwidget_attrs)['widget']\n",
+"            )\n",
+"        return context\n",
+]
+
+patched = lines[:start] + new_block + lines[end+1:]
+path.write_text("".join(patched), encoding="utf-8")
+print(f"Patched {path} (lines {start+1}-{end+1})")
+PY
+```
+
+THOUGHT: Now I need to verify the file has the intended changes and no indentation/syntax issues. I’ll view the updated section to confirm it uses `base_attrs` and per-subwidget copies.
+
+```bash
+cd /testbed && nl -ba django/contrib/postgres/forms/array.py | sed -n '125,165p'
+```
+
+THOUGHT: To confirm the fix, I’ll run a minimal Django script that constructs a form with a `SplitArrayField` of `BooleanField`s and renders it with initial data containing a first `True` followed by `False`. Before the fix, later checkboxes would incorrectly render as checked due to shared/mutated attrs; after the fix, only the first should be checked.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", "django.contrib.postgres"],
+        TEMPLATES=[{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    )
+
+import django
+django.setup()
+
+from django import forms
+from django.contrib.postgres.forms import SplitArrayField
+
+class F(forms.Form):
+    flags = SplitArrayField(forms.BooleanField(required=False), size=3, required=False)
+
+f = F(initial={"flags": [True, False, False]})
+html = f.as_p()
+print(html)
+print("checked count:", html.count("checked"))
+PY
+```
+
+THOUGHT: The quick reproduction script failed because loading `django.contrib.postgres` as an installed app requires `psycopg2`. To validate the fix without installing psycopg2 (and without relying on the app’s templates), I’ll configure Django with no installed apps and directly call `SplitArrayField(...).widget.get_context()`, then verify that only the subwidget corresponding to the `True` value has `checked` in its attrs.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        INSTALLED_APPS=[],
+        TEMPLATES=[{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": False}],
+    )
+
+import django
+django.setup()
+
+from django import forms
+from django.contrib.postgres.forms.array import SplitArrayField
+
+field = SplitArrayField(forms.BooleanField(required=False), size=3, required=False)
+w = field.widget
+
+ctx = w.get_context("flags", [True, False, False], attrs={"id": "id_flags"})
+sub = ctx["widget"]["subwidgets"]
+
+for i, sw in enumerate(sub):
+    attrs = sw.get("attrs", {})
+    print(i, "value:", sw.get("value"), "checked" in attrs, "attrs:", {k: attrs[k] for k in attrs if k in ("id","checked")})
+PY
+```
+
+THOUGHT: Importing `django.contrib.postgres.forms` pulls in `ranges.py`, which requires `psycopg2`. To run a local reproduction/verification script in this environment, I’ll install `psycopg2-binary` so imports succeed, then I can confirm only the intended checkbox is marked checked.
+
+```bash
+cd /testbed && python -m pip install -q psycopg2-binary==2.9.9
+```
+
+THOUGHT: The package index available here only goes up to 2.9.8. I’ll install `psycopg2-binary==2.9.8` instead so the postgres form modules import cleanly for verification.
+
+```bash
+cd /testbed && python -m pip install -q psycopg2-binary==2.9.8
+```
+
+THOUGHT: Installing psycopg2 isn’t feasible here (no wheel + missing pg_config). Instead, I’ll verify the fix by importing `SplitArrayField` directly from `django/contrib/postgres/forms/array.py` using `importlib` to bypass `django.contrib.postgres.forms.__init__` (which imports `ranges.py` and requires psycopg2). Then I’ll call `SplitArrayWidget.get_context()` with `[True, False, False]` and confirm only the first subwidget has a `checked` attr.
+
+```bash
+cd /testbed && python - <<'PY'
+import importlib.util
+from pathlib import Path
+
+# Load the module directly to avoid importing django.contrib.postgres.forms (which requires psycopg2).
+mod_path = Path("django/contrib/postgres/forms/array.py").resolve()
+spec = importlib.util.spec_from_file_location("django.contrib.postgres.forms.array_direct", str(mod_path))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+from django import forms
+from django.conf import settings
+if not settings.configured:
+    settings.configure(SECRET_KEY="x", INSTALLED_APPS=[])
+
+import django
+django.setup()
+
+field = m.SplitArrayField(forms.BooleanField(required=False), size=3, required=False)
+w = field.widget
+
+ctx = w.get_context("flags", [True, False, False], attrs={"id": "id_flags"})
+sub = ctx["widget"]["subwidgets"]
+
+for i, sw in enumerate(sub):
+    attrs = sw.get("attrs", {})
+    print(i, "checked" in attrs, "checked_val:", attrs.get("checked"), "id:", attrs.get("id"))
+PY
+```
+
+THOUGHT: The verification script shows only the first checkbox has `checked`, so the fix works. Next I’ll run a quick syntax check (compileall) for the modified file and then view git diff to ensure the change is minimal and correct before submitting.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/postgres/forms/array.py && git diff
+```
+
+THOUGHT: The diff is clean and addresses the reported root cause by preventing attrs mutation from leaking between subwidgets. Since we’re instructed not to modify tests/config, I’ll now stage the change and provide the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

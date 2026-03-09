@@ -1,0 +1,342 @@
+THOUGHT: I need to inspect the repository structure to find where Sphinx handles toctree entries and warnings about missing documents. First step is to list files in the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Sphinx codebase. To fix warnings about “toctree contains reference to nonexisting document 'genindex'…”, I need to find where that warning is emitted and how toctree validates docnames. I’ll grep for the exact warning string to locate the relevant logic.
+
+```bash
+cd /testbed && rg -n "toctree contains reference to nonexisting document" -S sphinx
+```
+
+THOUGHT: ripgrep isn’t available in this environment, so I’ll use recursive grep to locate where Sphinx emits the “toctree contains reference to nonexisting document” warning. Once I find the source file and function, I can adjust the logic to treat genindex/modindex/search as special built-in pages when referenced in a toctree.
+
+```bash
+cd /testbed && grep -RIn "toctree contains reference to nonexisting document" sphinx
+```
+
+THOUGHT: The warning originates from `sphinx/environment/adapters/toctree.py` and `sphinx/directives/other.py`. I need to inspect these locations to see how docnames in the toctree are validated and where we can special-case built-in pages (genindex/modindex/search) so they don’t trigger “nonexisting document” warnings.
+
+```bash
+cd /testbed && nl -ba sphinx/environment/adapters/toctree.py | sed -n '120,220p'
+```
+
+THOUGHT: The missing-doc warning is raised when building toctree entries and a referenced docname isn’t found in `env.tocs`. There’s also likely earlier validation in the toctree directive implementation (`sphinx/directives/other.py`). I need to inspect that code to see if it pre-checks docnames and how best to special-case genindex/modindex/search consistently.
+
+```bash
+cd /testbed && nl -ba sphinx/directives/other.py | sed -n '1,220p'
+```
+
+THOUGHT: To implement support for including built-in pages (genindex/modindex/search) in a toctree without warnings, I need to understand the full toctree resolution flow: how entries are stored by the directive and later resolved into nodes by the environment adapter. Next I’ll inspect more of `sphinx/environment/adapters/toctree.py` around the resolver entry loop to see where to add a special-case branch for these built-in targets.
+
+```bash
+cd /testbed && nl -ba sphinx/environment/adapters/toctree.py | sed -n '1,260p'
+```
+
+THOUGHT: I need to confirm whether Sphinx builders (especially HTML) can already generate correct URLs for special built-in pages like `genindex`, `modindex`, and `search` via `builder.get_relative_uri()` / `get_target_uri()`. If they can, the fix is mainly to (1) stop toctree directive from warning and (2) make toctree resolver generate a simple reference node for these built-ins instead of trying to pull from `env.tocs`. I’ll locate `get_target_uri` implementations to see how these names are handled.
+
+```bash
+cd /testbed && grep -RIn "def get_target_uri" sphinx/builders | head -n 50
+```
+
+THOUGHT: The HTML builder is the key for genindex/modindex/search pages. I’ll inspect `sphinx/builders/html/__init__.py` around `get_target_uri` to see whether it already supports these special docnames and what URI it returns. That will inform how to build toctree references correctly.
+
+```bash
+cd /testbed && nl -ba sphinx/builders/html/__init__.py | sed -n '980,1100p'
+```
+
+THOUGHT: The HTML builder already treats `search` and `genindex` as special “virtual” pages via `hasdoc()`, but the toctree directive and resolver still assume every toctree entry is a real source document in `env.found_docs`/`env.tocs`. I need to find where `genindex`, `modindex`, and `search` pages are generated and what titles they use, so I can generate proper toctree entries for these virtual pages without warnings. Next I’ll grep the source for `genindex` usage to locate generation logic and title strings.
+
+```bash
+cd /testbed && grep -RIn "genindex" sphinx | head -n 80
+```
+
+THOUGHT: I’ve located how `genindex` is generated. Next I need to see how `modindex` and `search` pages are generated (and what conditions control them), because the toctree should accept these entries only when the builder will actually produce them. I’ll search for `modindex` and the corresponding writer method.
+
+```bash
+cd /testbed && grep -RIn "modindex" sphinx/builders/html/__init__.py | head -n 80
+```
+
+THOUGHT: `modindex` isn’t referenced in the HTML builder file aside from a comment, so it’s likely produced by the Python domain/module index machinery (often named `py-modindex`). I need to find how Sphinx maps the special docname `modindex` (and maybe `py-modindex`) to an output page, and whether `builder.hasdoc('modindex')` exists somewhere. I’ll grep the codebase for `py-modindex` and `write_modindex` to locate generation logic.
+
+```bash
+cd /testbed && grep -RIn "py-modindex|write_modindex|modindex" sphinx | head -n 120
+```
+
+THOUGHT: My previous grep used a regex alternation without enabling extended regex, so it returned nothing. I’ll rerun using `grep -REn` with `-E` to locate references to `py-modindex`, `modindex`, and any `write_modindex` implementation across the Sphinx package.
+
+```bash
+cd /testbed && grep -REn "py-modindex|write_modindex|\bmodindex\b" sphinx | head -n 120
+```
+
+THOUGHT: The grep results show that `modindex` is handled via domains: `std` domain labels map `modindex` -> `py-modindex`, and the Python domain defines an index with `name = 'modindex'`. To make `.. toctree:: modindex` work, I need to see how domain index pages are generated and what the actual output “pagename” is (likely `py-modindex`). I’ll inspect the HTML builder code where it writes domain indices.
+
+```bash
+cd /testbed && grep -n "domainindex\|write_.*domain\|DomainIndex\|domain indices" -n sphinx/builders/html/__init__.py | head -n 120
+```
+
+THOUGHT: I need to read `write_domain_indices()` to see the exact page names it generates (e.g., `py-modindex`) and whether there’s any alias page named `modindex`. This will determine how to resolve a toctree entry `modindex` into the correct page name and URI.
+
+```bash
+cd /testbed && nl -ba sphinx/builders/html/__init__.py | sed -n '660,820p'
+```
+
+THOUGHT: The HTML builder writes domain indices using `self.domain_indices`, but I need to confirm what page names are in that list (e.g., `py-modindex` vs `modindex`). This is important because the toctree entry `modindex` should resolve to an actual generated page. Next I’ll locate where `domain_indices` is populated to see the names and any alias handling.
+
+```bash
+cd /testbed && grep -RIn "domain_indices" sphinx/builders/html/__init__.py | head -n 80
+```
+
+THOUGHT: I need to inspect the block where `self.domain_indices` is built (around lines ~470-530) to learn index page names and enable `modindex` mapping. That will guide implementing toctree support: likely treat `modindex` as a special virtual doc that maps to `py-modindex` (and for other domains perhaps similar). I’ll view that region.
+
+```bash
+cd /testbed && nl -ba sphinx/builders/html/__init__.py | sed -n '440,540p'
+```
+
+THOUGHT: To implement correct behavior for `modindex`, I need to see how Sphinx defines the “Module Index” label and what actual target page it points to (likely `py-modindex`). The file `sphinx/domains/std.py` appears to contain the mapping for special indices like `genindex`, `modindex`, and `search`. I’ll inspect that section to reuse the canonical target names and translated titles when generating toctree entries.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/std.py | sed -n '540,660p'
+```
+
+THOUGHT: I’ll implement support for including Sphinx’s built-in index/search pages in a toctree without “nonexisting document” warnings by (1) teaching the toctree directive parser to accept `genindex`, `modindex`, and `search` (plus `py-modindex`) as “virtual” targets and (2) teaching the toctree resolver to render these entries as simple internal links instead of trying to load them from `env.tocs` (which doesn’t exist for generated pages like `search` and `py-modindex`). I’ll apply an in-place patch to the two relevant source files.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+def patch_file(path: Path, old: str, new: str) -> None:
+    data = path.read_text(encoding="utf-8")
+    if old not in data:
+        raise SystemExit(f"Pattern not found in {path}")
+    path.write_text(data.replace(old, new, 1), encoding="utf-8")
+
+# --- Patch sphinx/directives/other.py ---
+other = Path("sphinx/directives/other.py")
+old_block = """                # absolutize filenames
+                docname = docname_join(self.env.docname, docname)
+                if url_re.match(ref) or ref == 'self':
+                    toctree['entries'].append((title, ref))
+                elif docname not in self.env.found_docs:
+"""
+new_block = """                # allow linking to built-in "virtual" pages (generated by builders)
+                # via the conventional names users often put into toctrees:
+                # genindex, modindex, search (and also py-modindex).
+                if docname in {'genindex', 'modindex', 'search', 'py-modindex'}:
+                    std = self.env.get_domain('std')
+                    if docname == 'py-modindex':
+                        # take the default title from the 'modindex' label, if available
+                        _doc, _id, default_title = std.labels.get('modindex', (docname, '', docname))
+                        if title is None:
+                            title = default_title or docname
+                        toctree['entries'].append((title, docname))
+                    else:
+                        target_doc, _id, default_title = std.labels.get(docname, (docname, '', docname))
+                        if title is None:
+                            title = default_title or docname
+                        toctree['entries'].append((title, target_doc))
+                    continue
+
+                # absolutize filenames
+                docname = docname_join(self.env.docname, docname)
+                if url_re.match(ref) or ref == 'self':
+                    toctree['entries'].append((title, ref))
+                elif docname not in self.env.found_docs:
+"""
+patch_file(other, old_block, new_block)
+
+# --- Patch sphinx/environment/adapters/toctree.py ---
+toctree = Path("sphinx/environment/adapters/toctree.py")
+old_block = """                    elif ref == 'self':
+                        # 'self' refers to the document from which this
+                        # toctree originates
+                        ref = toctreenode['parent']
+                        if not title:
+                            title = clean_astext(self.env.titles[ref])
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=ref,
+                                                    anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    else:
+"""
+new_block = """                    elif ref == 'self':
+                        # 'self' refers to the document from which this
+                        # toctree originates
+                        ref = toctreenode['parent']
+                        if not title:
+                            title = clean_astext(self.env.titles[ref])
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=ref,
+                                                    anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    elif ref in {'genindex', 'modindex', 'search', 'py-modindex'}:
+                        # Built-in pages (and some domain indices) are generated by builders
+                        # and therefore don't exist in env.tocs/env.found_docs.
+                        std = self.env.get_domain('std')
+                        if ref in {'genindex', 'modindex', 'search'}:
+                            target_doc, _id, default_title = std.labels.get(ref, (ref, '', ref))
+                            ref = target_doc
+                            if not title:
+                                title = default_title or ref
+                        elif ref == 'py-modindex' and not title:
+                            _doc, _id, default_title = std.labels.get('modindex', (ref, '', ref))
+                            title = default_title or ref
+
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=ref,
+                                                    anchorname='',
+                                                    *[nodes.Text(title or ref)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    else:
+"""
+patch_file(toctree, old_block, new_block)
+
+print("Patched:", other, "and", toctree)
+PY
+```
+
+THOUGHT: Now I need to reproduce the original warning and verify the fix removes it and produces a working toctree link. I’ll create a minimal Sphinx project in a temporary directory using the local Sphinx sources (so it imports the modified code), with an index.rst containing a toctree referencing genindex/modindex/search, then build HTML and check for warnings in the output.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, sys, tempfile, textwrap, subprocess
+from pathlib import Path
+
+repo = Path("/testbed")
+tmp = Path(tempfile.mkdtemp(prefix="sphinx_toctree_builtin_"))
+src = tmp / "src"
+out = tmp / "out"
+doctree = tmp / "doctree"
+src.mkdir()
+
+(src / "conf.py").write_text(textwrap.dedent("""\
+project = 'X'
+extensions = []
+master_doc = 'index'
+html_theme = 'basic'
+exclude_patterns = []
+"""), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent("""\
+Welcome
+=======
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Indices and tables
+
+   genindex
+   modindex
+   search
+"""), encoding="utf-8")
+
+env = os.environ.copy()
+env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH","")
+cmd = [sys.executable, "-m", "sphinx", "-W", "-b", "html", str(src), str(out), "-d", str(doctree), "-q"]
+p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+print("returncode:", p.returncode)
+print("stdout:", p.stdout.strip())
+print("stderr:", p.stderr.strip())
+print("tmp:", tmp)
+PY
+```
+
+THOUGHT: The minimal build succeeded with `-W`, so warnings are gone. Next I should inspect the actual source changes to ensure they’re correct, readable, and won’t introduce syntax errors or style issues. I’ll show the git diff for the modified files.
+
+```bash
+cd /testbed && git diff -- sphinx/directives/other.py sphinx/environment/adapters/toctree.py
+```
+
+THOUGHT: The fix works, but it could incorrectly treat real documents named `search`, `genindex`, etc. as “virtual” pages. To make it safer and more consistent with the existing validation logic, I’ll refine the special-casing so it only kicks in when those names are *not* present as real source documents/TOCs (i.e., not in `env.found_docs` for the directive and not in `env.tocs` for the resolver). Then I’ll rerun the same minimal `-W` Sphinx build to confirm no warnings.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+import os, sys, tempfile, textwrap, subprocess
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    data = path.read_text(encoding="utf-8")
+    if old not in data:
+        raise SystemExit(f"Pattern not found in {path}")
+    path.write_text(data.replace(old, new, 1), encoding="utf-8")
+
+# Make special-casing conditional in directive
+p = Path("sphinx/directives/other.py")
+replace_once(
+    p,
+    "if docname in {'genindex', 'modindex', 'search', 'py-modindex'}:\n",
+    "if docname in {'genindex', 'modindex', 'search', 'py-modindex'} and docname not in self.env.found_docs:\n",
+)
+
+# Make special-casing conditional in toctree resolver
+p = Path("sphinx/environment/adapters/toctree.py")
+replace_once(
+    p,
+    "elif ref in {'genindex', 'modindex', 'search', 'py-modindex'}:\n",
+    "elif ref in {'genindex', 'modindex', 'search', 'py-modindex'} and ref not in self.env.tocs:\n",
+)
+
+# Reproduce quick build with -W again (using local code via PYTHONPATH)
+repo = Path("/testbed")
+tmp = Path(tempfile.mkdtemp(prefix="sphinx_toctree_builtin_"))
+src = tmp / "src"
+out = tmp / "out"
+doctree = tmp / "doctree"
+src.mkdir()
+
+(src / "conf.py").write_text(textwrap.dedent("""\
+project = 'X'
+extensions = []
+master_doc = 'index'
+html_theme = 'basic'
+exclude_patterns = []
+"""), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent("""\
+Welcome
+=======
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Indices and tables
+
+   genindex
+   modindex
+   search
+"""), encoding="utf-8")
+
+env = os.environ.copy()
+env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
+cmd = [sys.executable, "-m", "sphinx", "-W", "-b", "html", str(src), str(out), "-d", str(doctree), "-q"]
+p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+print("returncode:", p.returncode)
+print("stdout:", p.stdout.strip())
+print("stderr:", p.stderr.strip())
+PY
+```
+
+THOUGHT: With the refinement, the behavior remains correct and avoids clobbering real documents named like the built-ins. Now I’ll review the diff again to ensure it reflects the refined conditional checks and then stage changes for submission.
+
+```bash
+cd /testbed && git diff -- sphinx/directives/other.py sphinx/environment/adapters/toctree.py
+```
+
+THOUGHT: The diff looks correct and limited to source files. Per instructions, I’ll now stage all changes and show the cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

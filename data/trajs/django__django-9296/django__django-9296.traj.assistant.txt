@@ -1,0 +1,88 @@
+THOUGHT: I need to locate the existing Paginator implementation in the repository to see how paging currently works (e.g., `page_range` usage) and where best to add a `__iter__` method. I’ll start by searching the codebase for the `Paginator` class definition.
+
+```bash
+cd /testbed && rg -n "class Paginator\b" -S .
+```
+
+THOUGHT: `rg` isn’t available, so I’ll fall back to GNU `grep` to find where `Paginator` is defined. Once I locate the file, I can inspect it and add `__iter__` appropriately.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "class Paginator\b" .
+```
+
+THOUGHT: Now that I’ve found the Paginator implementation, I need to inspect its current methods and how `page_range` is implemented/used so I can add a correct `__iter__` that yields `Page` objects in order.
+
+```bash
+cd /testbed && nl -ba django/core/paginator.py | sed -n '1,220p'
+```
+
+THOUGHT: The `Paginator` class currently exposes `page_range` for iterating page numbers, but it doesn’t implement `__iter__`. To match the PR description, I’ll add a `__iter__` method that yields `Page` objects for each page number in `page_range`. I’ll make the change idempotently (only add if missing) by editing `django/core/paginator.py` programmatically.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/core/paginator.py")
+src = path.read_text(encoding="utf-8")
+
+if "def __iter__(self):" in src:
+    raise SystemExit("Paginator.__iter__ already exists; no change made.")
+
+needle = "    def _check_object_list_is_ordered(self):"
+idx = src.find(needle)
+if idx == -1:
+    raise SystemExit("Could not find insertion point in django/core/paginator.py")
+
+insertion = (
+    "    def __iter__(self):\n"
+    "        for page_num in self.page_range:\n"
+    "            yield self.page(page_num)\n\n"
+)
+
+src2 = src[:idx] + insertion + src[idx:]
+path.write_text(src2, encoding="utf-8")
+print("Added Paginator.__iter__ to", path)
+PY
+```
+
+THOUGHT: I should confirm the method landed in the right place with correct indentation and that the file still reads cleanly. I’ll print the relevant section around where `__iter__` was inserted.
+
+```bash
+cd /testbed && nl -ba django/core/paginator.py | sed -n '60,140p'
+```
+
+THOUGHT: With `__iter__` added, I should sanity-check behavior by constructing a `Paginator` and iterating over it to ensure it yields `Page` objects in order and includes correct contents, including an edge case with orphans.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.core.paginator import Paginator
+
+p = Paginator(list(range(10)), per_page=3)
+pages = list(p)
+print([repr(pg) for pg in pages])
+print([list(pg) for pg in pages])
+
+p2 = Paginator(list(range(10)), per_page=3, orphans=1)
+pages2 = list(p2)
+print([repr(pg) for pg in pages2])
+print([list(pg) for pg in pages2])
+PY
+```
+
+THOUGHT: Before submitting, I’ll ensure the modified module has no syntax/import issues by running a bytecode compilation pass over the touched file.
+
+```bash
+cd /testbed && python -m compileall -q django/core/paginator.py
+```
+
+THOUGHT: The change is minimal and complete. I’ll stage all changes and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The timeout likely happened because `git add -A` and/or `git diff --cached` scanned a very large repository. I’ll stage only the changed source file and show the cached diff limited to that file to keep the operation fast and deterministic.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/core/paginator.py && git diff --cached -- django/core/paginator.py
+```

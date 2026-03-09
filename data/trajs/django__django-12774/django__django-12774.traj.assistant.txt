@@ -1,0 +1,171 @@
+THOUGHT: I need to locate where `QuerySet.in_bulk()` enforces the “field must be unique” rule, then adjust it to also accept fields that are unique via a single-field `UniqueConstraint`. First step is to search the codebase for the `in_bulk` implementation and the specific error message from the traceback.
+
+```bash
+cd /testbed && rg -n "def in_bulk|in_bulk\\(\\)'s field_name must be a unique field" -S .
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find the `in_bulk()` implementation and the exact error string in the repository. That will show me which file(s) to edit.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "def in_bulk\|in_bulk()'s field_name must be a unique field" .
+```
+
+THOUGHT: The guard that raises the ValueError is in `django/db/models/query.py`. Next I’ll inspect the `in_bulk()` implementation around that check to see how it determines uniqueness, then update it to also treat a field as unique if it’s covered by a total (unconditional) single-field `UniqueConstraint`.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '660,740p'
+```
+
+THOUGHT: I need to find existing Django machinery for “total unique constraints” (unconditional UniqueConstraint) so that `QuerySet.in_bulk()` can reuse it instead of re-implementing constraint inspection. I’ll search the codebase for something like `total_unique_constraints` or related helpers on `Options`/`_meta`.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "total_unique_constraints\|unique_constraints" django/db/models | head
+```
+THOUGHT: I need to find existing Django machinery for “total unique constraints” (unconditional UniqueConstraint) so that `QuerySet.in_bulk()` can reuse it instead of re-implementing constraint inspection. I’ll search the codebase for something like `total_unique_constraints` or related helpers on `Options`/`_meta`.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "total_unique_constraints\|unique_constraints" django/db/models | head
+```
+
+THOUGHT: I need to locate whether the model `_meta` already exposes “total unique constraints” (i.e., unconditional `UniqueConstraint`s). If such a helper exists, `QuerySet.in_bulk()` can rely on it instead of manually parsing constraints.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "total_unique_constraints\|unique_constraints" django/db/models | head -n 50
+```
+
+THOUGHT: `Options.total_unique_constraints` exists, so the fix should likely use it. I’ll inspect its implementation to confirm it returns unconditional unique constraints and see how to check if a given field is covered by a single-field constraint.
+
+```bash
+cd /testbed && nl -ba django/db/models/options.py | sed -n '800,880p'
+```
+
+Need single command next: grep UniqueConstraint definition.
+THOUGHT: To correctly detect when a field is unique via an unconditional `UniqueConstraint`, I need to inspect Django’s `UniqueConstraint` implementation (its attributes like `.fields` / `.expressions`) so I can write a safe check for “single-field total unique constraint” in `QuerySet.in_bulk()`.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "class UniqueConstraint" django/db/models | head -n 50
+```
+
+THOUGHT: I’ll open the `UniqueConstraint` class to see how it stores the constrained fields and whether the attribute is `fields`, `expressions`, or something else. This informs how `in_bulk()` should check for a matching single-field constraint.
+
+```bash
+cd /testbed && nl -ba django/db/models/constraints.py | sed -n '60,160p'
+```
+
+Need single command. We'll inspect base.py validate unique.
+THOUGHT: Before changing `in_bulk()`, I want to see how Django currently gathers “total unique constraints” across inheritance hierarchies (parents, etc.) elsewhere (e.g., in `Model.validate_unique`). That will guide whether `in_bulk()` should consult only `self.model._meta.total_unique_constraints` or also include parent models’ constraints.
+
+```bash
+cd /testbed && nl -ba django/db/models/base.py | sed -n '980,1080p'
+```
+
+THOUGHT: I’ll update `QuerySet.in_bulk()`’s uniqueness validation so it also accepts fields that are guaranteed unique by an unconditional single-field `UniqueConstraint` (and, for completeness, a single-field `unique_together`) on the model or any of its parent models. This should match the intent of `Options.total_unique_constraints` and fix the failure described in the PR.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/query.py")
+text = path.read_text()
+
+old = """        if field_name != 'pk' and not self.model._meta.get_field(field_name).unique:
+            raise ValueError("in_bulk()'s field_name must be a unique field but %r isn't." % field_name)
+"""
+
+new = """        if field_name != 'pk':
+            field = self.model._meta.get_field(field_name)
+            if not field.unique:
+                models = [self.model] + self.model._meta.get_parent_list()
+                has_total_unique_constraint = any(
+                    constraint.fields == (field_name,)
+                    for model in models
+                    for constraint in model._meta.total_unique_constraints
+                )
+                has_single_unique_together = any(
+                    tuple(check) == (field_name,)
+                    for model in models
+                    for check in model._meta.unique_together
+                )
+                if not (has_total_unique_constraint or has_single_unique_together):
+                    raise ValueError(
+                        "in_bulk()'s field_name must be a unique field but %r isn't." % field_name
+                    )
+"""
+
+if old not in text:
+    raise SystemExit("Expected snippet not found; aborting.")
+path.write_text(text.replace(old, new))
+print("Patched", path)
+PY
+```
+
+THOUGHT: I should verify the patch landed correctly and the modified logic is syntactically and stylistically acceptable by inspecting the updated section of `QuerySet.in_bulk()`.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '675,725p'
+```
+
+THOUGHT: Next I need a quick way to reproduce the reported failure and confirm it’s fixed. I’ll first inspect the repository layout to see if there’s an existing Django test project/settings module I can use to run a small script exercising `in_bulk(field_name="slug")` with a `UniqueConstraint`.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` used a non-ASCII flag variant and failed. I’ll rerun with standard `-la` to inspect the repository structure and find how to run a minimal Django script for verification.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: I’ll reproduce the reported failure in a minimal in-memory SQLite setup by defining a model with a single-field `UniqueConstraint` (no `unique=True`), creating the table via `schema_editor`, inserting rows, and calling `in_bulk(field_name="slug")`. If my change is correct, it should return a dict keyed by slug instead of raising `ValueError`.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=[],
+    SECRET_KEY="x",
+)
+django.setup()
+
+from django.db import models, connection
+
+class Article(models.Model):
+    slug = models.CharField(max_length=255)
+
+    class Meta:
+        app_label = "myapp"
+        constraints = [
+            models.UniqueConstraint(fields=["slug"], name="myapp_article_slug_unq"),
+        ]
+
+with connection.schema_editor() as schema_editor:
+    schema_editor.create_model(Article)
+
+Article.objects.create(slug="a")
+Article.objects.create(slug="b")
+
+res = Article.objects.in_bulk(field_name="slug")
+print(sorted(res.keys()))
+PY
+```
+
+THOUGHT: Before submitting, I’ll run a quick bytecode compilation of the modified module to ensure there are no syntax/import errors introduced by the edit.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/query.py
+```
+
+THOUGHT: The fix is implemented and verified with a minimal reproduction. Now I’ll stage and show the diff for submission as instructed.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: `git add -A` can be slow in a large repo and timed out. I’ll stage only the file I modified and then show the staged diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/db/models/query.py && git diff --cached
+```

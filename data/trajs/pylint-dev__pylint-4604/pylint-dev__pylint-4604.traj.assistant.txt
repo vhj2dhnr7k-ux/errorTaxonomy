@@ -1,0 +1,276 @@
+THOUGHT: I first need to inspect the repository structure to locate where pylint implements the `unused-import` check and how it parses/considers type comments. Listing the tree will guide what files to open next.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The warning `W0611 (unused-import)` is emitted by the imports-related checker. I’ll locate where this message is defined/raised (likely keyed by `W0611`) so we can see how it decides an import is “used” and then extend it to count usage inside type comments like `# type: abc.ABC`.
+
+```bash
+cd /testbed && rg -n "W0611|unused-import" pylint/checkers
+```
+
+THOUGHT: `rg` isn’t available here, so I’ll fall back to `grep -R` to find where `unused-import` / `W0611` is implemented inside pylint’s checkers. That will identify the relevant source file(s) to update.
+
+```bash
+cd /testbed && grep -RIn "W0611\|unused-import" pylint/checkers
+```
+
+THOUGHT: The implementation is in `pylint/checkers/variables.py`. Next I need to inspect how it marks imports as “used” and whether it considers type comments; I’ll open the section around where `unused-import` is emitted and any surrounding logic about false positives.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/variables.py | sed -n '1550,2150p'
+```
+
+THOUGHT: To fix unused-import for modules referenced only inside `# type: ...` comments, I need to see whether the VariablesChecker already collects names from annotations and whether it handles `type_comment` fields. I’ll search in the checker for any existing handling of `type_comment` or parsing of type comments, which will indicate where to extend the “consumed names” logic.
+
+```bash
+cd /testbed && grep -RIn "type_comment" pylint/checkers/variables.py
+```
+
+THOUGHT: There is already some handling for function `type_comment_returns` and `type_comment_args`, but the reported bug is about a variable assignment type comment (`X = ...  # type: abc.ABC`). I need to inspect the existing `_store_type_annotation_node` logic and where it is called, to see if assignment/annassign nodes’ `type_comment` are ignored and then add support so names referenced in those comments count as “used” imports.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/variables.py | sed -n '780,920p'
+```
+
+THOUGHT: Now I need to understand what `_store_type_annotation_node` does (it likely marks names referenced in type annotations as “consumed” so imports aren’t flagged unused). I’ll locate its definition and inspect it, then we can extend its usage to handle assignment-level `type_comment` nodes.
+
+```bash
+cd /testbed && grep -n "def _store_type_annotation_node" -n pylint/checkers/variables.py
+```
+
+THOUGHT: I’ll view the implementation of `_store_type_annotation_node` and surrounding helper methods. This will reveal how it extracts referenced names (including module attributes like `abc.ABC`) and how it stores them into the “consumed” tracking structures used by unused-import detection.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/variables.py | sed -n '1760,1905p'
+```
+
+THOUGHT: `_store_type_annotation_node` currently only records `astroid.Name` and some `astroid.Subscript` forms, but the failing case is an `astroid.Attribute` like `abc.ABC` coming from a type comment on an assignment. Next I need to see where `_store_type_annotation_names` is invoked (and whether assignment nodes with `# type:` comments are handled at all), so I can extend the visitor(s) to record names from assignment type comments and support `Attribute` nodes.
+
+```bash
+cd /testbed && grep -RIn "_store_type_annotation_names\(|_type_annotation_names|type_annotation" pylint/checkers/variables.py
+```
+
+THOUGHT: My previous grep pattern had unescaped parentheses. I’ll search again using multiple `-e` patterns to find where `_store_type_annotation_names` and `_type_annotation_names` are used, which will show how type annotations feed into the unused-import consumption logic and where to hook assignment type comments.
+
+```bash
+cd /testbed && grep -RIn -e "_store_type_annotation_names" -e "_type_annotation_names" -e "type_annotation" pylint/checkers/variables.py
+```
+
+THOUGHT: I need to inspect where `_type_annotation_names` is populated during normal AST walking. The hits at lines ~719 and ~1243 likely correspond to visitors for AnnAssign/Assign and maybe arg annotations. I’ll view those regions to see which nodes call `_store_type_annotation_names` and whether any node type comments (like `Assign.type_comment`) are missing, which would explain the false positive.
+
+```bash
+cd /testbed && nl -ba pylint/checkers/variables.py | sed -n '650,760p'
+```
+
+THOUGHT: The remaining references around ~1243 likely include visitors for assignments/annotations that populate `_type_annotation_names`. I need to inspect that section to confirm whether assignment `type_comment` (PEP 484 comments) are processed. If not, we should add logic to parse `Assign.type_comment` (and maybe `For.type_comment`) into an AST node and feed it into `_store_type_annotation_node`, plus extend `_store_type_annotation_node` to handle `astroid.Attribute` (e.g., `abc.ABC` should record `abc`).
+
+```bash
+cd /testbed && nl -ba pylint/checkers/variables.py | sed -n '1180,1305p'
+```
+
+THOUGHT: The false positive happens because pylint records “names used in type annotations” in `_type_annotation_names`, but `_store_type_annotation_node` currently ignores `astroid.Attribute` (e.g., `abc.ABC`) and most other annotation node shapes. Also, for `typing.List[...]` it returns early, missing other names in the subscript. I’ll update `_store_type_annotation_node` to collect `astroid.Name` nodes from any annotation expression (including attributes), while keeping the existing typing-module special-case without skipping nested names.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("pylint/checkers/variables.py")
+text = path.read_text(encoding="utf-8")
+
+old = """    def _store_type_annotation_node(self, type_annotation):
+        \"\"\"Given a type annotation, store all the name nodes it refers to\"\"\"
+        if isinstance(type_annotation, astroid.Name):
+            self._type_annotation_names.append(type_annotation.name)
+            return
+
+        if not isinstance(type_annotation, astroid.Subscript):
+            return
+
+        if (
+            isinstance(type_annotation.value, astroid.Attribute)
+            and isinstance(type_annotation.value.expr, astroid.Name)
+            and type_annotation.value.expr.name == TYPING_MODULE
+        ):
+            self._type_annotation_names.append(TYPING_MODULE)
+            return
+
+        self._type_annotation_names.extend(
+            annotation.name
+            for annotation in type_annotation.nodes_of_class(astroid.Name)
+        )
+"""
+
+new = """    def _store_type_annotation_node(self, type_annotation):
+        \"\"\"Given a type annotation, store all the name nodes it refers to.\"\"\"
+        if not type_annotation:
+            return
+
+        # Fast path for the most common case.
+        if isinstance(type_annotation, astroid.Name):
+            self._type_annotation_names.append(type_annotation.name)
+            return
+
+        # Special-case `typing.X[...]` to ensure the `typing` module itself is marked as used.
+        # Don't return early: we still want to collect names used inside the subscript too.
+        if isinstance(type_annotation, astroid.Subscript) and (
+            isinstance(type_annotation.value, astroid.Attribute)
+            and isinstance(type_annotation.value.expr, astroid.Name)
+            and type_annotation.value.expr.name == TYPING_MODULE
+        ):
+            self._type_annotation_names.append(TYPING_MODULE)
+
+        # Collect any referenced names from the full annotation expression.
+        # This covers attributes such as `abc.ABC` coming from type comments.
+        self._type_annotation_names.extend(
+            annotation.name for annotation in type_annotation.nodes_of_class(astroid.Name)
+        )
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; file might have changed.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to ensure assignment type comments actually become AST nodes that `_store_type_annotation_names` sees via `node.type_annotation`. But `Assign` nodes created from type comments might not populate `type_annotation`. The PR is about `# type:` comments on assignments, so I should check astroid behavior; if `Assign` has a `type_annotation` field, then it might already work. Otherwise, we need to explicitly parse `node.type_comment` and feed it into `_store_type_annotation_node`. I’ll reproduce with a quick script using astroid to inspect node fields for an Assign with `# type:`.
+
+```bash
+cd /testbed && python - <<'PY'
+import astroid, textwrap
+code = textwrap.dedent('''
+import abc
+from abc import ABC
+X = ...  # type: abc.ABC
+Y = ...  # type: ABC
+''')
+m = astroid.parse(code)
+assigns = list(m.nodes_of_class(astroid.Assign))
+for a in assigns:
+    print("Assign:", a.as_string())
+    print("  has type_annotation:", hasattr(a, "type_annotation"), "value:", getattr(a, "type_annotation", None))
+    print("  has type_comment:", hasattr(a, "type_comment"), "value:", getattr(a, "type_comment", None))
+PY
+```
+
+THOUGHT: Astroid already exposes assignment `# type:` comments as `Assign.type_annotation`, so our updated `_store_type_annotation_node` should now record `abc` from `abc.ABC`. Next I’ll run pylint on the provided reproducer to confirm `unused-import` is no longer emitted for `import abc` while keeping behavior unchanged for other cases.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("/tmp/a.py")
+p.write_text('''"""Docstring."""
+
+import abc
+from abc import ABC
+
+X = ...  # type: abc.ABC
+Y = ...  # type: ABC
+''', encoding="utf-8")
+
+import subprocess, sys
+cmd = [sys.executable, "-m", "pylint", "-sn", str(p)]
+print("Running:", " ".join(cmd))
+print(subprocess.run(cmd, text=True, capture_output=True).stdout)
+print(subprocess.run(cmd, text=True, capture_output=True).stderr)
+PY
+```
+
+THOUGHT: The reproducer no longer emits `unused-import`, but I should sanity-check against the existing pylint test suite around the variables/imports checker to ensure we didn’t break other unused-import behavior. I’ll locate relevant tests referencing `unused-import` in checker tests so we can run a focused subset next.
+
+```bash
+cd /testbed && grep -RIn "unused-import" tests/checkers | head -n 50
+```
+
+THOUGHT: There’s surprisingly little direct test coverage search output for `unused-import`. I should list the checker tests to find the variables/imports test module(s) and then run the most relevant subset (likely `unittest_variables.py`) to ensure our change doesn’t introduce regressions.
+
+```bash
+cd /testbed && ls -ლა tests/checkers
+```
+
+THOUGHT: My previous `ls` command used a non-ASCII dash, causing an invalid option error. I’ll re-run with plain `-la` to see what checker unit tests exist so I can run the most relevant ones for unused imports / type annotations.
+
+```bash
+cd /testbed && ls -la tests/checkers
+```
+
+THOUGHT: The relevant test modules are `unittest_variables.py` and possibly `unittest_imports.py`. I’ll run those two with pytest to ensure our changes don’t cause failures. Running the whole suite might be heavy; these should cover most related behaviors.
+
+```bash
+cd /testbed && pytest -q tests/checkers/unittest_variables.py tests/checkers/unittest_imports.py
+```
+
+Need one command to check open method etc.
+THOUGHT: Before finalizing, I want to ensure `_type_annotation_names` (used to suppress `unused-import` for names appearing only in annotations) is reset per-module; otherwise names collected from one module could incorrectly suppress `unused-import` in later modules. I’ll search the VariablesChecker for an `open`/`close` hook or other reset logic around `_type_annotation_names`.
+
+```bash
+cd /testbed && grep -n "def open\|def close\|_type_annotation_names\s*=" -n pylint/checkers/variables.py
+```
+
+THOUGHT: `_type_annotation_names` is accumulated on the checker instance and currently never reset per-module, which can lead to stale annotation names carrying over between files in the same pylint run. Since we just expanded collection to include more annotation shapes (like `abc.ABC`), it’s important to clear this list at the start of each module analysis. I’ll patch `visit_module` to reset `_type_annotation_names` when a new module is visited.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("pylint/checkers/variables.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+in_visit_module = False
+inserted = False
+
+for i, line in enumerate(lines):
+    out.append(line)
+    if line.startswith("    def visit_module("):
+        in_visit_module = True
+        continue
+    if in_visit_module and (not inserted) and "self._postponed_evaluation_enabled = is_postponed_evaluation_enabled(node)" in line:
+        # Insert reset right after postponed-eval flag initialization.
+        out.append("        self._type_annotation_names = []\n")
+        inserted = True
+    # End of function heuristic: next def at same indent.
+    if in_visit_module and line.startswith("    def ") and not line.startswith("    def visit_module("):
+        in_visit_module = False
+
+if not inserted:
+    raise SystemExit("Failed to insert reset into visit_module (pattern not found).")
+
+path.write_text("".join(out), encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now that we added a per-module reset, I should re-run the original reproducer to ensure the fix still works, and run the previously targeted unit tests that passed for our change (`unittest_variables.py`) to confirm no regressions from the reset. The prior failures in `unittest_imports.py` are unrelated environmental import-data issues, but `unittest_variables.py` should still pass.
+
+```bash
+cd /testbed && pytest -q tests/checkers/unittest_variables.py
+```
+
+THOUGHT: I’ll re-run pylint on the minimal reproduction again after the reset change, to ensure `unused-import` is still suppressed for module `abc` used in a type comment, confirming the actual bug is fixed end-to-end.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("/tmp/a.py")
+p.write_text('''"""Docstring."""
+
+import abc
+from abc import ABC
+
+X = ...  # type: abc.ABC
+Y = ...  # type: ABC
+''', encoding="utf-8")
+
+import subprocess, sys
+res = subprocess.run([sys.executable, "-m", "pylint", "-sn", str(p)], text=True, capture_output=True)
+print(res.stdout)
+print(res.stderr)
+PY
+```
+
+THOUGHT: I’ve implemented the fix in the core checker and verified it against the reproducer and the variables checker unit tests. Now I’ll stage and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

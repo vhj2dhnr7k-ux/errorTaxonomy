@@ -1,0 +1,190 @@
+THOUGHT: I need to locate where the LaTeX output for inline code (Docutils `code` role with highlighting) is generated, and confirm how whitespace is being introduced. First step is to inspect the repository structure and identify relevant Sphinx LaTeX writer files.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: My previous `ls` flags were mistyped due to a non-ASCII character, causing the command to fail. I’ll rerun a standard directory listing to inspect the repo layout and then proceed to locate the LaTeX writer code.
+
+```bash
+ls -la
+```
+
+THOUGHT: The bug is about LaTeX output for inline code using syntax highlighting; the whitespace likely comes from how the LaTeX writer wraps Pygments output inside `\sphinxcode{\sphinxupquote{ ... }}` with newlines. I’ll search the Sphinx source for where `sphinxcode`/inline code role highlighting is emitted in LaTeX so we can adjust it to suppress leading/trailing spaces (likely by adding `%` to eat newlines).
+
+```bash
+rg -n "sphinxcode|sphinxupquote|visit_literal|literal_role|code role|PYG\{" -S sphinx/writers/latex
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to find where LaTeX inline code / `\sphinxcode` / `\sphinxupquote` is generated. This will identify the writer method to patch to avoid leading/trailing whitespace in the emitted TeX.
+
+```bash
+grep -RIn --line-number -E "sphinxcode|sphinxupquote|visit_literal|visit_inline|literal_role|PYG\\{" sphinx/writers/latex
+```
+
+THOUGHT: The LaTeX writer path I searched doesn’t exist as a directory; in this codebase it may be a single module (e.g., `sphinx/writers/latex.py`) or a different package path. I’ll list `sphinx/writers` to find the correct location for LaTeX writer code.
+
+```bash
+ls -la sphinx/writers
+```
+
+THOUGHT: The LaTeX writer is `sphinx/writers/latex.py`. Next I’ll search within that file for the code paths handling inline literals / `code` role and for emission of `\sphinxcode`/`\sphinxupquote`/Pygments macros, so we can pinpoint where extra whitespace/newlines are introduced.
+
+```bash
+grep -nE "sphinxcode|sphinxupquote|visit_literal|depart_literal|inline|code role|PYG\\{" -n sphinx/writers/latex.py
+```
+
+THOUGHT: The grep results show the exact methods that open `\sphinxcode{\sphinxupquote{` for inline nodes (`visit_desc_inline`, `visit_literal`, etc.). The whitespace issue likely comes from how highlighted inline code inserts newlines around the Pygments tokens; adding `%` after the opening brace (and before closing) would suppress TeX whitespace from line breaks. Next I’ll inspect the surrounding code in `visit_desc_inline`, `visit_literal`, and `depart_literal` to see how they currently append content and where to insert `%` safely.
+
+```bash
+nl -ba sphinx/writers/latex.py | sed -n '700,820p;1660,1765p'
+```
+
+THOUGHT: The whitespace appears only for *highlighted inline literals* (code role with a language): Pygments returns a `Verbatim` environment whose opening/closing are on separate lines, and after replacing `\begin{Verbatim}...` with `\sphinxcode{\sphinxupquote{`, the remaining newlines inside the macro argument turn into spaces in TeX. The fix should (1) make the replacement end with `%` so the following newline is ignored, and (2) strip away any remaining leading/trailing whitespace after removing `\end{Verbatim}` so there’s no newline just before the closing `}}`. Next I’ll patch `sphinx/writers/latex.py` in `visit_literal()` accordingly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/writers/latex.py")
+text = path.read_text(encoding="utf-8")
+
+old = r"""        hlcode = hlcode.replace(r'\begin{Verbatim}[commandchars=\\\{\}]',
+                                r'\sphinxcode{\sphinxupquote{')
+        # get consistent trailer
+        hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+        self.body.append(hlcode)
+        self.body.append('}}')
+        raise nodes.SkipNode
+"""
+
+new = r"""        hlcode = hlcode.replace(r'\begin{Verbatim}[commandchars=\\\{\}]',
+                                r'\sphinxcode{\sphinxupquote{%')
+        # remove Verbatim trailer and surrounding whitespace.
+        # Pygments emits newlines around the Verbatim body; if kept inside the
+        # \sphinxcode argument, LaTeX turns them into spaces in the PDF.
+        if hlcode.endswith(r'\end{Verbatim}\n'):
+            hlcode = hlcode[:-len(r'\end{Verbatim}\n')]
+        elif hlcode.endswith(r'\end{Verbatim}'):
+            hlcode = hlcode[:-len(r'\end{Verbatim}')]
+        hlcode = hlcode.strip()
+        self.body.append(hlcode)
+        self.body.append('}}')
+        raise nodes.SkipNode
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting patch.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: The current patch likely mishandles stripping `\end{Verbatim}` because it checks for the literal characters `\n` instead of an actual newline, so it may fail to remove the trailer robustly. I should adjust the logic to: (1) `rstrip()` to remove trailing whitespace, (2) remove the literal `\end{Verbatim}` if present at the end, and (3) remove only boundary newlines (not spaces) so we don’t accidentally delete meaningful leading/trailing spaces in inline code. This will also ensure no newline remains right after the opening `%` or just before the closing braces.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/writers/latex.py")
+s = path.read_text(encoding="utf-8")
+
+start = s.index("        hlcode = hlcode.replace(r'\\begin{Verbatim}[commandchars=\\\\\\{\\}]'")
+end = s.index("        raise nodes.SkipNode", start)
+block = s[start:end]
+
+new_block = """        hlcode = hlcode.replace(r'\\begin{Verbatim}[commandchars=\\\\\\{\\}]',
+                                r'\\sphinxcode{\\sphinxupquote{%')
+        # remove Verbatim trailer and surrounding newlines.
+        # Pygments emits newlines around the Verbatim body; if kept inside the
+        # \\sphinxcode argument, LaTeX turns them into spaces in the PDF.
+        hlcode = hlcode.rstrip()
+        if hlcode.endswith(r'\\end{Verbatim}'):
+            hlcode = hlcode[:-len(r'\\end{Verbatim}')]
+        hlcode = hlcode.lstrip('\\n').rstrip('\\n')
+        self.body.append(hlcode)
+        self.body.append('}}')
+"""
+
+s2 = s[:start] + new_block + s[end:]
+path.write_text(s2, encoding="utf-8")
+print("Updated block in", path)
+PY
+```
+
+THOUGHT: I’ve modified the LaTeX writer logic for highlighted inline literals; now I need to reproduce the original issue and confirm the generated `.tex` no longer contains leading/trailing whitespace inside `\sphinxcode{\sphinxupquote{...}}`. I’ll create a minimal Sphinx project in a temp directory, build LaTeX output, and grep the resulting `.tex` around the inline `\sphinxcode` snippet to verify the `%` and newline trimming behavior.
+
+```bash
+python - <<'PY'
+import os, tempfile, textwrap, subprocess, pathlib, re
+
+repo = pathlib.Path.cwd()
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="sphinx-latex-inline-code-"))
+src = tmp / "src"
+out = tmp / "out"
+src.mkdir()
+
+(src / "conf.py").write_text(textwrap.dedent("""
+project = "x"
+extensions = []
+master_doc = "index"
+""").lstrip(), encoding="utf-8")
+
+(src / "index.rst").write_text(textwrap.dedent(r"""
+.. role:: python(code)
+   :language: python
+   :class: highlight
+
+Inline :python:`def foo(1 + 2 + None + "abc"): pass` code block
+""").lstrip(), encoding="utf-8")
+
+env = os.environ.copy()
+env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH","")
+
+subprocess.check_call(
+    ["python", "-m", "sphinx", "-b", "latex", "-q", str(src), str(out)],
+    env=env,
+)
+
+tex_files = list(out.glob("*.tex"))
+assert tex_files, f"no tex produced in {out}"
+tex = tex_files[0].read_text(encoding="utf-8")
+
+# show the first sphinxcode occurrence containing PYG tokens
+m = re.search(r"\\sphinxcode\{\\sphinxupquote\{.*?\\PYG\{", tex, flags=re.S)
+if not m:
+    # fallback: show any sphinxcode occurrence
+    m = re.search(r"\\sphinxcode\{\\sphinxupquote\{.*?\}\}", tex, flags=re.S)
+
+start = max(0, m.start() - 80) if m else 0
+end = min(len(tex), (m.start() + 400) if m else 400)
+snippet = tex[start:end]
+
+print("TEX FILE:", tex_files[0])
+print("---- snippet ----")
+print(snippet)
+print("---- checks ----")
+print("has_open_percent:", r"\\sphinxcode{\\sphinxupquote{%" in tex)
+# crude check: no immediate whitespace after opening brace (newline -> space issue)
+print("open_followed_by_newline:", bool(re.search(r"\\sphinxupquote\{%[\r\n]+", tex)))
+print("close_preceded_by_newline:", bool(re.search(r"[\r\n]+\}\}", tex)))
+PY
+```
+
+THOUGHT: The generated `.tex` now shows `\sphinxupquote{%` before the highlighted tokens, which is the intended LaTeX idiom to prevent the newline from turning into a space. I should still ensure the modified writer file is syntactically valid and imports/compiles cleanly before finalizing. I’ll run `compileall` on the modified module.
+
+```bash
+python -m compileall -q sphinx/writers/latex.py
+```
+
+THOUGHT: Before submitting, I want to inspect the exact modified section in `sphinx/writers/latex.py` to ensure the replacement is correct (proper escaping, no accidental `\\n` literals, and logic matches the intended behavior). I’ll print a small window around `visit_literal()`.
+
+```bash
+nl -ba sphinx/writers/latex.py | sed -n '1685,1735p'
+```
+
+THOUGHT: The change in `sphinx/writers/latex.py` is localized to highlighted inline literals and addresses the whitespace by adding a `%` after the opening brace and trimming boundary newlines around the highlighted content. I’ll now stage all changes and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

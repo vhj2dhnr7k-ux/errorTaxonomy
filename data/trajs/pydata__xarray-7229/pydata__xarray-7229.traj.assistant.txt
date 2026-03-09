@@ -1,0 +1,483 @@
+THOUGHT: I need to inspect the repository structure in /testbed to locate the xarray source files involved in `xr.where` and attribute handling. I’ll start by listing the top-level contents.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find where `xr.where` is implemented and where attribute propagation/merging happens (especially with `keep_attrs=True`). I’ll search the codebase for the `where` definition and related keep_attrs handling.
+
+```bash
+cd /testbed && rg -n "def where\\b|xr\\.where\\b|keep_attrs\\s*=\\s*True|keep_attrs" xarray | head -n 200
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate the implementation of `where` and any `keep_attrs` logic in the xarray source tree.
+
+```bash
+cd /testbed && grep -RIn --line-number --binary-files=without-match "def where\|keep_attrs\|xr\.where" xarray | head -n 200
+```
+
+THOUGHT: The grep output shows `xarray/core/computation.py` defines the top-level `where()` and includes the suspicious change: when `keep_attrs is True` it sets a lambda returning `x.attrs`. I need to inspect that function to understand how attrs are being combined and why coordinate attrs get overwritten.
+
+```bash
+cd /testbed && nl -ba xarray/core/computation.py | sed -n '1750,1905p'
+```
+
+Need to follow instruction: only one command. We'll inspect apply_ufunc and merge_attrs definitions. We'll use sed with nl on relevant sections. Let's locate apply_ufunc in computation.py. Probably around line 900. We'll view around function definition and keep_attrs handling.
+THOUGHT: The bug likely comes from `xr.where` translating `keep_attrs=True` into a lambda that always returns `x.attrs`, which would be incorrectly applied to coordinate variables during `apply_ufunc`, overwriting their own attrs. To confirm, I need to inspect `apply_ufunc`’s `keep_attrs`/`combine_attrs` machinery and how it applies the callable across variables/coords. I’ll open the relevant section of `xarray/core/computation.py`.
+
+```bash
+cd /testbed && nl -ba xarray/core/computation.py | sed -n '820,1250p'
+```
+
+THOUGHT: `apply_ufunc` converts `keep_attrs=True` into `"override"` (unless `xr.where` passed a callable), then delegates to `apply_dataarray_vfunc`/`apply_dataset_vfunc`. The coordinate-attrs overwrite likely happens in these helpers when rebuilding the result and combining/overriding attrs for variables vs coordinates. I’ll locate and inspect `apply_dataarray_vfunc` (and nearby helpers) to see how attrs are assigned to coords.
+
+```bash
+cd /testbed && grep -n "def apply_dataarray_vfunc\|def apply_dataset_vfunc\|def apply_variable_ufunc" -n xarray/core/computation.py
+```
+
+THOUGHT: The issue should be visible in how `apply_dataarray_vfunc` rebuilds the result DataArray: it merges coordinates and then attaches attrs. If `keep_attrs` is a callable that blindly returns `x.attrs`, it may be applied to coordinate variables too, overwriting their existing attrs. I’ll inspect the implementation of `apply_dataarray_vfunc` (and the point where coord attrs are set/merged) to identify the exact overwrite path.
+
+```bash
+cd /testbed && nl -ba xarray/core/computation.py | sed -n '260,445p'
+```
+
+THOUGHT: The coordinate attributes are likely getting overwritten during `build_output_coords_and_indexes(..., combine_attrs=keep_attrs)` because `xr.where` turns `keep_attrs=True` into a callable that always returns `x.attrs`, and that callable is then used for merging coordinate attrs too. To confirm expected behavior and pick a fix, I need to inspect `merge_attrs` (and how `"override"` behaves) in the codebase.
+
+```bash
+cd /testbed && grep -RIn --line-number --binary-files=without-match "def merge_attrs" xarray/core | head -n 50
+```
+
+THOUGHT: I’ll inspect `merge_attrs` in `xarray/core/merge.py` to see how it handles callable `combine_attrs` and what `context` is passed. This will indicate how the callable from `xr.where` might inadvertently apply variable attrs to coordinate variables, and suggest a better callable (e.g., context-aware) or a different keep_attrs mode.
+
+```bash
+cd /testbed && nl -ba xarray/core/merge.py | sed -n '600,740p'
+```bash
+cd /testbed && nl -ba xarray/core/merge.py | sed -n '600,740p'
+```
+
+THOUGHT: `merge_attrs` supports a callable with a `context` argument, so the bug is likely that `xr.where(..., keep_attrs=True)` supplies a callable that ignores context and always returns `x.attrs`, which then gets used when merging *coordinate* variables too. To craft a proper fix, I need to inspect how coordinate merging passes `context` into `merge_attrs` (e.g., whether it includes the variable/coord name), so I can adjust `xr.where`’s callable to only override the main data variable attrs and preserve coordinate attrs.
+
+```bash
+cd /testbed && grep -RIn --line-number --binary-files=without-match "merge_coordinates_without_align\|context=context\|merge_attrs(.*context" xarray/core/merge.py xarray/core/computation.py | head -n 120
+```
+
+THOUGHT: To understand how coordinate attrs are merged (and what `context` is passed to `merge_attrs`), I need to inspect `merge_coordinates_without_align` in `xarray/core/merge.py`. This is called by `build_output_coords_and_indexes`, so it’s the likely place where the keep_attrs callable from `xr.where` ends up overriding coordinate variable attrs.
+
+```bash
+cd /testbed && nl -ba xarray/core/merge.py | sed -n '360,520p'
+```
+
+THOUGHT: `merge_coordinates_without_align` forwards `combine_attrs` into `merge_collected`, which likely calls `merge_attrs` with a `context` containing the variable/coord name. I need to inspect `merge_collected` to see what context is passed, so we can adjust `xr.where`’s `keep_attrs=True` callable to avoid overriding coordinate attrs.
+
+```bash
+cd /testbed && grep -n "def merge_collected" -n xarray/core/merge.py
+```
+
+THOUGHT: I’ll open the `merge_collected` implementation to see exactly how it combines variables and their attributes, especially what `context` is passed to `merge_attrs`. This will clarify how the lambda from `xr.where` ends up clobbering coordinate attrs.
+
+```bash
+cd /testbed && nl -ba xarray/core/merge.py | sed -n '208,360p'
+```
+
+THOUGHT: Before changing code, I want to reproduce the reported behavior in this checkout with a fully local, offline example (custom DataArray with coord attrs and variable attrs). This will confirm the bug and give a quick way to validate the fix.
+
+```bash
+cd /testbed && python - <<'PY'
+import xarray as xr
+import pandas as pd
+
+time = xr.DataArray(
+    pd.date_range("2000-01-01", periods=3),
+    dims="time",
+    attrs={"standard_name": "time", "long_name": "Time"},
+)
+da = xr.DataArray([1, 2, 3], dims="time", coords={"time": time}, name="air", attrs={"long_name": "AIR", "units": "K"})
+
+out = xr.where(True, da, da, keep_attrs=True)
+print("coord attrs:", out.time.attrs)
+print("data attrs:", out.attrs)
+PY
+```
+
+THOUGHT: To fix `xr.where(..., keep_attrs=True)` without clobbering coordinate attrs, I need to see exactly how `apply_variable_ufunc` applies `keep_attrs` to output Variables (data vars vs coord vars). Then we can decide whether to (a) avoid passing a callable through coordinate merging, or (b) post-set only the result’s data attrs. I’ll inspect `apply_variable_ufunc` next.
+
+```bash
+cd /testbed && nl -ba xarray/core/computation.py | sed -n '640,820p'
+```
+
+THOUGHT: The bug comes from `xr.where(..., keep_attrs=True)` converting `keep_attrs=True` into a callable that always returns `x.attrs`; that callable is then used when merging coordinate variables, overwriting their own attrs. Fix: avoid the callable; instead run `apply_ufunc` with normal `"override"` behavior (so coords keep their own attrs), and then explicitly copy attrs from `x` onto the *result object* (and onto any coords/variables that also exist on `x`). This preserves coordinate attrs while still ensuring the output’s main attrs come from `x` (even when `cond` is a DataArray/Dataset).
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import pathlib
+import re
+
+path = pathlib.Path("xarray/core/computation.py")
+txt = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"""def where\(cond, x, y, keep_attrs=None\):.*?
+    if keep_attrs is None:\n        keep_attrs = _get_keep_attrs\(default=False\)\n    if keep_attrs is True:\n        # keep the attributes of x, the second parameter, by default to\n        # be consistent with the `where` method of `DataArray` and `Dataset`\n        keep_attrs = lambda attrs, context: getattr\(x, "attrs", \{\}\)\n\n    # alignment for three arguments is complicated, so don't support it yet\n    return apply_ufunc\(\n        duck_array_ops\.where,\n        cond,\n        x,\n        y,\n        join="exact",\n        dataset_join="exact",\n        dask="allowed",\n        keep_attrs=keep_attrs,\n    \)\n""",
+    re.S | re.M,
+)
+
+replacement = r"""def where(cond, x, y, keep_attrs=None):
+    """Return elements from `x` or `y` depending on `cond`.
+
+    Performs xarray-like broadcasting across input arguments.
+
+    All dimension coordinates on `x` and `y`  must be aligned with each
+    other and with `cond`.
+
+    Parameters
+    ----------
+    cond : scalar, array, Variable, DataArray or Dataset
+        When True, return values from `x`, otherwise returns values from `y`.
+    x : scalar, array, Variable, DataArray or Dataset
+        values to choose from where `cond` is True
+    y : scalar, array, Variable, DataArray or Dataset
+        values to choose from where `cond` is False
+    keep_attrs : bool or str or callable, optional
+        How to treat attrs. If True, keep the attrs of `x`.
+
+    Returns
+    -------
+    Dataset, DataArray, Variable or array
+        In priority order: Dataset, DataArray, Variable or array, whichever
+        type appears as an input argument.
+
+    Examples
+    --------
+    >>> x = xr.DataArray(
+    ...     0.1 * np.arange(10),
+    ...     dims=["lat"],
+    ...     coords={"lat": np.arange(10)},
+    ...     name="sst",
+    ... )
+    >>> x
+    <xarray.DataArray 'sst' (lat: 10)>
+    array([0. , 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+    Coordinates:
+      * lat      (lat) int64 0 1 2 3 4 5 6 7 8 9
+
+    >>> xr.where(x < 0.5, x, x * 100)
+    <xarray.DataArray 'sst' (lat: 10)>
+    array([ 0. ,  0.1,  0.2,  0.3,  0.4, 50. , 60. , 70. , 80. , 90. ])
+    Coordinates:
+      * lat      (lat) int64 0 1 2 3 4 5 6 7 8 9
+
+    >>> y = xr.DataArray(
+    ...     0.1 * np.arange(9).reshape(3, 3),
+    ...     dims=["lat", "lon"],
+    ...     coords={"lat": np.arange(3), "lon": 10 + np.arange(3)},
+    ...     name="sst",
+    ... )
+    >>> y
+    <xarray.DataArray 'sst' (lat: 3, lon: 3)>
+    array([[0. , 0.1, 0.2],
+           [0.3, 0.4, 0.5],
+           [0.6, 0.7, 0.8]])
+    Coordinates:
+      * lat      (lat) int64 0 1 2
+      * lon      (lon) int64 10 11 12
+
+    >>> xr.where(y.lat < 1, y, -1)
+    <xarray.DataArray (lat: 3, lon: 3)>
+    array([[ 0. ,  0.1,  0.2],
+           [-1. , -1. , -1. ],
+           [-1. , -1. , -1. ]])
+    Coordinates:
+      * lat      (lat) int64 0 1 2
+      * lon      (lon) int64 10 11 12
+
+    >>> cond = xr.DataArray([True, False], dims=["x"])
+    >>> x = xr.DataArray([1, 2], dims=["y"])
+    >>> xr.where(cond, x, 0)
+    <xarray.DataArray (x: 2, y: 2)>
+    array([[1, 2],
+           [0, 0]])
+    Dimensions without coordinates: x, y
+
+    See Also
+    --------
+    numpy.where : corresponding numpy function
+    Dataset.where, DataArray.where :
+        equivalent methods
+    """
+    if keep_attrs is None:
+        keep_attrs = _get_keep_attrs(default=False)
+
+    # If keep_attrs=True, we want to keep attrs from `x` (the second argument),
+    # but we *don't* want to overwrite coordinate attrs with `x.attrs`.
+    # We therefore let apply_ufunc handle attrs normally ("override") and then
+    # explicitly copy attrs from `x` onto matching output variables/coords.
+    keep_x_attrs = keep_attrs is True
+    if keep_x_attrs:
+        keep_attrs = "override"
+
+    # alignment for three arguments is complicated, so don't support it yet
+    result = apply_ufunc(
+        duck_array_ops.where,
+        cond,
+        x,
+        y,
+        join="exact",
+        dataset_join="exact",
+        dask="allowed",
+        keep_attrs=keep_attrs,
+    )
+
+    if keep_x_attrs:
+        from .dataarray import DataArray
+        from .dataset import Dataset
+        from .variable import Variable
+
+        x_attrs = getattr(x, "attrs", None)
+        if x_attrs is not None and hasattr(result, "attrs"):
+            result.attrs = dict(x_attrs)
+
+        if isinstance(result, DataArray) and isinstance(x, DataArray):
+            for name in result.coords:
+                if name in x.coords:
+                    result.coords[name].attrs = dict(x.coords[name].attrs)
+        elif isinstance(result, Dataset) and isinstance(x, Dataset):
+            for name in result.variables:
+                if name in x.variables:
+                    result[name].attrs = dict(x.variables[name].attrs)
+        elif isinstance(result, Variable) and isinstance(x, Variable):
+            result.attrs = dict(x.attrs)
+
+    return result
+"""
+
+new_txt, n = pattern.subn(replacement, txt)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 block, replaced {n}")
+path.write_text(new_txt, encoding="utf-8")
+PY
+```
+
+THOUGHT: My previous automated edit failed due to Python string quoting around the docstring. I’ll instead patch only the small, exact code snippet inside `xarray/core/computation.py::where` that rewrites `keep_attrs=True` into a lambda and directly returns `apply_ufunc(...)`. The fix will: (1) avoid passing a callable into coord merging (so coordinate attrs aren’t overwritten), (2) run `apply_ufunc` with normal `"override"` behavior, and then (3) explicitly copy attrs from `x` back onto the result object (and its coords for DataArray, variables for Dataset) when `keep_attrs is True`.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import pathlib
+
+path = pathlib.Path("xarray/core/computation.py")
+txt = path.read_text(encoding="utf-8")
+
+old = """    if keep_attrs is None:
+        keep_attrs = _get_keep_attrs(default=False)
+    if keep_attrs is True:
+        # keep the attributes of x, the second parameter, by default to
+        # be consistent with the `where` method of `DataArray` and `Dataset`
+        keep_attrs = lambda attrs, context: getattr(x, "attrs", {})
+
+    # alignment for three arguments is complicated, so don't support it yet
+    return apply_ufunc(
+        duck_array_ops.where,
+        cond,
+        x,
+        y,
+        join="exact",
+        dataset_join="exact",
+        dask="allowed",
+        keep_attrs=keep_attrs,
+    )
+"""
+
+new = """    if keep_attrs is None:
+        keep_attrs = _get_keep_attrs(default=False)
+
+    # If keep_attrs=True, we want to keep attrs from `x` (the second argument),
+    # but we *don't* want to overwrite coordinate attrs with `x.attrs`.
+    # We therefore let apply_ufunc handle attrs normally ("override") and then
+    # explicitly copy attrs from `x` onto matching output variables/coords.
+    keep_x_attrs = keep_attrs is True
+    if keep_x_attrs:
+        keep_attrs = "override"
+
+    # alignment for three arguments is complicated, so don't support it yet
+    result = apply_ufunc(
+        duck_array_ops.where,
+        cond,
+        x,
+        y,
+        join="exact",
+        dataset_join="exact",
+        dask="allowed",
+        keep_attrs=keep_attrs,
+    )
+
+    if keep_x_attrs:
+        from .dataarray import DataArray
+        from .dataset import Dataset
+
+        x_attrs = getattr(x, "attrs", None)
+        if x_attrs is not None and hasattr(result, "attrs"):
+            result.attrs = dict(x_attrs)
+
+        if isinstance(result, DataArray) and isinstance(x, DataArray):
+            for name in result.coords:
+                if name in x.coords:
+                    result.coords[name].attrs = dict(x.coords[name].attrs)
+        elif isinstance(result, Dataset) and isinstance(x, Dataset):
+            for name in result.variables:
+                if name in x.variables:
+                    result[name].attrs = dict(x[name].attrs)
+
+    return result
+"""
+
+if old not in txt:
+    raise SystemExit("Did not find expected old snippet to replace; file may have changed.")
+
+path.write_text(txt.replace(old, new, 1), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now that the source change is applied, I should rerun the minimal reproduction to ensure coordinate attrs are preserved while data attrs remain from `x` when `keep_attrs=True`.
+
+```bash
+cd /testbed && python - <<'PY'
+import xarray as xr
+import pandas as pd
+
+time = xr.DataArray(
+    pd.date_range("2000-01-01", periods=3),
+    dims="time",
+    attrs={"standard_name": "time", "long_name": "Time"},
+)
+da = xr.DataArray([1, 2, 3], dims="time", coords={"time": time}, name="air", attrs={"long_name": "AIR", "units": "K"})
+
+out = xr.where(True, da, da, keep_attrs=True)
+print("coord attrs:", out.time.attrs)
+print("data attrs:", out.attrs)
+PY
+```
+
+THOUGHT: I should validate the fix beyond the simple DataArray case: (1) DataArray with coord attrs vs variable attrs (already OK), (2) Dataset input (global attrs and per-variable/coord attrs), and (3) ensure `keep_attrs=False` still drops attrs. I’ll run a small script covering these scenarios to confirm behavior without needing the online tutorial dataset.
+
+```bash
+cd /testbed && python - <<'PY'
+import xarray as xr
+import pandas as pd
+
+time = xr.DataArray(
+    pd.date_range("2000-01-01", periods=3),
+    dims="time",
+    attrs={"standard_name": "time", "long_name": "Time"},
+)
+
+da = xr.DataArray(
+    [1, 2, 3],
+    dims="time",
+    coords={"time": time},
+    name="air",
+    attrs={"long_name": "AIR", "units": "K"},
+)
+
+ds = xr.Dataset({"air": da})
+ds.attrs["title"] = "my dataset"
+
+out_da = xr.where(True, da, da, keep_attrs=True)
+print("DA keep_attrs=True coord attrs:", out_da.time.attrs)
+print("DA keep_attrs=True data attrs:", out_da.attrs)
+
+out_ds = xr.where(True, ds, ds, keep_attrs=True)
+print("DS keep_attrs=True global attrs:", out_ds.attrs)
+print("DS keep_attrs=True coord attrs:", out_ds["time"].attrs)
+print("DS keep_attrs=True var attrs:", out_ds["air"].attrs)
+
+out_drop = xr.where(True, da, da, keep_attrs=False)
+print("DA keep_attrs=False coord attrs:", out_drop.time.attrs)
+print("DA keep_attrs=False data attrs:", out_drop.attrs)
+PY
+```
+
+THOUGHT: The fix works in local reproductions; now I should inspect the actual source diff to ensure the change is correct, minimal, and only touches the intended non-test file (`xarray/core/computation.py`).
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The current fix handles DataArray and Dataset outputs, but `xr.where` can also be called with `Variable` inputs. In that case, `apply_ufunc(..., keep_attrs="override")` may incorrectly take attrs from `cond` (the first Variable argument) rather than from `x`. To keep behavior consistent (“keep attrs of x”) while still preserving coordinate attrs, I need to extend the post-processing block to also handle `Variable` results by copying `x.attrs` onto the output Variable.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import pathlib
+
+path = pathlib.Path("xarray/core/computation.py")
+txt = path.read_text(encoding="utf-8")
+
+needle = """    if keep_x_attrs:
+        from .dataarray import DataArray
+        from .dataset import Dataset
+"""
+
+if needle not in txt:
+    raise SystemExit("Expected block not found; aborting.")
+
+replacement = """    if keep_x_attrs:
+        from .dataarray import DataArray
+        from .dataset import Dataset
+        from .variable import Variable
+"""
+
+txt = txt.replace(needle, replacement, 1)
+
+# Insert Variable handling just before the DataArray/Dataset branching.
+needle2 = """        if isinstance(result, DataArray) and isinstance(x, DataArray):
+"""
+if needle2 not in txt:
+    raise SystemExit("Expected branching block not found; aborting.")
+
+insert = """        if isinstance(result, Variable) and isinstance(x, Variable):
+            result.attrs = dict(x.attrs)
+        elif isinstance(result, DataArray) and isinstance(x, DataArray):
+"""
+
+txt = txt.replace(needle2, insert, 1)
+
+path.write_text(txt, encoding="utf-8")
+PY
+```
+
+THOUGHT: I should now quickly verify the Variable case behaves correctly: when passing Variables and keep_attrs=True, output Variable attrs should come from `x` (not from `cond`), and keep_attrs=False should drop.
+
+```bash
+cd /testbed && python - <<'PY'
+import xarray as xr
+
+cond = xr.Variable(("x",), [True, False], attrs={"from": "cond"})
+x = xr.Variable(("x",), [1, 2], attrs={"from": "x"})
+y = xr.Variable(("x",), [3, 4], attrs={"from": "y"})
+
+out = xr.where(cond, x, y, keep_attrs=True)
+print("out attrs keep_attrs=True:", out.attrs)
+
+out2 = xr.where(cond, x, y, keep_attrs=False)
+print("out attrs keep_attrs=False:", out2.attrs)
+PY
+```
+
+THOUGHT: With the Variable case covered, I’ll check the diff again to ensure the change is still clean and only in the intended file.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: No tests can be edited, but before submitting I should ensure the file still parses and imports. A quick `python -c "import xarray"` sanity check is sufficient.
+
+```bash
+cd /testbed && python -c "import xarray as xr; import xarray.core.computation as c; print('import_ok')"
+```
+
+THOUGHT: The fix is implemented and verified with local reproductions for DataArray, Dataset, and Variable. I’m ready to stage and show the diff for submission as required.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

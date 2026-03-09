@@ -1,0 +1,75 @@
+diff --git a/django/core/handlers/base.py b/django/core/handlers/base.py
+index 169df6b3cf..2610484072 100644
+--- a/django/core/handlers/base.py
++++ b/django/core/handlers/base.py
+@@ -107,7 +107,10 @@ class BaseHandler:
+           - Asynchronous methods are left alone
+         """
+         if method_is_async is None:
+-            method_is_async = asyncio.iscoroutinefunction(method)
++            method_is_async = (
++                asyncio.iscoroutinefunction(method) or
++                asyncio.iscoroutinefunction(getattr(method, '__call__', None))
++            )
+         if debug and not name:
+             name = name or 'method %s()' % method.__qualname__
+         if is_async:
+diff --git a/django/core/handlers/exception.py b/django/core/handlers/exception.py
+index 98fb46083a..d2575f7754 100644
+--- a/django/core/handlers/exception.py
++++ b/django/core/handlers/exception.py
+@@ -31,7 +31,10 @@ def convert_exception_to_response(get_response):
+     no middleware leaks an exception and that the next middleware in the stack
+     can rely on getting a response instead of an exception.
+     """
+-    if asyncio.iscoroutinefunction(get_response):
++    if (
++        asyncio.iscoroutinefunction(get_response) or
++        asyncio.iscoroutinefunction(getattr(get_response, '__call__', None))
++    ):
+         @wraps(get_response)
+         async def inner(request):
+             try:
+diff --git a/django/utils/deprecation.py b/django/utils/deprecation.py
+index b2c681b33c..40a10f7082 100644
+--- a/django/utils/deprecation.py
++++ b/django/utils/deprecation.py
+@@ -102,14 +102,14 @@ class MiddlewareMixin:
+         If get_response is a coroutine function, turns us into async mode so
+         a thread is not consumed during a whole request.
+         """
+-        if asyncio.iscoroutinefunction(self.get_response):
++        if self._is_async_callable(self.get_response):
+             # Mark the class as async-capable, but do the actual switch
+             # inside __call__ to avoid swapping out dunder methods
+             self._is_coroutine = asyncio.coroutines._is_coroutine
+ 
+     def __call__(self, request):
+         # Exit out to async mode, if needed
+-        if asyncio.iscoroutinefunction(self.get_response):
++        if self._is_async_callable(self.get_response):
+             return self.__acall__(request)
+         response = None
+         if hasattr(self, 'process_request'):
+@@ -138,6 +138,21 @@ class MiddlewareMixin:
+             )(request, response)
+         return response
+ 
++    @staticmethod
++    def _is_async_callable(func):
++        """
++        Return True if func should be treated as async.
++
++        Django's middleware machinery may pass a callable returned by
++        sync_to_async() as get_response. Such callables can be awaitable without
++        being recognized by asyncio.iscoroutinefunction() (e.g. callable
++        instances with an async __call__()).
++        """
++        return (
++            asyncio.iscoroutinefunction(func) or
++            asyncio.iscoroutinefunction(getattr(func, '__call__', None))
++        )
++
+     def _get_response_none_deprecation(self, get_response):
+         if get_response is None:
+             warnings.warn(

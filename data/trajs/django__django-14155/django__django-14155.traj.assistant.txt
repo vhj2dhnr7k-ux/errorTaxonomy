@@ -1,0 +1,175 @@
+THOUGHT: I need to locate the implementation of `ResolverMatch` and its `__repr__`/`__init__` to understand how it currently formats the view function and why `functools.partial` looks unhelpful. First, I’ll search the codebase for `class ResolverMatch`.
+
+```bash
+cd /testbed && rg -n "class ResolverMatch\b|ResolverMatch\.__repr__|def __repr__\(" -S .
+```
+
+THOUGHT: `rg` isn’t available, so I’ll fall back to `grep -R` to find where `ResolverMatch` and its `__repr__` are defined. Once located, I can inspect how it represents the view and then adjust `__init__` to unwrap `functools.partial` as suggested.
+
+```bash
+cd /testbed && grep -RIn --line-number "class ResolverMatch\b\|ResolverMatch\.__repr__\|def __repr__" .
+```
+
+THOUGHT: The grep results show `ResolverMatch` in `django/urls/resolvers.py`. Next I need to inspect the `ResolverMatch` class, especially its `__init__` and `__repr__`, to see how it currently stores `func` and formats it. Then I can implement unwrapping of `functools.partial` in `__init__` as suggested.
+
+```bash
+cd /testbed && nl -ba django/urls/resolvers.py | sed -n '1,120p'
+```
+
+THOUGHT: `ResolverMatch` currently treats `functools.partial` as a class-based view (no `__name__`), so `_func_path` becomes `functools.partial` and the pre-bound args/kwargs are lost from the displayed `args`/`kwargs`. I’ll update `ResolverMatch.__init__()` to unwrap nested `functools.partial` objects, merging their bound positional/keyword arguments with the resolved URL args/kwargs using the same precedence rules as `partial` (inner < outer < call-time). This also ensures the underlying function is used for `_func_path` and calling the view still works. 
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/urls/resolvers.py")
+data = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+i = 0
+while i < len(data):
+    line = data[i]
+    out.append(line)
+    if line.startswith("class ResolverMatch:"):
+        # Find __init__ block start and inject right after signature line.
+        j = i + 1
+        while j < len(data) and "def __init__(" not in data[j]:
+            j += 1
+        # Copy lines up to and including def __init__ line already done via out; we need to insert after it when we reach it.
+    if line.lstrip().startswith("def __init__(self, func, args, kwargs"):
+        indent = line[: len(line) - len(line.lstrip())] + " " * 4
+        injection = [
+            f"{indent}# Unwrap functools.partial() so __repr__ shows the underlying view and\n",
+            f"{indent}# so any pre-bound arguments are included in args/kwargs.\n",
+            f"{indent}if isinstance(func, functools.partial):\n",
+            f"{indent}    partials = []\n",
+            f"{indent}    while isinstance(func, functools.partial):\n",
+            f"{indent}        partials.append(func)\n",
+            f"{indent}        func = func.func\n",
+            f"{indent}    args = tuple(args)\n",
+            f"{indent}    kwargs = dict(kwargs)\n",
+            f"{indent}    partial_args = ()\n",
+            f"{indent}    partial_kwargs = {}\n",
+            f"{indent}    # Merge from inner->outer so later partials override earlier ones.\n",
+            f"{indent}    for p in reversed(partials):\n",
+            f"{indent}        partial_args += p.args\n",
+            f"{indent}        if p.keywords:\n",
+            f"{indent}            partial_kwargs.update(p.keywords)\n",
+            f"{indent}    args = partial_args + args\n",
+            f"{indent}    if partial_kwargs:\n",
+            f"{indent}        kwargs = {{**partial_kwargs, **kwargs}}\n",
+        ]
+        out.extend(injection)
+    i += 1
+
+new_text = "".join(out)
+path.write_text(new_text, encoding="utf-8")
+PY
+```
+
+THOUGHT: The edit script failed due to f-string brace parsing; the file should be unchanged. I’ll rerun a safer script that injects the `functools.partial` unwrapping logic using plain string literals (no f-strings), inserting right after the `ResolverMatch.__init__` signature line.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/urls/resolvers.py")
+lines = path.read_text(encoding="utf-8").splitlines(True)
+
+out = []
+inserted = False
+
+for line in lines:
+    out.append(line)
+    if (not inserted) and line.lstrip().startswith("def __init__(self, func, args, kwargs"):
+        indent = line[: len(line) - len(line.lstrip())] + " " * 4
+        out.extend([
+            indent + "# Unwrap functools.partial() so __repr__ shows the underlying view and\n",
+            indent + "# so any pre-bound arguments are included in args/kwargs.\n",
+            indent + "if isinstance(func, functools.partial):\n",
+            indent + "    partials = []\n",
+            indent + "    while isinstance(func, functools.partial):\n",
+            indent + "        partials.append(func)\n",
+            indent + "        func = func.func\n",
+            indent + "    args = tuple(args)\n",
+            indent + "    kwargs = dict(kwargs)\n",
+            indent + "    partial_args = ()\n",
+            indent + "    partial_kwargs = {}\n",
+            indent + "    # Merge from inner->outer so later partials override earlier ones.\n",
+            indent + "    for p in reversed(partials):\n",
+            indent + "        partial_args += p.args\n",
+            indent + "        if p.keywords:\n",
+            indent + "            partial_kwargs.update(p.keywords)\n",
+            indent + "    args = partial_args + args\n",
+            indent + "    if partial_kwargs:\n",
+            indent + "        kwargs = {**partial_kwargs, **kwargs}\n",
+        ])
+        inserted = True
+
+path.write_text("".join(out), encoding="utf-8")
+print("Inserted:", inserted)
+PY
+```
+
+THOUGHT: Now that the unwrapping logic is inserted, I should inspect the modified section to ensure indentation and placement are correct and that `self.func`, `self.args`, and `self.kwargs` receive the updated values. I'll print the relevant lines of `django/urls/resolvers.py` around `ResolverMatch.__init__`.
+
+```bash
+cd /testbed && nl -ba django/urls/resolvers.py | sed -n '25,85p'
+```
+
+THOUGHT: I want to ensure this change won’t subtly break expectations about the type/contents of `ResolverMatch.args`/`kwargs`. I’ll inspect how `ResolverMatch` is constructed (where `args`/`kwargs` come from) and whether they’re typically tuples/dicts already, by searching for `return ResolverMatch(` call sites in `django/urls/resolvers.py`.
+
+```bash
+cd /testbed && grep -n "return ResolverMatch" -n django/urls/resolvers.py
+```
+
+THOUGHT: I’ll inspect the code around those call sites to confirm `args` and `kwargs` shapes (tuple/list/dict) and check whether adding pre-bound partial args/kwargs is consistent with how views are called later. This also helps ensure our merge order is correct.
+
+```bash
+cd /testbed && nl -ba django/urls/resolvers.py | sed -n '350,430p'
+```
+
+THOUGHT: There’s another `ResolverMatch` construction deeper in `URLResolver.resolve()`. I need to inspect that section to ensure `args`/`kwargs` passed there also fit our unwrapping/merging logic, and to confirm no other logic expects `self.func` to remain a `functools.partial`. Then I can write a small reproduction script to see the improved `__repr__`.
+
+```bash
+cd /testbed && nl -ba django/urls/resolvers.py | sed -n '545,640p'
+```
+
+THOUGHT: To confirm the fix matches the PR goal, I’ll run a small Python snippet that constructs `ResolverMatch` with a `functools.partial` (and nested partial) and prints `repr()` plus the stored `func/args/kwargs`. The expected outcome is that `func` in the repr shows the underlying callable path (not `functools.partial`) and that pre-bound partial args/kwargs are included in `args/kwargs`.
+
+```bash
+cd /testbed && python - <<'PY'
+import functools
+from django.urls.resolvers import ResolverMatch
+
+def view(request, x, y, *, a=None, b=None):
+    return (x, y, a, b)
+
+m1 = ResolverMatch(functools.partial(view, "X", a="A"), args=("Y",), kwargs={"b": "B"})
+print("m1:", repr(m1))
+print("m1.func:", m1.func)
+print("m1.args:", m1.args)
+print("m1.kwargs:", m1.kwargs)
+print("call:", m1.func(None, *m1.args, **m1.kwargs))
+
+p = functools.partial(view, "X", a="A")
+p2 = functools.partial(p, b="B")  # nested, outer overrides inner (if overlap)
+m2 = ResolverMatch(p2, args=("Y",), kwargs={})
+print("m2:", repr(m2))
+print("m2.args:", m2.args)
+print("m2.kwargs:", m2.kwargs)
+print("call:", m2.func(None, *m2.args, **m2.kwargs))
+PY
+```
+
+THOUGHT: The behavior now looks correct in a small reproduction. Before submitting, I should ensure the modified file has no syntax errors by compiling it. Then I can proceed to final submission with the git diff.
+
+```bash
+cd /testbed && python -m compileall -q django/urls/resolvers.py
+```
+
+THOUGHT: Now I’ll review the git diff to ensure only the intended non-test change is present and it’s clean. Then I’ll stage and provide the final diff as required by the submission command.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

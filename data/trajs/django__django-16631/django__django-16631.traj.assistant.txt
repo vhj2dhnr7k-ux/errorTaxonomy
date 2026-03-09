@@ -1,0 +1,416 @@
+THOUGHT: I need to locate where Django (or this project’s auth/session signing logic) handles SECRET_KEY_FALLBACKS and confirm whether session authentication hashes or session cookies ignore fallbacks. First step is to inspect the repository layout and find relevant modules (auth, signing, crypto, sessions).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: To understand why rotating SECRET_KEY logs users out, I need to find where SECRET_KEY_FALLBACKS is used (or not used) in the code. I’ll search the Django source for all references to SECRET_KEY_FALLBACKS to identify the signing/HMAC pathways that do or don’t consult fallbacks (likely crypto/signing/auth/session code paths).
+
+```bash
+cd /testbed && rg -n "SECRET_KEY_FALLBACKS" django | head -n 200
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate where SECRET_KEY_FALLBACKS is referenced in the Django source. That will show which components support key rotation and which might be missing (e.g., sessions/auth hash).
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='*.egg-info' --exclude-dir='__pycache__' "SECRET_KEY_FALLBACKS" django | head -n 200
+```
+
+THOUGHT: The report mentions AbstractBaseUser.get_session_auth_hash not passing a secret, so I need to inspect Django’s auth base user implementation to see how session auth hashes are generated and whether there’s already a fallback mechanism (or missing one). I’ll open the relevant source file around that method.
+
+```bash
+cd /testbed && python -c "import inspect, django, django.contrib.auth.base_user as bu; import os; print(os.path.relpath(inspect.getsourcefile(bu.AbstractBaseUser), '/testbed'));"
+```
+
+THOUGHT: Importing Django models requires configured settings, so instead I’ll directly inspect the source file on disk. I want to find AbstractBaseUser.get_session_auth_hash and see how it computes the hash (likely via salted_hmac) and whether it can/should incorporate SECRET_KEY_FALLBACKS for verification/rotation.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/base_user.py | sed -n '1,220p'
+```
+
+THOUGHT: Session invalidation is done by comparing a stored session auth hash against a freshly computed one; since that hash is derived from SECRET_KEY, rotating SECRET_KEY logs everyone out unless the comparison also accepts hashes computed using SECRET_KEY_FALLBACKS. I’ll search the codebase for any existing “fallback hash” APIs or the session verification logic that compares these hashes, so we can extend it to try fallbacks.
+
+```bash
+cd /testbed && grep -RIn "session_auth_.*fallback" django/contrib/auth | head -n 200
+```
+
+THOUGHT: There’s no obvious existing fallback helper, so next I need to find where get_session_auth_hash() is used during request authentication (likely in contrib.auth.middleware or backends) and where it compares the stored session value. Once found, we can adjust that check to accept a hash computed with any fallback secret, without changing the stored value until re-login.
+
+```bash
+cd /testbed && grep -RIn "get_session_auth_hash" django/contrib/auth | head -n 200
+```
+
+THOUGHT: The key logic is in django/contrib/auth/__init__.py around those lines, likely verifying the session-stored hash. I’ll open that section to see how it compares and where to hook in SECRET_KEY_FALLBACKS support.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/__init__.py | sed -n '1,280p'
+```
+
+THOUGHT: Before changing auth/session hash verification, I want to confirm how django.utils.crypto.salted_hmac accepts a secret (and whether it already supports fallbacks). I’ll inspect the implementation of salted_hmac in django/utils/crypto.py to ensure we can safely add an optional `secret` parameter to get_session_auth_hash and compute hashes for fallback keys.
+
+```bash
+cd /testbed && nl -ba django/utils/crypto.py | sed -n '1,220p'
+```
+
+THOUGHT: To implement consistent behavior, I should mirror how other security-sensitive tokens handle SECRET_KEY_FALLBACKS. Password reset tokens are explicitly mentioned and likely already support fallbacks, so I’ll inspect django/contrib/auth/tokens.py to copy the pattern (e.g., iterating over primary secret plus fallbacks during verification).
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/tokens.py | sed -n '1,220p'
+```
+
+THOUGHT: Implement SECRET_KEY_FALLBACKS support for session authentication hashes. Concretely: (1) update AbstractBaseUser.get_session_auth_hash() to accept an optional secret kwarg and pass it through to salted_hmac, enabling computation with fallback secrets; (2) update django.contrib.auth.get_user() session verification to accept hashes computed with any fallback secret and migrate the stored hash to the current secret when a fallback matches; (3) update django.contrib.auth.login() to avoid flushing a session solely because the stored hash was generated with a fallback secret, and to naturally migrate it to the current hash when logging in. I’ll apply these edits directly to the two source files.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+# --- Patch django/contrib/auth/base_user.py ---
+p = Path("django/contrib/auth/base_user.py")
+s = p.read_text(encoding="utf-8")
+
+old = """    def get_session_auth_hash(self):
+        \"""
+        Return an HMAC of the password field.
+        \"""
+        key_salt = "django.contrib.auth.models.AbstractBaseUser.get_session_auth_hash"
+        return salted_hmac(
+            key_salt,
+            self.password,
+            algorithm="sha256",
+        ).hexdigest()
+"""
+new = """    def get_session_auth_hash(self, secret=None):
+        \"""
+        Return an HMAC of the password field.
+
+        The optional ``secret`` argument can be used to check hashes generated
+        with older values of :setting:`SECRET_KEY` (e.g. those in
+        :setting:`SECRET_KEY_FALLBACKS`).
+        \"""
+        key_salt = "django.contrib.auth.models.AbstractBaseUser.get_session_auth_hash"
+        return salted_hmac(
+            key_salt,
+            self.password,
+            secret=secret,
+            algorithm="sha256",
+        ).hexdigest()
+"""
+if old not in s:
+    raise SystemExit("Expected block not found in base_user.py; aborting.")
+p.write_text(s.replace(old, new), encoding="utf-8")
+
+# --- Patch django/contrib/auth/__init__.py ---
+p = Path("django/contrib/auth/__init__.py")
+s = p.read_text(encoding="utf-8")
+
+# Insert helper functions after constants block (after REDIRECT_FIELD_NAME).
+marker = 'REDIRECT_FIELD_NAME = "next"\n\n\n'
+if marker not in s:
+    raise SystemExit("Marker not found in auth/__init__.py; aborting helper insertion.")
+
+helper = """REDIRECT_FIELD_NAME = "next"
+
+
+def _get_session_auth_hash(user, secret=None):
+    \"\"\"Return a user's session auth hash, optionally using a given secret.
+
+    Some custom user models may not support the ``secret`` argument. In that
+    case, return ``None`` for fallback secrets.
+    \"\"\"
+    if secret is None:
+        return user.get_session_auth_hash()
+    try:
+        return user.get_session_auth_hash(secret=secret)
+    except TypeError:
+        return None
+
+
+def _get_session_auth_fallback_hashes(user):
+    \"\"\"Yield session auth hashes generated using SECRET_KEY_FALLBACKS.\"\"\"
+    try:
+        sig = inspect.signature(user.get_session_auth_hash)
+    except (TypeError, ValueError):
+        return
+    params = sig.parameters
+    supports_secret = "secret" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if not supports_secret:
+        return
+    for secret in settings.SECRET_KEY_FALLBACKS:
+        h = _get_session_auth_hash(user, secret=secret)
+        if h:
+            yield h
+
+
+"""
+s = s.replace(marker, helper)
+
+# Update session verification in get_user().
+pattern_get_user = re.compile(
+    r"""(?msx)
+            \#\ Verify\ the\ session\n
+            \s*if\ hasattr\(user,\ "get_session_auth_hash"\):\n
+            \s*    session_hash\ =\ request\.session\.get\(HASH_SESSION_KEY\)\n
+            \s*    session_hash_verified\ =\ session_hash\ and\ constant_time_compare\(\n
+            \s*        session_hash,\ user\.get_session_auth_hash\(\)\n
+            \s*    \)\n
+            \s*    if\ not\ session_hash_verified:\n
+            \s*        request\.session\.flush\(\)\n
+            \s*        user\ =\ None\n
+"""
+)
+
+replacement_get_user = """            # Verify the session
+            if hasattr(user, "get_session_auth_hash"):
+                session_hash = request.session.get(HASH_SESSION_KEY)
+                session_hash_verified = False
+                if session_hash:
+                    current_hash = _get_session_auth_hash(user)
+                    session_hash_verified = constant_time_compare(
+                        session_hash, current_hash
+                    )
+                    if not session_hash_verified:
+                        for fallback_hash in _get_session_auth_fallback_hashes(user):
+                            if constant_time_compare(session_hash, fallback_hash):
+                                session_hash_verified = True
+                                # Migrate the session hash to the current SECRET_KEY.
+                                request.session[HASH_SESSION_KEY] = current_hash
+                                break
+                if not session_hash_verified:
+                    request.session.flush()
+                    user = None
+"""
+
+s2, n = pattern_get_user.subn(replacement_get_user, s)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 get_user() block, replaced {n}.")
+s = s2
+
+# Update login() reuse check to accept fallback session hashes.
+pattern_login = re.compile(
+    r"""(?msx)
+    if\ SESSION_KEY\ in\ request\.session:\n
+        \s*if\ _get_user_session_key\(request\)\ !=\ user\.pk\ or\ \(\n
+        \s*    session_auth_hash\n
+        \s*    and\ not\ constant_time_compare\(\n
+        \s*        request\.session\.get\(HASH_SESSION_KEY,\ ""\),\ session_auth_hash\n
+        \s*    \)\n
+        \s*\):\n
+        \s*    \#\ To\ avoid\ reusing\ another\ user's\ session,\ create\ a\ new,\ empty\n
+        \s*    \#\ session\ if\ the\ existing\ session\ corresponds\ to\ a\ different\n
+        \s*    \#\ authenticated\ user\.\n
+        \s*    request\.session\.flush\(\)\n
+"""
+)
+replacement_login = """    if SESSION_KEY in request.session:
+        # If the session already corresponds to this user but its hash was
+        # generated with an older secret key, keep the session and migrate the
+        # hash. Otherwise, flush to avoid reusing another user's session.
+        session_hash = request.session.get(HASH_SESSION_KEY, "")
+        session_hash_verified = True
+        if session_auth_hash:
+            session_hash_verified = constant_time_compare(session_hash, session_auth_hash)
+            if not session_hash_verified and session_hash:
+                for fallback_hash in _get_session_auth_fallback_hashes(user):
+                    if constant_time_compare(session_hash, fallback_hash):
+                        session_hash_verified = True
+                        break
+        if _get_user_session_key(request) != user.pk or (
+            session_auth_hash and not session_hash_verified
+        ):
+            # To avoid reusing another user's session, create a new, empty
+            # session if the existing session corresponds to a different
+            # authenticated user.
+            request.session.flush()
+"""
+s2, n = pattern_login.subn(replacement_login, s)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 login() block, replaced {n}.")
+s = s2
+
+p.write_text(s, encoding="utf-8")
+print("Patched base_user.py and auth/__init__.py")
+PY
+```
+
+THOUGHT: Now I should sanity-check the modified sections for syntax/import correctness and ensure helper insertion didn’t disrupt formatting. I’ll display the relevant parts of django/contrib/auth/__init__.py and base_user.py to verify the logic and that `inspect` is available (it’s already imported at top).  
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/__init__.py | sed -n '1,140p'
+```
+
+THOUGHT: The snippet shows the `if SESSION_KEY in request.session:` block in `login()` is now incorrectly indented under the preceding `if hasattr(user, "get_session_auth_hash"):`. That will cause a syntax/logic error. I need to inspect a larger slice of the `login()` function to see exactly where indentation broke so I can rewrite that whole function block cleanly in a follow-up edit.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/__init__.py | sed -n '120,190p'
+```
+
+THOUGHT: The earlier automated replacement broke indentation inside `login()`, making the `if SESSION_KEY in request.session:` block incorrectly nested. I’ll rewrite the entire `login()` function block in `django/contrib/auth/__init__.py` with correct indentation and incorporate the intended fallback-hash logic: accept an existing session hash if it matches either the current secret-derived hash or any fallback secret-derived hash; otherwise flush. This also keeps the original behavior for user mismatch and sessions without a hash.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("django/contrib/auth/__init__.py")
+s = p.read_text(encoding="utf-8")
+
+m = re.search(r"(?ms)^def login\(request, user, backend=None\):\n.*?\n^def logout\(request\):\n", s)
+if not m:
+    raise SystemExit("Couldn't locate login() block for replacement.")
+
+login_block = """def login(request, user, backend=None):
+    \"""
+    Persist a user id and a backend in the request. This way a user doesn't
+    have to reauthenticate on every request. Note that data set during
+    the anonymous session is retained when the user logs in.
+    \"""
+    session_auth_hash = ""
+    if user is None:
+        user = request.user
+    if hasattr(user, "get_session_auth_hash"):
+        session_auth_hash = user.get_session_auth_hash()
+
+    if SESSION_KEY in request.session:
+        if _get_user_session_key(request) != user.pk:
+            # To avoid reusing another user's session, create a new, empty
+            # session if the existing session corresponds to a different
+            # authenticated user.
+            request.session.flush()
+        elif session_auth_hash:
+            # If the session auth hash was generated with an older secret key,
+            # keep the session. Otherwise, flush to avoid reusing a session that
+            # no longer authenticates this user.
+            session_hash = request.session.get(HASH_SESSION_KEY, "")
+            if not constant_time_compare(session_hash, session_auth_hash):
+                for fallback_hash in _get_session_auth_fallback_hashes(user):
+                    if constant_time_compare(session_hash, fallback_hash):
+                        break
+                else:
+                    request.session.flush()
+    else:
+        request.session.cycle_key()
+
+    try:
+        backend = backend or user.backend
+    except AttributeError:
+        backends = _get_backends(return_tuples=True)
+        if len(backends) == 1:
+            _, backend = backends[0]
+        else:
+            raise ValueError(
+                "You have multiple authentication backends configured and "
+                "therefore must provide the `backend` argument or set the "
+                "`backend` attribute on the user."
+            )
+    else:
+        if not isinstance(backend, str):
+            raise TypeError(
+                "backend must be a dotted import path string (got %r)." % backend
+            )
+
+    request.session[SESSION_KEY] = user._meta.pk.value_to_string(user)
+    request.session[BACKEND_SESSION_KEY] = backend
+    request.session[HASH_SESSION_KEY] = session_auth_hash
+    if hasattr(request, "user"):
+        request.user = user
+    rotate_token(request)
+    user_logged_in.send(sender=user.__class__, request=request, user=user)
+
+
+def logout(request):
+"""
+s = s[: m.start()] + login_block + s[m.end():]
+p.write_text(s, encoding="utf-8")
+print("Rewrote login() with corrected indentation and fallback support.")
+PY
+```
+
+THOUGHT: Now I should re-check the login() block and also ensure get_user() block is still correct and properly indented. I’ll view the relevant region of auth/__init__.py again.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/__init__.py | sed -n '110,230p'
+```
+
+THOUGHT: login() indentation is fixed. Next I need to ensure the get_user() verification block correctly checks current and fallback hashes and migrates the stored hash when a fallback matches. I’ll inspect that portion of the file to confirm it’s syntactically correct and uses the helpers properly.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/__init__.py | sed -n '220,320p'
+```
+
+THOUGHT: The `get_user()` block’s indentation is corrupted (line 237 has excessive whitespace), which will break parsing. I’ll rewrite the entire `get_user()` function cleanly, keeping the new behavior: verify the session hash against the current secret, then against hashes computed using `SECRET_KEY_FALLBACKS`, and if a fallback matches, migrate the session’s stored hash to the current one.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("django/contrib/auth/__init__.py")
+s = p.read_text(encoding="utf-8")
+
+m = re.search(r"(?ms)^def get_user\(request\):\n.*?\n^\s*return user or AnonymousUser\(\)\n", s)
+if not m:
+    raise SystemExit("Couldn't locate get_user() block for replacement.")
+
+new_block = """def get_user(request):
+    \"""
+    Return the user model instance associated with the given request session.
+    If no user is retrieved, return an instance of `AnonymousUser`.
+    \"""
+    from .models import AnonymousUser
+
+    user = None
+    try:
+        user_id = _get_user_session_key(request)
+        backend_path = request.session[BACKEND_SESSION_KEY]
+    except KeyError:
+        pass
+    else:
+        if backend_path in settings.AUTHENTICATION_BACKENDS:
+            backend = load_backend(backend_path)
+            user = backend.get_user(user_id)
+            # Verify the session
+            if hasattr(user, "get_session_auth_hash"):
+                session_hash = request.session.get(HASH_SESSION_KEY)
+                session_hash_verified = False
+                if session_hash:
+                    current_hash = _get_session_auth_hash(user)
+                    session_hash_verified = constant_time_compare(session_hash, current_hash)
+                    if not session_hash_verified:
+                        for fallback_hash in _get_session_auth_fallback_hashes(user):
+                            if constant_time_compare(session_hash, fallback_hash):
+                                session_hash_verified = True
+                                # Migrate the session hash to the current SECRET_KEY.
+                                request.session[HASH_SESSION_KEY] = current_hash
+                                break
+                if not session_hash_verified:
+                    request.session.flush()
+                    user = None
+
+    return user or AnonymousUser()
+"""
+s = s[: m.start()] + new_block + s[m.end():]
+p.write_text(s, encoding="utf-8")
+print("Rewrote get_user() with corrected indentation and fallback support.")
+PY
+```
+
+THOUGHT: Re-check the corrected get_user() block for indentation and also verify the updated base_user.py method signature change is in place. Then I should run a quick syntax check by compiling the modified modules to ensure no indentation/syntax errors remain.
+
+```bash
+cd /testbed && python -m py_compile django/contrib/auth/__init__.py django/contrib/auth/base_user.py
+```
+
+THOUGHT: I’ve fixed syntax/indentation and added fallback support; now I should review the final changes as a diff to ensure only the intended non-test files were modified and the implementation matches the PR goal (sessions accept SECRET_KEY_FALLBACKS). I’ll show a concise git diff.
+
+```bash
+cd /testbed && git diff --stat && git diff
+```
+
+THOUGHT: The code changes are complete and syntactically valid. Next step is to stage the modifications and present the final diff for submission, as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

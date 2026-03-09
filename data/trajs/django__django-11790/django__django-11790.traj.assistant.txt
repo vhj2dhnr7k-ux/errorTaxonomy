@@ -1,0 +1,211 @@
+THOUGHT: I need to locate where `AuthenticationForm` is defined and how its username field is constructed/rendered, then identify why the `maxlength` HTML attribute is no longer being set. First I’ll inspect the repository structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The regression concerns `AuthenticationForm`’s username field not rendering a `maxlength` attribute. That logic should live in Django’s auth forms module. I’ll open the relevant form definition in `django/contrib/auth/forms.py` to see how the username field is created and where `max_length` might be lost.
+
+```bash
+cd /testbed && python -c "import pathlib; p=pathlib.Path('django/contrib/auth/forms.py'); print(p); print(p.read_text().splitlines()[0:260])"
+```
+
+THOUGHT: The file contains non-ASCII characters, so I need to read it as UTF-8. I’ll dump the beginning of `django/contrib/auth/forms.py` with UTF-8 decoding so I can inspect how `AuthenticationForm` defines the username field.
+
+```bash
+cd /testbed && python -c "from pathlib import Path; p=Path('django/contrib/auth/forms.py'); txt=p.read_text(encoding='utf-8'); lines=txt.splitlines(); print('\n'.join(f'{i+1:4d}: {lines[i]}' for i in range(min(260,len(lines)))))"
+```
+
+THOUGHT: The file includes Unicode punctuation, and the shell’s default stdout encoding seems to be ASCII, causing printing to fail. I’ll rerun with `PYTHONIOENCODING=utf-8` so Python can emit UTF-8 safely while I inspect the `AuthenticationForm` definition.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python -c "from pathlib import Path; p=Path('django/contrib/auth/forms.py'); txt=p.read_text(encoding='utf-8'); lines=txt.splitlines(); print('\n'.join(f'{i+1:4d}: {lines[i]}' for i in range(min(320,len(lines)))))"
+```
+
+THOUGHT: I need to inspect the `AuthenticationForm` class definition, specifically how it builds the `username` field and widget attributes. The earlier output elided the relevant section, so I’ll print a focused slice of `django/contrib/auth/forms.py` around where `AuthenticationForm` is defined.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python -c "from pathlib import Path; lines=Path('django/contrib/auth/forms.py').read_text(encoding='utf-8').splitlines(); start=130; end=240; print('\n'.join(f'{i+1:4d}: {lines[i]}' for i in range(start-1, min(end, len(lines)))))"
+```
+
+THOUGHT: The `AuthenticationForm` sets `self.fields['username'].max_length` in `__init__`, but the `maxlength` HTML attribute is probably computed earlier or not recomputed during rendering. To confirm the rendering path and where `maxlength` is added, I’ll locate the implementation of `build_widget_attrs`/`widget_attrs` in Django’s forms code.
+
+```bash
+cd /testbed && rg -n "def build_widget_attrs|def widget_attrs" django/forms | head -n 50
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where Django computes widget attributes like `maxlength` (likely in `Field.widget_attrs()` or similar). Then I can see why updating `max_length` in `AuthenticationForm.__init__` no longer updates the rendered HTML attribute.
+
+```bash
+cd /testbed && grep -RIn --line-number "def \(build_widget_attrs\|widget_attrs\)" django/forms | head -n 80
+```
+
+THOUGHT: I need to inspect the `BoundField.build_widget_attrs()` and `Field.widget_attrs()` logic to see when `maxlength` is set and whether it’s cached. I’ll view the relevant code sections around those definitions.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python -c "from pathlib import Path; import itertools; files=[('django/forms/boundfield.py',210,280),('django/forms/fields.py',130,210)];\nfor fn,a,b in files:\n  lines=Path(fn).read_text(encoding='utf-8').splitlines();\n  print('\\n==',fn,'lines',a,'-',b,'==');\n  print('\\n'.join(f'{i+1:4d}: {lines[i]}' for i in range(a-1, min(b,len(lines)))))"
+```
+
+THOUGHT: My inline Python string got messed up with literal `\n`. I’ll rerun using a heredoc so I can safely execute multi-line Python and print the targeted slices.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from pathlib import Path
+
+for fn, a, b in [
+    ('django/forms/boundfield.py', 210, 280),
+    ('django/forms/fields.py', 130, 220),
+]:
+    lines = Path(fn).read_text(encoding='utf-8').splitlines()
+    print(f"\n== {fn} lines {a}-{b} ==")
+    for i in range(a-1, min(b, len(lines))):
+        print(f"{i+1:4d}: {lines[i]}")
+PY
+```
+
+THOUGHT: The `maxlength` HTML attribute is typically added by `CharField.widget_attrs()` (based on `field.max_length`). But `BoundField.build_widget_attrs()` shown above only sets `required`/`disabled` and doesn’t call `field.widget_attrs()`, which would explain why `maxlength` isn’t rendered. Next I’ll locate where `build_widget_attrs()` is used and whether `field.widget_attrs()` is applied elsewhere (maybe refactored in the regression). I’ll grep for `build_widget_attrs(` and `widget_attrs(` usage in `django/forms/boundfield.py`.
+
+```bash
+cd /testbed && grep -n "build_widget_attrs\|widget_attrs" -n django/forms/boundfield.py | head -n 80
+```
+
+THOUGHT: I need to inspect the `BoundField` rendering path around where `attrs = self.build_widget_attrs(...)` is called. That will show whether `field.widget_attrs(widget)` is missing (likely regression) and where to reintroduce it so `maxlength` is included when `max_length` is set in `AuthenticationForm.__init__`.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from pathlib import Path
+fn='django/forms/boundfield.py'
+lines=Path(fn).read_text(encoding='utf-8').splitlines()
+for i in range(1-1, min(130, len(lines))):
+    if i < 130:
+        pass
+print("\n".join(f"{i+1:4d}: {lines[i]}" for i in range(1-1, 130)))
+PY
+```
+
+THOUGHT: The missing `maxlength` likely comes from `BoundField.build_widget_attrs()` no longer incorporating `self.field.widget_attrs(widget)`, which is where `CharField` (and thus `UsernameField`) provides `maxlength` and other HTML attributes. I’ll confirm whether `field.widget_attrs()` is used anywhere else; if not, the correct general fix is to merge it back into `build_widget_attrs()`.
+
+```bash
+cd /testbed && grep -RIn "widget_attrs(self\.field\.widget|field\.widget_attrs\(|\.widget_attrs\(widget\)" django/forms | head -n 80
+```
+
+THOUGHT: My previous grep pattern used parentheses which grep treated as a regex group. I’ll redo the search using fixed-string matching to find any usage of `widget_attrs(` in Django’s forms code, to verify whether `BoundField.build_widget_attrs()` is the intended place to apply field-provided widget attributes like `maxlength`.
+
+```bash
+cd /testbed && grep -RIn -F "widget_attrs(" django/forms | head -n 80
+```
+
+THOUGHT: `django/forms/fields.py` explicitly mentions hooking into `self.widget_attrs()` for field-specific HTML attributes, so I need to inspect that section to see how those attrs are supposed to be applied. It likely used to happen via `BoundField.build_widget_attrs()` and got broken. I’ll print the relevant chunk around lines ~80-120 in `fields.py`.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from pathlib import Path
+fn='django/forms/fields.py'
+lines=Path(fn).read_text(encoding='utf-8').splitlines()
+a,b=70,120
+print("\n".join(f"{i+1:4d}: {lines[i]}" for i in range(a-1, b)))
+PY
+```
+
+THOUGHT: The regression likely comes from `Field.__init__()` applying `widget_attrs()` only once at field construction time. `AuthenticationForm` sets `self.fields['username'].max_length` later in `__init__`, so the widget’s `maxlength` attribute never gets updated. I’ll inspect `CharField.widget_attrs()` to confirm it sets `maxlength` based on `self.max_length`, then I can update `AuthenticationForm.__init__` to refresh widget attrs after setting `max_length`.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from pathlib import Path
+fn='django/forms/fields.py'
+lines=Path(fn).read_text(encoding='utf-8').splitlines()
+a,b=220,270
+print("\n".join(f"{i+1:4d}: {lines[i]}" for i in range(a-1, min(b, len(lines)))))
+PY
+```
+
+THOUGHT: `CharField` (and thus `UsernameField`) sets the HTML `maxlength` via `widget_attrs()`, but that’s only applied once when the Field is constructed. `AuthenticationForm.__init__()` later updates `self.fields['username'].max_length`, so the widget’s attrs never get refreshed, causing the missing `maxlength`. Fix: after setting `max_length`, re-apply the field’s `widget_attrs()` to the widget (mirroring `Field.__init__()` behavior) so `maxlength` is updated consistently.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/auth/forms.py")
+text = path.read_text(encoding="utf-8")
+
+old = "        self.fields['username'].max_length = self.username_field.max_length or 254\n"
+new = (
+    "        self.fields['username'].max_length = self.username_field.max_length or 254\n"
+    "        self.fields['username'].widget.attrs.update(\n"
+    "            self.fields['username'].widget_attrs(self.fields['username'].widget)\n"
+    "        )\n"
+)
+
+if old not in text:
+    raise SystemExit("Expected snippet not found; aborting edit.")
+
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+```
+
+THOUGHT: I should verify the change is in place and then reproduce the issue by instantiating `AuthenticationForm` and checking whether the rendered username widget includes `maxlength`. I’ll run a small Python snippet to print the rendered HTML for the username field and confirm `maxlength` is present.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from django.contrib.auth.forms import AuthenticationForm
+from django.test.utils import setup_test_environment
+setup_test_environment()
+
+form = AuthenticationForm()
+html = str(form['username'])
+print(html)
+print("maxlength=" in html)
+PY
+```
+
+THOUGHT: Importing `AuthenticationForm` requires Django settings and app registry. I’ll run a minimal in-memory configuration (`auth` + `contenttypes`, sqlite) and then render the username bound field HTML to confirm the `maxlength` attribute is now included.
+
+```bash
+cd /testbed && PYTHONIOENCODING=utf-8 python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="test",
+    INSTALLED_APPS=[
+        "django.contrib.auth",
+        "django.contrib.contenttypes",
+    ],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    USE_I18N=True,
+)
+
+import django
+django.setup()
+
+from django.contrib.auth.forms import AuthenticationForm
+
+form = AuthenticationForm()
+html = str(form["username"])
+print(html)
+print("maxlength=" in html)
+PY
+```
+
+THOUGHT: The rendered HTML now contains `maxlength="150"`, which fixes the reported regression. Next I’ll ensure the change is minimal and passes lint/style expectations by inspecting the modified section and running a quick import check. Then I’ll prepare the final diff for submission.
+
+```bash
+cd /testbed && nl -ba django/contrib/auth/forms.py | sed -n '175,210p'
+```
+
+THOUGHT: The fix looks correct. To be safe, I want to ensure this pattern is acceptable (calling `widget_attrs()` is public API) and doesn’t break other widgets. Next I’ll run `python -m compileall` on the modified file to ensure syntax is fine, then stage and show the diff for submission.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/auth/forms.py
+```
+
+THOUGHT: Everything compiles and the manual reproduction shows `maxlength` is restored. I’ll now prepare the final output by staging the change and showing the diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The prior submission command likely timed out due to `git add -A` scanning the whole Django repo. I’ll stage only the single modified source file and then show the cached diff to submit the fix.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/contrib/auth/forms.py && git diff --cached
+```

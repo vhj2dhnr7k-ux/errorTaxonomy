@@ -1,0 +1,492 @@
+THOUGHT: I need to inspect the repository layout to find where Sphinx autodoc logic lives (or any extension code in this repo) and identify the correct source files to modify. First step is to list the top-level files/directories.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous command likely used a non-ASCII dash character, which `ls` interpreted as an invalid option. I’ll rerun using plain ASCII `-la` to list the repository contents.
+
+```bash
+ls -la
+```
+
+Need single command. Let's grep for getattr_static usage or property handling.
+THOUGHT: This repo is Sphinx itself, so the fix likely belongs in `sphinx/ext/autodoc` where members are discovered and their docstrings/signatures are extracted. The issue is that `safe_getattr()` triggers descriptor access, and for `@classmethod @property` this returns the computed value rather than the descriptor that holds the docstring. I’ll search the autodoc code for existing handling of `property`, `classmethod`, and/or `inspect.getattr_static`, to find the right place to patch.
+
+```bash
+grep -RIn --line-number -E "getattr_static|safe_getattr|classmethod\(|@classmethod|property\(|@property|isdescriptor|inspect\.ismethoddescriptor" sphinx/ext/autodoc 2>/dev/null | head -n 80
+```
+
+Need command. We'll use sed/nl.
+THOUGHT: I’ve found where autodoc uses `safe_getattr` and checks `inspect.isclassmethod`/`inspect.isproperty`. Next I need to inspect the specific logic around member classification (which decides whether something is a property/method/data) and docstring extraction, because `@classmethod @property` gets evaluated into a plain value when accessed normally. I’ll open the relevant section around the classmethod/property checks in `sphinx/ext/autodoc/__init__.py`.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '2050,2720p'
+```
+
+THOUGHT: The bug likely stems from autodoc using `safe_getattr()` (which evaluates descriptors) instead of a static lookup that preserves descriptor objects. To fix `@classmethod @property` we’ll probably need to detect the underlying descriptor via `inspect.getattr_static()` or similar logic in Sphinx’s own inspect utilities. Next I’ll inspect `sphinx/util/inspect.py` for existing helpers like `safe_getattr`, `isproperty`, `isclassmethod`, or use of `getattr_static`.
+
+```bash
+grep -RIn --line-number -E "def safe_getattr|def isproperty|def isclassmethod|getattr_static|classproperty|wrapped|__wrapped__" sphinx/util/inspect.py
+```
+
+THOUGHT: To understand why autodoc fails on `@classmethod @property`, I need to read Sphinx’s implementations of `isclassmethod()`, `isproperty()`, and especially `safe_getattr()`, since descriptor evaluation there may be returning the computed value instead of the descriptor holding the docstring. I’ll view the relevant portion of `sphinx/util/inspect.py` around these functions.
+
+```bash
+nl -ba sphinx/util/inspect.py | sed -n '220,460p'
+```
+
+THOUGHT: To fix this, I need to see how autodoc collects class members and decides which Documenter (Method/Property/Attribute) handles them. The likely failure point is member collection using `safe_getattr()` (which evaluates descriptors) instead of a static lookup. I’ll locate and inspect `ClassDocumenter.get_object_members()` and related member-discovery code.
+
+```bash
+grep -RIn --line-number -E "class ClassDocumenter|def get_object_members|def get_class_members|getmembers\(|inspect\.getmembers|autodoc_attrgetter" sphinx/ext/autodoc/__init__.py | head -n 80
+```
+
+THOUGHT: I should inspect `ClassDocumenter.get_object_members()` and the `autodoc_attrgetter()` helper, because that’s where attribute access is performed and where we can swap from descriptor-evaluating getattr to static lookup to preserve `classmethod(property(...))` objects. I’ll print the code around `ClassDocumenter` and its `get_object_members()`.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1400,1760p'
+```
+
+THOUGHT: The previous snippet got truncated; I need to zoom in specifically on `ClassDocumenter.get_object_members()` (where class members are enumerated and their values retrieved). This is the most likely place to change member retrieval to use a static lookup so `@classmethod @property` doesn’t get evaluated into a plain value. I’ll print just the lines around that method.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1600,1705p'
+```
+
+THOUGHT: `ClassDocumenter.get_object_members()` delegates to `get_class_members()`. The bug is likely inside `get_class_members()` because that’s where attributes are looked up and may be inadvertently evaluated (triggering the `classmethod(property())` descriptor to return its value). Next step is to locate and inspect `get_class_members()` implementation.
+
+```bash
+grep -RIn --line-number -E "def get_class_members\\(" -n sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: `get_class_members()` isn’t defined in `sphinx/ext/autodoc/__init__.py`, so it must be imported from another module (likely `sphinx.ext.autodoc.importer`). I’ll search the whole `sphinx/ext/autodoc` package for its definition to inspect how it retrieves attributes and where descriptor evaluation happens.
+
+```bash
+grep -RIn --line-number -E "def get_class_members\\(" sphinx/ext/autodoc
+```
+
+THOUGHT: The member discovery for classes is implemented in `sphinx/ext/autodoc/importer.py:get_class_members`. I need to inspect it to see whether it uses normal getattr (evaluating descriptors) or static lookup. If it evaluates descriptors, we can switch to `inspect.getattr_static()` for class member scanning so that `@classmethod @property` remains a descriptor object with an accessible `__doc__` (either directly on wrapper or on underlying fget). I’ll view the relevant section of `importer.py`.
+
+```bash
+nl -ba sphinx/ext/autodoc/importer.py | sed -n '200,340p'
+```
+
+THOUGHT: Before changing `get_class_members()`, I need to check existing imports in `sphinx/ext/autodoc/importer.py` to see whether `inspect` (for `inspect.getattr_static`) is already available and to follow the project’s conventions. I’ll display the top of the file.
+
+```bash
+head -n 80 sphinx/ext/autodoc/importer.py
+```
+
+THOUGHT: I need to understand how `ObjectMember` stores the defining class so we don’t break filtering of inherited vs directly-defined members when adjusting values for classmethod-properties. I’ll locate the `ObjectMember` definition in autodoc to see its fields and how it’s used.
+
+```bash
+grep -RIn --line-number -E "class ObjectMember\\b|ObjectMember\\(" sphinx/ext/autodoc/__init__.py | head -n 80
+```
+
+THOUGHT: I’ll inspect the `ObjectMember` class definition to confirm how `class_` is tracked and how docstrings are handled. This will inform whether we should set the stored `value` to the raw descriptor (good for docstring extraction) while keeping `class_` accurate for member selection.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '240,330p'
+```
+
+Need a single command; we'll inspect getdoc.
+
+THOUGHT: I need to see how autodoc retrieves attributes from classes, since `get_class_members()` calls the provided `attrgetter(subject, name)` which likely evaluates descriptors. Inspecting `autodoc_attrgetter()` will show whether it uses `safe_getattr()`/`getattr()` directly and where we can introduce a static lookup for descriptors like `classmethod(property(...))` so Sphinx can still access the docstring.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '2710,2765p'
+```
+
+THOUGHT: The failure happens because autodoc discovers class members via `get_class_members()`, which currently uses `attrgetter(subject, name)` (i.e., normal `getattr`) and therefore *evaluates* descriptors. For `@classmethod @property`, that evaluation returns the computed value (e.g., a string) instead of the descriptor holding the docstring, so Sphinx can’t recognize/document it as a property. I’ll patch `get_class_members()` to use `inspect.getattr_static()` to detect `classmethod(property(...))` without invoking it, and then substitute the wrapped `property` object for documentation purposes (avoiding side effects and restoring docstring access).
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sphinx/ext/autodoc/importer.py
+@@
+-import importlib
++import importlib
++import inspect
+ import traceback
+ import warnings
+ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+@@
+ def get_class_members(subject: Any, objpath: List[str], attrgetter: Callable
+                       ) -> Dict[str, "ObjectMember"]:
+     """Get members and attributes of target class."""
+     from sphinx.ext.autodoc import INSTANCEATTR, ObjectMember
+ 
++    def _unwrap_classmethod_property(obj: Any) -> Any:
++        """Unwrap ``classmethod(property(...))`` without invoking the descriptor.
++
++        Since Python 3.9 classmethod can wrap arbitrary descriptors.  When it wraps
++        a property, evaluating the attribute via ``getattr()`` returns the computed
++        value, not the descriptor object holding the docstring.  This helper
++        returns the wrapped property object so autodoc can document it.
++        """
++        if isinstance(obj, classmethod):
++            wrapped = getattr(obj, '__func__', None)
++            if isinstance(wrapped, property):
++                return wrapped
++
++            # cached_property is available since py3.8; support it when present.
++            try:
++                from functools import cached_property  # type: ignore
++            except Exception:
++                cached_property = None  # type: ignore
++
++            if cached_property and isinstance(wrapped, cached_property):  # type: ignore[arg-type]
++                return wrapped
++
++        return obj
++
+     # the members directly defined in the class
+     obj_dict = attrgetter(subject, '__dict__', {})
+ 
+     members: Dict[str, ObjectMember] = {}
+@@
+     # other members
+     for name in dir(subject):
+         try:
+-            value = attrgetter(subject, name)
++            # Avoid invoking descriptors when it is a classmethod-wrapped property.
++            # Using getattr() here would evaluate the property and lose its docstring.
++            try:
++                static_value = inspect.getattr_static(subject, name)
++            except Exception:
++                static_value = None
++
++            static_value = _unwrap_classmethod_property(static_value)
++
++            if static_value is not None and isinstance(static_value, (property,)):
++                value = static_value
++            else:
++                value = attrgetter(subject, name)
+             if ismock(value):
+                 value = undecorate(value)
+ 
+             unmangled = unmangle(subject, name)
+             if unmangled and unmangled not in members:
+*** End Patch
+PATCH
+```
+
+THOUGHT: `get_class_members()` currently fetches class attributes via the provided `attrgetter()` (ultimately `getattr()`), which *evaluates* descriptors. For `@classmethod @property` this evaluation returns the computed value (e.g. a string) instead of the descriptor carrying the docstring, so autodoc can’t recognize/document it as a property. I’ll patch `sphinx/ext/autodoc/importer.py` so that, during class member enumeration, it uses `inspect.getattr_static()` to detect `classmethod(property(...))` without invoking it, and then unwraps it to the underlying `property` object for documentation.
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+from pathlib import Path
+
+path = Path("sphinx/ext/autodoc/importer.py")
+data = path.read_text(encoding="utf-8")
+
+if "import inspect\n" not in data:
+    data = data.replace("import importlib\n", "import importlib\nimport inspect\n", 1)
+
+marker = "from sphinx.ext.autodoc import INSTANCEATTR, ObjectMember\n\n"
+helper = (
+    "    def _unwrap_classmethod_property(obj: Any) -> Any:\n"
+    "        \"\"\"Unwrap ``classmethod(property(...))`` without invoking the descriptor.\n"
+    "\n"
+    "        Since Python 3.9 classmethod can wrap other descriptors.  When it wraps\n"
+    "        a property, evaluating the attribute via ``getattr()`` returns the computed\n"
+    "        value (not the descriptor object holding the docstring).  Returning the\n"
+    "        wrapped property lets autodoc document it correctly.\n"
+    "        \"\"\"\n"
+    "        if isinstance(obj, classmethod):\n"
+    "            wrapped = getattr(obj, '__func__', None)\n"
+    "            if isinstance(wrapped, property):\n"
+    "                return wrapped\n"
+    "\n"
+    "            try:\n"
+    "                from functools import cached_property  # type: ignore\n"
+    "            except Exception:\n"
+    "                cached_property = None  # type: ignore\n"
+    "\n"
+    "            if cached_property and isinstance(wrapped, cached_property):  # type: ignore[arg-type]\n"
+    "                return wrapped\n"
+    "\n"
+    "        return obj\n"
+    "\n"
+)
+
+if helper not in data:
+    anchor = marker + "    # the members directly defined in the class\n"
+    if anchor not in data:
+        raise SystemExit("Could not find insertion point for helper in importer.py")
+    data = data.replace(marker, marker + helper, 1)
+
+old = (
+    "    for name in dir(subject):\n"
+    "        try:\n"
+    "            value = attrgetter(subject, name)\n"
+    "            if ismock(value):\n"
+)
+new = (
+    "    for name in dir(subject):\n"
+    "        try:\n"
+    "            # Avoid invoking descriptors when it is a classmethod-wrapped property.\n"
+    "            # Using getattr() would evaluate the property and lose its docstring.\n"
+    "            try:\n"
+    "                static_value = inspect.getattr_static(subject, name)\n"
+    "            except Exception:\n"
+    "                static_value = None\n"
+    "\n"
+    "            static_value = _unwrap_classmethod_property(static_value)\n"
+    "            if isinstance(static_value, (property,)):\n"
+    "                value = static_value\n"
+    "            else:\n"
+    "                value = attrgetter(subject, name)\n"
+    "            if ismock(value):\n"
+)
+
+if old not in data:
+    raise SystemExit("Could not find expected code block to replace in importer.py")
+data = data.replace(old, new, 1)
+
+path.write_text(data, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now that the source is patched, I should sanity-check the modified region to ensure the helper was inserted in the right place and the member loop was updated correctly (no syntax/indentation issues). I’ll print the relevant section of `sphinx/ext/autodoc/importer.py` around `get_class_members()`.
+
+```bash
+nl -ba sphinx/ext/autodoc/importer.py | sed -n '230,320p'
+```
+
+THOUGHT: The patched `get_class_members()` region looks syntactically correct. Next I need to confirm `import inspect` was added near the top of `importer.py` so `inspect.getattr_static()` is available, and ensure no duplicate/odd import ordering issues. I’ll print the first ~30 lines of the file.
+
+```bash
+head -n 35 sphinx/ext/autodoc/importer.py
+```
+
+THOUGHT: The current patch only treats unwrapped descriptors as `property`, but Sphinx’s `inspect.isproperty()` also includes `functools.cached_property`. To make the fix general and consistent with Sphinx’s own logic, I’ll update `importer.py` to import `isproperty` from `sphinx.util.inspect` and use it when deciding whether to keep the statically-fetched descriptor (so `classmethod(cached_property(...))` also works).
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/ext/autodoc/importer.py")
+s = path.read_text(encoding="utf-8")
+
+# Ensure isproperty is imported from sphinx.util.inspect
+old_import = ("from sphinx.util.inspect import (getannotations, getmro, getslots, isclass, isenumclass,\n"
+              "                                 safe_getattr)\n")
+new_import = ("from sphinx.util.inspect import (getannotations, getmro, getslots, isclass, isenumclass,\n"
+              "                                 isproperty, safe_getattr)\n")
+if old_import in s and new_import not in s:
+    s = s.replace(old_import, new_import, 1)
+
+# Replace isinstance(static_value, (property,)) check with isproperty(static_value)
+old_check = "            if isinstance(static_value, (property,)):\n"
+new_check = "            if static_value is not None and isproperty(static_value):\n"
+if old_check in s:
+    s = s.replace(old_check, new_check, 1)
+else:
+    raise SystemExit("Did not find expected property isinstance check to replace")
+
+path.write_text(s, encoding="utf-8")
+print("Updated isproperty handling in", path)
+PY
+```
+
+THOUGHT: I should verify the updated imports and the conditional now uses `isproperty()` as intended. I’ll print the relevant section again.
+
+```bash
+nl -ba sphinx/ext/autodoc/importer.py | sed -n '10,30p'
+```
+
+THOUGHT: Now I’ll verify the member loop uses `isproperty()` to decide whether to keep the statically-fetched descriptor. This confirms the `classmethod(property(...))` will be represented as a property for downstream `PropertyDocumenter`.
+
+```bash
+nl -ba sphinx/ext/autodoc/importer.py | sed -n '292,325p'
+```
+
+THOUGHT: I need to quickly validate that `get_class_members()` now returns the underlying `property` object for a `@classmethod @property` member (instead of the evaluated return value), since that’s the core of the documentation bug. I’ll run a small Python snippet importing `get_class_members` and printing the collected member object type and docstring.
+
+```bash
+python - <<'PY'
+from sphinx.ext.autodoc.importer import get_class_members
+from sphinx.util.inspect import safe_getattr, isproperty
+
+class A:
+    @classmethod
+    @property
+    def f(cls):
+        """Some class property."""
+        return "property"
+
+members = get_class_members(A, [], safe_getattr)
+m = members["f"].object
+print(type(m), isproperty(m), getattr(m, "__doc__", None))
+PY
+```
+
+THOUGHT: The core logic now returns a real `property` object for `@classmethod @property`, but I should confirm end-to-end that Sphinx autodoc actually emits documentation for it. I’ll create a minimal temporary Sphinx project that autodoc’s a module containing such a class, build with the `text` builder (easy to grep), and assert the output includes the member name and its docstring.
+
+```bash
+rm -rf /tmp/sphinx_cmprop && mkdir -p /tmp/sphinx_cmprop/src /tmp/sphinx_cmprop/docs && cat > /tmp/sphinx_cmprop/src/mymod.py <<'PY' && cat > /tmp/sphinx_cmprop/docs/conf.py <<'PY' && cat > /tmp/sphinx_cmprop/docs/index.rst <<'RST' && PYTHONPATH=/tmp/sphinx_cmprop/src python -m sphinx -b text /tmp/sphinx_cmprop/docs /tmp/sphinx_cmprop/_build/text -q && grep -RIn --line-number -E "Some class property\.|f\(" /tmp/sphinx_cmprop/_build/text
+class A:
+    @classmethod
+    @property
+    def f(cls):
+        """Some class property."""
+        return "property"
+PY
+project = "cmprop"
+extensions = ["sphinx.ext.autodoc"]
+master_doc = "index"
+PY
+.. automodule:: mymod
+   :members:
+
+.. autoclass:: mymod.A
+   :members:
+RST
+```
+
+THOUGHT: The build succeeded but my grep didn’t find the expected strings, likely because the generated text output formats members differently or the content went into a specific file. I’ll list and print the produced `.txt` files so I can confirm whether `A.f` is now documented and how it appears.
+
+```bash
+ls -la /tmp/sphinx_cmprop/_build/text && for f in /tmp/sphinx_cmprop/_build/text/*.txt; do echo "---- $f"; sed -n '1,200p' "$f"; done
+```
+
+THOUGHT: The minimal Sphinx build shows `property f` is now detected, but the content is still the *evaluated* string’s docstring (the built-in `str` doc), meaning `PropertyDocumenter` is still importing the member via normal getattr and triggering the descriptor. To fix end-to-end, I need to locate where Documenters import the member object (likely `Documenter.import_object`) and adjust it (or override in `PropertyDocumenter`) to use a static lookup/unwrapping for `classmethod(property(...))` so the documented object remains the `property` descriptor carrying our docstring.
+
+```bash
+grep -RIn --line-number -E "def import_object\\b|import_object\\(" sphinx/ext/autodoc/__init__.py | head -n 80
+```
+
+THOUGHT: I need to inspect the base `Documenter.import_object()` implementation where it calls `import_object()` with an `attrgetter`. That is probably using `safe_getattr` and thus evaluating descriptors when importing members. I’ll view the code around the first `import_object` definition near line ~422.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '390,520p'
+```
+
+THOUGHT: I need to implement an end-to-end fix: even though member discovery now classifies `@classmethod @property` as a property, `PropertyDocumenter` still re-imports the attribute via normal getattr and ends up documenting the evaluated value (e.g., a `str`) instead of the descriptor’s docstring. I’ll locate how `sphinx/ext/autodoc/__init__.py` imports/uses `inspect` so I can safely override `PropertyDocumenter.import_object()` to retrieve the raw descriptor via `inspect.getattr_static()` and unwrap `classmethod(property(...))` before documenting.
+
+```bash
+grep -nE "^(import|from) .*inspect" -n sphinx/ext/autodoc/__init__.py | head -n 60
+```
+
+THOUGHT: Member discovery now preserves `@classmethod @property` as a `property` object, but during documentation `PropertyDocumenter` still imports the attribute via normal getattr (evaluating the descriptor) and ends up documenting the *returned value* (e.g., `str`), not the property descriptor/docstring. I’ll fix this end-to-end by overriding `PropertyDocumenter.import_object()` to re-fetch the attribute via `inspect.getattr_static()` (stdlib) and unwrap `classmethod(property(...))` (and `cached_property`) back to the underlying property descriptor before autodoc extracts the docstring.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/ext/autodoc/__init__.py")
+s = path.read_text(encoding="utf-8")
+
+needle = "class PropertyDocumenter(DocstringStripSignatureMixin, ClassLevelDocumenter):"
+idx = s.find(needle)
+if idx == -1:
+    raise SystemExit("Could not find PropertyDocumenter class")
+
+# Insert import_object override after can_document_member(), before document_members()
+insert_after = (
+    "    @classmethod\n"
+    "    def can_document_member(cls, member: Any, membername: str, isattr: bool, parent: Any\n"
+    "                            ) -> bool:\n"
+    "        return inspect.isproperty(member) and isinstance(parent, ClassDocumenter)\n"
+    "\n"
+)
+if insert_after not in s:
+    raise SystemExit("Expected can_document_member block not found; file layout changed?")
+
+method = (
+    "    def import_object(self, raiseerror: bool = False) -> bool:\n"
+    "        ret = super().import_object(raiseerror)\n"
+    "        if not ret:\n"
+    "            return ret\n"
+    "\n"
+    "        # For ``@classmethod @property`` (py3.9+), importing via getattr() evaluates the\n"
+    "        # descriptor and returns the computed value, losing the docstring.\n"
+    "        # Re-fetch the raw descriptor without invoking it.\n"
+    "        try:\n"
+    "            import inspect as pyinspect\n"
+    "            static_obj = pyinspect.getattr_static(self.parent, self.object_name)\n"
+    "        except Exception:\n"
+    "            return ret\n"
+    "\n"
+    "        if isinstance(static_obj, classmethod):\n"
+    "            wrapped = getattr(static_obj, '__func__', None)\n"
+    "            if inspect.isproperty(wrapped):\n"
+    "                static_obj = wrapped\n"
+    "\n"
+    "        if inspect.isproperty(static_obj):\n"
+    "            self.object = static_obj\n"
+    "\n"
+    "        return ret\n"
+    "\n"
+)
+
+if method not in s:
+    s = s.replace(insert_after, insert_after + method, 1)
+
+path.write_text(s, encoding="utf-8")
+print("Patched PropertyDocumenter.import_object in", path)
+PY
+```
+
+THOUGHT: I should inspect the patched section of `PropertyDocumenter` to ensure indentation and imports are correct and that the override is placed in the intended location. I’ll print the relevant lines around the `PropertyDocumenter` definition.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '2645,2715p'
+```
+
+THOUGHT: Now that `PropertyDocumenter.import_object()` re-fetches the raw descriptor via `inspect.getattr_static()` and unwraps `classmethod(property(...))`, the generated docs should show our property docstring (“Some class property.”) instead of the `str` builtin docstring. I’ll rerun the minimal Sphinx project build and print the resulting text output for confirmation.
+
+```bash
+rm -rf /tmp/sphinx_cmprop && mkdir -p /tmp/sphinx_cmprop/src /tmp/sphinx_cmprop/docs && cat > /tmp/sphinx_cmprop/src/mymod.py <<'PY' && cat > /tmp/sphinx_cmprop/docs/conf.py <<'PY' && cat > /tmp/sphinx_cmprop/docs/index.rst <<'RST' && PYTHONPATH=/tmp/sphinx_cmprop/src python -m sphinx -b text /tmp/sphinx_cmprop/docs /tmp/sphinx_cmprop/_build/text -q && sed -n '1,160p' /tmp/sphinx_cmprop/_build/text/index.txt
+class A:
+    @classmethod
+    @property
+    def f(cls):
+        """Some class property."""
+        return "property"
+PY
+project = "cmprop"
+extensions = ["sphinx.ext.autodoc"]
+master_doc = "index"
+PY
+.. automodule:: mymod
+   :members:
+
+.. autoclass:: mymod.A
+   :members:
+RST
+```
+
+THOUGHT: The fix works in the minimal end-to-end Sphinx build, but I should ensure the modified source files are syntactically valid across the package. I’ll run `compileall` on the `sphinx` package to catch any syntax/indentation errors introduced by the edits.
+
+```bash
+python -m compileall -q sphinx
+```
+
+THOUGHT: I’ve implemented the fix in `sphinx/ext/autodoc/importer.py` and `sphinx/ext/autodoc/__init__.py`. Now I’ll review the git diff to ensure only intended non-test source files were changed and the patch is clean before final submission.
+
+```bash
+git diff
+```
+
+THOUGHT: The diff shows unintended edits to configuration files (`setup.py` and `tox.ini`), which are explicitly disallowed to modify. I need to revert those files back to the repository versions, keeping only the actual source-code fixes in `sphinx/ext/autodoc/importer.py` and `sphinx/ext/autodoc/__init__.py`.
+
+```bash
+git checkout -- setup.py tox.ini
+```
+
+THOUGHT: Now I’ll re-check the git diff to confirm only the intended autodoc source files remain changed.
+
+```bash
+git diff
+```
+
+THOUGHT: With the diff now clean, I can stage all changes and provide the final submission output as required. This will include only the two modified source files implementing descriptor-safe handling for `@classmethod @property`.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

@@ -1,0 +1,170 @@
+THOUGHT: I need to locate the Django admin filter implementations mentioned in the PR (e.g., django/contrib/admin/filters.py) inside the current /testbed working tree. First I’ll list the repository structure to confirm paths and where to inspect/edit.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because the flags got mangled into a non-ASCII option. I’ll rerun the directory listing using a plain `-la` to inspect the repository layout and locate the Django source files to modify.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The issue is in Django’s admin filters implementation. Next I’ll open the relevant parts of `django/contrib/admin/filters.py` around where `RelatedFieldListFilter` and `RelatedOnlyFieldListFilter` build their choices and set ordering, so I can see exactly how ordering is currently computed and where to adjust it to fall back to `Model._meta.ordering` and to pass `ordering` into `field.get_choices()`.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/filters.py | sed -n '150,480p'
+```
+
+THOUGHT: I’ve identified the two problematic implementations in `django/contrib/admin/filters.py`: `RelatedFieldListFilter.field_choices()` hard-codes `ordering=()` (which wipes out model default ordering), and `RelatedOnlyFieldListFilter.field_choices()` doesn’t pass any `ordering` at all. Next I’ll inspect how `Field.get_choices()` interprets the `ordering` kwarg so we can choose the correct “fallback to Meta.ordering” behavior and ensure both filters use consistent ordering logic.
+
+```bash
+cd /testbed && python -c "import inspect; from django.db.models import Field; import django; print('django', django.get_version()); print(inspect.signature(Field.get_choices)); print(inspect.getsource(Field.get_choices).splitlines()[:120])"
+```
+
+THOUGHT: I now know `Field.get_choices()` always does `.order_by(*ordering)`, and if `ordering` is an empty tuple it calls `order_by()` which clears the model’s default (`Meta.ordering`). So to “fall back to Meta.ordering”, these admin filters must compute a non-empty ordering when the related ModelAdmin has none, using `related_model._meta.ordering`. Also, `RelatedOnlyFieldListFilter` must pass the computed ordering into `get_choices()`. I’ll patch `django/contrib/admin/filters.py` accordingly by centralizing ordering computation in `RelatedFieldListFilter.field_choices()` and reusing it from `RelatedOnlyFieldListFilter`.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/contrib/admin/filters.py
+@@
+ class RelatedFieldListFilter(FieldListFilter):
+@@
+     def field_choices(self, field, request, model_admin):
+-        ordering = ()
+-        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
+-        if related_admin is not None:
+-            ordering = related_admin.get_ordering(request)
+-        return field.get_choices(include_blank=False, ordering=ordering)
++        related_model = field.remote_field.model
++        ordering = ()
++        related_admin = model_admin.admin_site._registry.get(related_model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request)
++        # Fall back to model's default ordering if the related ModelAdmin
++        # doesn't specify ordering (or isn't registered).
++        if not ordering:
++            ordering = related_model._meta.ordering
++        return field.get_choices(include_blank=False, ordering=ordering)
+@@
+ class RelatedOnlyFieldListFilter(RelatedFieldListFilter):
+     def field_choices(self, field, request, model_admin):
+         pk_qs = model_admin.get_queryset(request).distinct().values_list('%s__pk' % self.field_path, flat=True)
+-        return field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs})
++        related_model = field.remote_field.model
++        ordering = ()
++        related_admin = model_admin.admin_site._registry.get(related_model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request)
++        if not ordering:
++            ordering = related_model._meta.ordering
++        return field.get_choices(
++            include_blank=False,
++            limit_choices_to={'pk__in': pk_qs},
++            ordering=ordering,
++        )
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available in this environment, so I’ll modify `django/contrib/admin/filters.py` using a small Python script that does targeted regex substitutions. The goal is: (1) in `RelatedFieldListFilter.field_choices()`, if the related ModelAdmin has no ordering, fall back to the related model’s `Meta.ordering` (so we don’t clear default ordering by calling `order_by()` with an empty tuple), and (2) in `RelatedOnlyFieldListFilter.field_choices()`, compute the same ordering and pass it to `field.get_choices()` (it currently omits ordering entirely).
+
+```bash
+cd /testbed && python - <<'PY'
+import re
+from pathlib import Path
+
+path = Path("django/contrib/admin/filters.py")
+s = path.read_text(encoding="utf-8")
+
+pattern1 = re.compile(
+    r"(def field_choices\(self, field, request, model_admin\):\n)"
+    r"(\s+)ordering = \(\)\n"
+    r"\2related_admin = model_admin\.admin_site\._registry\.get\(field\.remote_field\.model\)\n"
+    r"\2if related_admin is not None:\n"
+    r"\2\s+ordering = related_admin\.get_ordering\(request\)\n"
+    r"\2return field\.get_choices\(include_blank=False, ordering=ordering\)\n"
+)
+
+repl1 = (
+    r"\1"
+    r"\2related_model = field.remote_field.model\n"
+    r"\2ordering = ()\n"
+    r"\2related_admin = model_admin.admin_site._registry.get(related_model)\n"
+    r"\2if related_admin is not None:\n"
+    r"\2    ordering = related_admin.get_ordering(request)\n"
+    r"\2# Fall back to model's default ordering if the related ModelAdmin\n"
+    r"\2# doesn't specify ordering (or isn't registered).\n"
+    r"\2if not ordering:\n"
+    r"\2    ordering = related_model._meta.ordering\n"
+    r"\2return field.get_choices(include_blank=False, ordering=ordering)\n"
+)
+
+s, n1 = pattern1.subn(repl1, s, count=1)
+if n1 != 1:
+    raise SystemExit(f"Expected to update RelatedFieldListFilter.field_choices once, updated {n1} times.")
+
+pattern2 = re.compile(
+    r"(class RelatedOnlyFieldListFilter\(RelatedFieldListFilter\):\n)"
+    r"(\s+def field_choices\(self, field, request, model_admin\):\n)"
+    r"(\s+)pk_qs = model_admin\.get_queryset\(request\)\.distinct\(\)\.values_list\('%s__pk' % self\.field_path, flat=True\)\n"
+    r"\3return field\.get_choices\(include_blank=False, limit_choices_to=\{'pk__in': pk_qs\}\)\n"
+)
+
+repl2 = (
+    r"\1"
+    r"\2"
+    r"\3pk_qs = model_admin.get_queryset(request).distinct().values_list('%s__pk' % self.field_path, flat=True)\n"
+    r"\3related_model = field.remote_field.model\n"
+    r"\3ordering = ()\n"
+    r"\3related_admin = model_admin.admin_site._registry.get(related_model)\n"
+    r"\3if related_admin is not None:\n"
+    r"\3    ordering = related_admin.get_ordering(request)\n"
+    r"\3if not ordering:\n"
+    r"\3    ordering = related_model._meta.ordering\n"
+    r"\3return field.get_choices(\n"
+    r"\3    include_blank=False,\n"
+    r"\3    limit_choices_to={'pk__in': pk_qs},\n"
+    r"\3    ordering=ordering,\n"
+    r"\3)\n"
+)
+
+s, n2 = pattern2.subn(repl2, s, count=1)
+if n2 != 1:
+    raise SystemExit(f"Expected to update RelatedOnlyFieldListFilter.field_choices once, updated {n2} times.")
+
+path.write_text(s, encoding="utf-8")
+print("Updated", path, "OK")
+PY
+```
+
+THOUGHT: Now that the file is modified, I should inspect the edited section to ensure indentation and logic are correct and consistent with the codebase style. I’ll print the relevant lines around both `field_choices()` methods.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/filters.py | sed -n '175,240p'
+```
+
+THOUGHT: The `RelatedFieldListFilter` change looks good. Next I need to verify the `RelatedOnlyFieldListFilter` implementation compiles and uses consistent ordering logic, so I’ll view the lines around that class definition near the end of the file.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/filters.py | sed -n '400,460p'
+```
+
+THOUGHT: The edits look syntactically correct, but I should ensure the module still compiles/imports cleanly. A quick compile of the updated file will catch any indentation or syntax issues without running the full test suite.
+
+```bash
+cd /testbed && python -m compileall -q django/contrib/admin/filters.py
+```
+
+THOUGHT: I’ve implemented the ordering fallback and ordering propagation changes; now I should review the actual diff to ensure only the intended source code modifications were made (and no tests/config files were touched) before submitting.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The changes are limited to the intended source file. Next I’ll stage and output the final diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

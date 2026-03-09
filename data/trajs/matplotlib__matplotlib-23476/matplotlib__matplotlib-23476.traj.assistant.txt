@@ -1,0 +1,162 @@
+THOUGHT: I need to first inspect the repository structure to locate the Matplotlib source files (especially figure pickling/unpickling and the macOSX backend) so I can identify where DPI might be getting doubled on unpickle. I’ll start by listing the directory tree.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command appears to have been mangled by a Unicode character, causing an invalid flag. I’ll rerun the directory listing with the correct ASCII flags to inspect the repo contents.
+
+```bash
+ls -la
+```
+
+THOUGHT: The DPI doubling likely happens during figure unpickling, which is handled by `Figure.__setstate__` (seen in the traceback). I’ll locate the implementation in this repo so we can inspect how DPI/canvas/device-pixel-ratio is restored, and how the macOSX backend might be interacting with it.
+
+```bash
+rg -n "__setstate__\b" lib/matplotlib | head -n 50
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to find where `__setstate__` is defined in Matplotlib’s source, starting with `lib/matplotlib` where the Python modules live.
+
+```bash
+grep -RIn "__setstate__" lib/matplotlib | head -n 50
+```
+
+THOUGHT: The traceback points to `matplotlib/figure.py`’s `Figure.__setstate__`, which is the most likely place where DPI is restored and potentially re-scaled on macOS. I’ll open the relevant section of `lib/matplotlib/figure.py` around that method to see how DPI is handled during unpickling.
+
+```bash
+nl -ba lib/matplotlib/figure.py | sed -n '2980,3105p'
+```
+
+THOUGHT: DPI doubling likely involves HiDPI/device-pixel-ratio handling (e.g., Retina scaling) interacting with pickling/unpickling. I need to find where Matplotlib stores “original” DPI vs scaled DPI and how the canvas updates it (often via `_set_device_pixel_ratio`). Next I’ll search the codebase for `_original_dpi` to see how it’s used and whether it’s preserved across pickling.
+
+```bash
+grep -RIn "_original_dpi" lib/matplotlib | head -n 50
+```
+
+THOUGHT: The relevant logic is in `backend_bases.py` where figure._original_dpi is set and later used to compute scaled DPI when device pixel ratio changes. DPI doubling on unpickle suggests `_original_dpi` might be missing or equal to already-scaled dpi, causing repeated scaling. I’ll inspect the cited lines in `lib/matplotlib/backend_bases.py` around the device pixel ratio / dpi logic.
+
+```bash
+nl -ba lib/matplotlib/backend_bases.py | sed -n '1600,2340p'
+```
+
+THOUGHT: The key comment “We don't want to scale up the figure DPI more than once.” suggests Matplotlib uses `figure._original_dpi` to prevent repeated scaling when the device pixel ratio changes. DPI doubling after unpickling implies `_original_dpi` is getting reset incorrectly (likely to the already-scaled `figure.dpi`) when a new canvas is attached during `Figure.__setstate__`. I’ll inspect the `_set_device_pixel_ratio` logic around where `dpi = ratio * self.figure._original_dpi` is computed.
+
+```bash
+nl -ba lib/matplotlib/backend_bases.py | sed -n '2020,2145p'
+```
+
+THOUGHT: The doubling happens because `Figure.__setstate__` reattaches a new `FigureCanvasBase`, whose `__init__` currently overwrites `figure._original_dpi` with the *already scaled* `figure.dpi`. On HiDPI backends (macOS Retina), the canvas then multiplies DPI again via `_set_device_pixel_ratio`, causing exponential growth. To confirm the intended semantics, I’ll search where `_original_dpi` is initialized/used in `figure.py` and elsewhere.
+
+```bash
+grep -RIn "_original_dpi" lib/matplotlib/figure.py lib/matplotlib/backends | head -n 80
+```
+
+Need to issue command to inspect in figure.py. We'll use grep for def _set_dpi.
+THOUGHT: To ensure the fix is correct, I need to understand how `Figure._set_dpi` updates `dpi` and whether it also updates `_original_dpi`. If `_original_dpi` is meant to persist as the unscaled baseline, then preventing `FigureCanvasBase.__init__` from overwriting an existing `_original_dpi` during unpickling should solve the exponential scaling. I’ll inspect `Figure._set_dpi` in `lib/matplotlib/figure.py`.
+
+```bash
+grep -n "def _set_dpi" -n lib/matplotlib/figure.py && nl -ba lib/matplotlib/figure.py | sed -n '2750,2865p'
+```
+
+THOUGHT: The previous snippet didn’t include the actual implementation of `Figure._set_dpi` (it’s earlier in the file). I need to inspect that method to see whether it intentionally updates `_original_dpi` or only the current `dpi`, so we can decide how to preserve `_original_dpi` across unpickling and avoid repeated scaling on HiDPI backends.
+
+```bash
+nl -ba lib/matplotlib/figure.py | sed -n '2535,2625p'
+```
+
+THOUGHT: The DPI doubling after unpickling is consistent with `FigureCanvasBase.__init__` overwriting `figure._original_dpi` with the *already HiDPI-scaled* `figure.dpi`. Then when a HiDPI backend (macOSX) sets `device_pixel_ratio=2` again, the dpi gets multiplied repeatedly. The fix should preserve an existing `_original_dpi` (it is pickled with the figure) and only initialize it when missing (e.g., for old pickles). I’ll patch `backend_bases.py` accordingly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/backend_bases.py")
+text = path.read_text(encoding="utf-8")
+
+old = "        # We don't want to scale up the figure DPI more than once.\n        figure._original_dpi = figure.dpi\n"
+new = (
+    "        # We don't want to scale up the figure DPI more than once.\n"
+    "        # If the figure already has a recorded unscaled dpi (e.g. after\n"
+    "        # unpickling or when reattaching to a new canvas), preserve it.\n"
+    "        if not hasattr(figure, \"_original_dpi\"):\n"
+    "            figure._original_dpi = figure.dpi\n"
+)
+if old not in text:
+    raise SystemExit("Expected snippet not found; aborting to avoid a bad patch.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to sanity-check the patched area to ensure indentation and logic are correct. I’ll display the relevant lines around the modified section in `backend_bases.py`.
+
+```bash
+nl -ba lib/matplotlib/backend_bases.py | sed -n '1645,1670p'
+```
+
+THOUGHT: To verify the fix without needing the MacOSX backend, I can simulate a HiDPI backend by manually calling `canvas._set_device_pixel_ratio(2)` after attaching a canvas. The bug mechanism is: unpickling reattaches a new canvas, which (before the fix) overwrote `figure._original_dpi` with the already-scaled `figure.dpi`, so calling `_set_device_pixel_ratio(2)` again doubles repeatedly. I’ll run a small Python repro using the in-repo Matplotlib (`PYTHONPATH=lib`) to confirm DPI stays stable across repeated pickle/unpickle cycles.
+
+```bash
+PYTHONPATH=lib python - <<'PY'
+import pickle
+from matplotlib.figure import Figure
+from matplotlib.backend_bases import FigureCanvasBase
+
+def dump_load(fig):
+    data = pickle.dumps(fig)
+    return pickle.loads(data)
+
+fig = Figure()
+FigureCanvasBase(fig)
+fig.canvas._set_device_pixel_ratio(2)
+print("start dpi", fig.dpi, "orig", fig._original_dpi)
+
+for i in range(8):
+    fig = dump_load(fig)
+    # Simulate a HiDPI GUI backend reapplying DPR after reattaching the canvas.
+    fig.canvas._set_device_pixel_ratio(2)
+    print(i, "dpi", fig.dpi, "orig", getattr(fig, "_original_dpi", None), "dpr", fig.canvas.device_pixel_ratio)
+PY
+```
+
+THOUGHT: The previous verification run timed out while Matplotlib was building the font cache on first import. Before retrying the repro, I should check whether a font cache already exists in the default cache location so we can reuse it (or decide to point `MPLCONFIGDIR` at a pre-populated cache directory) and avoid repeated slow cache builds.
+
+```bash
+ls -la /root/.cache/matplotlib 2>/dev/null || echo "NO_CACHE_DIR"
+```
+
+THOUGHT: The font cache now exists, so rerunning the small pickle/unpickle repro should be fast. To further reduce overhead and avoid any GUI framework initialization, I’ll set `MPLBACKEND=agg` and use `MPLCONFIGDIR` pointing at an existing cache directory. Then I’ll rerun the simulated HiDPI reapplication loop and ensure dpi does not double.
+
+```bash
+MPLBACKEND=agg MPLCONFIGDIR=/root/.cache/matplotlib PYTHONPATH=lib python - <<'PY'
+import pickle
+from matplotlib.figure import Figure
+from matplotlib.backend_bases import FigureCanvasBase
+
+def dump_load(fig):
+    return pickle.loads(pickle.dumps(fig, protocol=pickle.HIGHEST_PROTOCOL))
+
+fig = Figure(dpi=200)
+FigureCanvasBase(fig)
+fig.canvas._set_device_pixel_ratio(2)
+print("start dpi", fig.dpi, "orig", fig._original_dpi)
+
+for i in range(10):
+    fig = dump_load(fig)
+    fig.canvas._set_device_pixel_ratio(2)
+    print(i, "dpi", fig.dpi, "orig", getattr(fig, "_original_dpi", None), "dpr", fig.canvas.device_pixel_ratio)
+PY
+```
+
+THOUGHT: The fix is in place; now I should review the resulting patch to ensure it’s the only change and is formatted correctly before staging and submitting. I’ll show the current git diff.
+
+```bash
+git diff
+```
+
+THOUGHT: The change is minimal and directly addresses the bug by preventing `_original_dpi` from being reset when reattaching a canvas (which happens on unpickle). Now I’ll stage the change and provide the final submission diff as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

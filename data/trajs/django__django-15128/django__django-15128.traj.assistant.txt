@@ -1,0 +1,588 @@
+THOUGHT: I need to inspect the repository layout to find where the Django ORM code lives (likely under django/db/models/sql/query.py) and confirm we’re working in the expected /testbed directory. I’ll start by listing the top-level files and directories.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` used an invalid flag (likely due to a non-ASCII character). I’ll rerun a standard directory listing to see the repository structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The failure happens inside `Query.change_aliases` and likely originates from how `Query.combine()` merges aliases between two queries. Next I need to inspect the implementation of `Query.change_aliases` (and nearby `combine`/`join`/`table_alias` logic) in `django/db/models/sql/query.py` to understand the assertion and how alias renaming is computed.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/sql/query.py")
+text = p.read_text(encoding="utf-8")
+# Print a focused excerpt around Query.change_aliases and Query.combine.
+def show(needle, ctx=80):
+    i = text.find(needle)
+    if i == -1:
+        print(f"NOT FOUND: {needle}")
+        return
+    start = max(0, i-ctx)
+    end = min(len(text), i+ctx)
+    print(text[start:end])
+show("def change_aliases", ctx=2000)
+print("\n" + "="*80 + "\n")
+show("def combine", ctx=2500)
+PY
+```
+
+THOUGHT: The excerpt cut off `Query.combine()` right before the join insertion and alias relabeling logic where the collision occurs. I need to view the remainder of `combine()` (and probably `join()` / `table_alias()` too) to see how `change_map` is populated and why it can end up with intersecting keys/values when rhs already has sequential aliases. I’ll print more of `query.py` starting from inside `combine()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+p = Path("django/db/models/sql/query.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+# Find line number of "def combine"
+for i,l in enumerate(lines, 1):
+    if l.startswith("    def combine("):
+        start = i
+        break
+else:
+    raise SystemExit("combine not found")
+end = start + 260
+for n in range(start, end+1):
+    print(f"{n:5d}: {lines[n-1]}")
+PY
+```
+
+THOUGHT: To fix the alias-collision bug, I need to see where `Query.change_aliases()` is called during queryset `|` operations and how `change_map` is produced/used. I’ll search the codebase for `change_aliases(` call sites to understand the flow leading to the failing assertion.
+
+```bash
+cd /testbed && rg -n "change_aliases\(" -S django/db/models
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate all call sites of `change_aliases()` within Django’s ORM code. This will show where alias relabeling is done and help pinpoint the OR-combine path that triggers the assertion.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' "change_aliases(" django/db/models | head -n 50
+```
+
+THOUGHT: There are only two relevant references besides the method definition: one at ~360 and another at ~926 in `query.py`. I need to inspect those sections to understand how `change_map` is generated and applied (especially the logic around alias prefix bumping / relabeling), which is likely where the problematic intersecting old/new aliases are produced.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/sql/query.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+def show(lo, hi):
+    for n in range(lo, hi+1):
+        print(f"{n:5d}: {lines[n-1]}")
+print("=== Around line 360 ===")
+show(320, 420)
+print("\n=== Around line 926 ===")
+show(880, 980)
+PY
+```
+
+THOUGHT: The assertion failure happens in `Query.change_aliases()`, but `Query.combine()` itself doesn’t call it. I need to find where `QuerySet.__or__` (or the queryset combining machinery) calls `Query.change_aliases()` with a `change_map` like `{'T4': 'T5', 'T5': 'T6'}`. Next step is to locate `__or__` implementation and any alias-bumping/relabeling logic around combining querysets.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/query.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+# Find __or__ definition and print a focused window.
+for i,l in enumerate(lines, 1):
+    if l.startswith("    def __or__("):
+        start = i
+        break
+else:
+    raise SystemExit("__or__ not found")
+lo, hi = max(1, start-40), start+120
+for n in range(lo, hi+1):
+    print(f"{n:5d}: {lines[n-1]}")
+PY
+```
+
+THOUGHT: The assertion error reports `Query.change_aliases()` being called with a `change_map` built during query combination, but the currently viewed part of `Query.combine()` doesn’t show any call to `change_aliases()`. The missing part of `combine()` (after the `OR` handling starts) likely performs additional relabeling and is where the problematic `change_map` is applied. I’ll print a tight slice of `query.py` covering the rest of `combine()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/sql/query.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+# Print a limited window that should include the tail of combine().
+for n in range(630, 730):
+    print(f"{n:5d}: {lines[n-1]}")
+PY
+```
+
+THOUGHT: The failing `change_map` (`{'T4': 'T5', 'T5': 'T6'}`) matches the `change_map` built in `Query.combine()`, yet `combine()` itself doesn’t call `change_aliases()`. That implies some code calls `Query.relabeled_clone(change_map)` (which calls `change_aliases()`) using the same map. Next I’ll search for `relabeled_clone(change_map)` call sites to find where a `Query` is being relabeled during combine/OR processing.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' "relabeled_clone(change_map" django/db/models | head -n 50
+```
+
+THOUGHT: Since `Query.change_aliases()` is only invoked via `Query.relabeled_clone()` and `Query.bump_prefix()`, I need to locate where `bump_prefix()` is called (likely when embedding subqueries, e.g., `__in` lookups). Finding those call sites will clarify the path that produces an intersecting `change_map` and inform whether to fix alias generation (preferred) or make `change_aliases()` robust to intersecting mappings.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' "bump_prefix(" django/db/models | head -n 50
+```
+
+THOUGHT: There are two call sites for `bump_prefix()`. The one near 1036 likely relates to cloning or subquery usage; the one near 1797 likely relates to resolving subqueries in lookups. I’ll inspect those sections to see how alias relabeling interacts with OR-combine and whether intersecting `change_map` is expected/avoidable.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/sql/query.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+def show(lo, hi):
+    for n in range(lo, hi+1):
+        print(f"{n:5d}: {lines[n-1]}")
+print("=== Around bump_prefix call at ~1036 ===")
+show(1000, 1060)
+print("\n=== Around bump_prefix call at ~1797 ===")
+show(1760, 1830)
+PY
+```
+
+Need issue now. We'll run one command to print Join.relabeled_clone etc.
+THOUGHT: To understand how alias relabeling is propagated during `Query.combine()` (and whether any `Join`/datastructure cloning ends up calling `Query.change_aliases()`), I need to inspect the `Join` class’ `relabeled_clone()` implementation in `django/db/models/sql/datastructures.py`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/sql/datastructures.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+# Find Join class and relabeled_clone method.
+join_line = next(i for i,l in enumerate(lines,1) if l.startswith("class Join"))
+lo = max(1, join_line-20); hi = join_line+220
+for n in range(lo, hi+1):
+    print(f"{n:5d}: {lines[n-1]}")
+PY
+```
+
+THOUGHT: I need to inspect how `WhereNode.relabel_aliases()` applies a change_map, since `Query.combine()` relies on it. If it applies mappings sequentially, intersecting keys/values could cause double-renames and incorrect results. Understanding this will guide whether we should prevent intersecting mappings (by generating non-conflicting aliases) or make relabeling robust.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/db/models/sql/where.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+# show WhereNode.relabel_aliases and surrounding helpers
+for i,l in enumerate(lines,1):
+    if "def relabel_aliases" in l:
+        start=i-20
+        break
+else:
+    raise SystemExit("not found")
+lo=max(1,start); hi=start+120
+for n in range(lo,hi+1):
+    print(f"{n:5d}: {lines[n-1]}")
+PY
+```
+
+THOUGHT: The crash comes from `Query.change_aliases()` asserting that the relabeling map has no overlap between old aliases (keys) and new aliases (values). During `Query.combine(..., OR)`, `self.join()` can generate new aliases like `T5` that collide with aliases that already exist on the RHS query (e.g. `T5`), producing a `change_map` like `{'T4': 'T5', 'T5': 'T6'}`. The robust fix is to ensure alias generation avoids *all* aliases already used by the RHS when combining. I’ll implement an internal `avoid` parameter on `Query.table_alias()` (and plumb it through `Query.join()`), then use it from `Query.combine()` to prevent creating aliases that exist on the RHS, eliminating key/value intersections and preserving correctness.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+src = path.read_text(encoding="utf-8")
+
+# 1) Update table_alias signature and implementation to support `avoid`.
+old_sig = "def table_alias(self, table_name, create=False, filtered_relation=None):"
+if old_sig not in src:
+    raise SystemExit("Expected table_alias signature not found.")
+src = src.replace(
+    old_sig,
+    "def table_alias(self, table_name, create=False, filtered_relation=None, avoid=None):"
+)
+
+marker = "        # Create a new alias for this table.\n        if alias_list:\n            alias = '%s%d' % (self.alias_prefix, len(self.alias_map) + 1)\n            alias_list.append(alias)\n        else:\n            # The first occurrence of a table uses the table name directly.\n            alias = filtered_relation.alias if filtered_relation is not None else table_name\n            self.table_map[table_name] = [alias]\n        self.alias_refcount[alias] = 1\n        return alias, True"
+if marker not in src:
+    raise SystemExit("Expected table_alias body marker not found (version mismatch).")
+
+replacement = """        # Create a new alias for this table.
+        if avoid is None:
+            avoid = set()
+
+        if alias_list:
+            # Existing table: generate a new unique alias.
+            n = len(self.alias_map) + 1
+            alias = '%s%d' % (self.alias_prefix, n)
+            while alias in self.alias_map or alias in avoid:
+                n += 1
+                alias = '%s%d' % (self.alias_prefix, n)
+            alias_list.append(alias)
+        else:
+            # First occurrence: use the table name (or filtered relation alias)
+            # unless it would clash with existing/avoided aliases.
+            proposed = filtered_relation.alias if filtered_relation is not None else table_name
+            if proposed in self.alias_map or proposed in avoid:
+                n = len(self.alias_map) + 1
+                alias = '%s%d' % (self.alias_prefix, n)
+                while alias in self.alias_map or alias in avoid:
+                    n += 1
+                    alias = '%s%d' % (self.alias_prefix, n)
+            else:
+                alias = proposed
+            self.table_map[table_name] = [alias]
+        self.alias_refcount[alias] = 1
+        return alias, True"""
+src = src.replace(marker, replacement)
+
+# 2) Update join() signature to accept avoid and pass through to table_alias.
+src = src.replace(
+    "    def join(self, join, reuse=None):",
+    "    def join(self, join, reuse=None, avoid=None):",
+)
+src = src.replace(
+    "        alias, _ = self.table_alias(join.table_name, create=True, filtered_relation=join.filtered_relation)\n",
+    "        alias, _ = self.table_alias(join.table_name, create=True, filtered_relation=join.filtered_relation, avoid=avoid)\n",
+)
+
+# 3) In combine(), when adding rhs joins, avoid generating aliases that exist in rhs.
+needle = "            new_alias = self.join(join, reuse=reuse)"
+if needle not in src:
+    raise SystemExit("Expected combine() join() call not found.")
+src = src.replace(needle, "            new_alias = self.join(join, reuse=reuse, avoid=set(rhs.alias_map))")
+
+path.write_text(src, encoding="utf-8")
+print("Patched query.py")
+PY
+```
+
+THOUGHT: I’ve patched alias generation to avoid RHS aliases during OR-combine, but I need to verify the original reproduction no longer triggers the `Query.change_aliases` assertion. I’ll run a minimal in-memory SQLite Django setup that defines the reported models, creates tables, and performs both `qs2 | qs1` and `qs1 | qs2`, ensuring neither raises.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Q
+
+class Baz(models.Model):
+    class Meta:
+        app_label = "app"
+
+class Qux(models.Model):
+    bazes = models.ManyToManyField(Baz, related_name="quxes")
+    class Meta:
+        app_label = "app"
+
+class Foo(models.Model):
+    qux = models.ForeignKey(Qux, on_delete=models.CASCADE, related_name="foos")
+    class Meta:
+        app_label = "app"
+
+class Bar(models.Model):
+    foo = models.ForeignKey(Foo, on_delete=models.CASCADE, related_name="bars")
+    another_foo = models.ForeignKey(Foo, on_delete=models.CASCADE, related_name="other_bars")
+    baz = models.ForeignKey(Baz, on_delete=models.CASCADE, related_name="bars")
+    class Meta:
+        app_label = "app"
+
+with connection.schema_editor() as se:
+    se.create_model(Baz)
+    se.create_model(Qux)
+    se.create_model(Foo)
+    se.create_model(Bar)
+    se.create_model(Qux.bazes.through)
+
+qux = Qux.objects.create()
+qs1 = qux.foos.all()
+qs2 = Foo.objects.filter(
+    Q(bars__baz__in=qux.bazes.all()) | Q(other_bars__baz__in=qux.bazes.all())
+)
+
+# Both directions should work without AssertionError.
+_ = (qs2 | qs1).query.sql_with_params()
+_ = (qs1 | qs2).query.sql_with_params()
+print("OK: no AssertionError; OR combine is commutative for this case.")
+PY
+```
+
+THOUGHT: The repro script failed because `schema_editor.create_model(Qux)` already creates the auto-created M2M through table, so creating `Qux.bazes.through` again causes “table already exists”. I’ll rerun the verification script without explicitly creating the through model, and ensure both `qs2 | qs1` and `qs1 | qs2` compile without raising.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Q
+
+class Baz(models.Model):
+    class Meta:
+        app_label = "app"
+
+class Qux(models.Model):
+    bazes = models.ManyToManyField(Baz, related_name="quxes")
+    class Meta:
+        app_label = "app"
+
+class Foo(models.Model):
+    qux = models.ForeignKey(Qux, on_delete=models.CASCADE, related_name="foos")
+    class Meta:
+        app_label = "app"
+
+class Bar(models.Model):
+    foo = models.ForeignKey(Foo, on_delete=models.CASCADE, related_name="bars")
+    another_foo = models.ForeignKey(Foo, on_delete=models.CASCADE, related_name="other_bars")
+    baz = models.ForeignKey(Baz, on_delete=models.CASCADE, related_name="bars")
+    class Meta:
+        app_label = "app"
+
+with connection.schema_editor() as se:
+    se.create_model(Baz)
+    se.create_model(Qux)  # Creates M2M table as well.
+    se.create_model(Foo)
+    se.create_model(Bar)
+
+qux = Qux.objects.create()
+qs1 = qux.foos.all()
+qs2 = Foo.objects.filter(
+    Q(bars__baz__in=qux.bazes.all()) | Q(other_bars__baz__in=qux.bazes.all())
+)
+
+# Both directions should work without AssertionError during alias relabeling.
+(qs2 | qs1).query.sql_with_params()
+(qs1 | qs2).query.sql_with_params()
+print("OK")
+PY
+```
+
+THOUGHT: My previous verification failed because the dynamically defined models weren’t part of an installed Django app, so reverse relations like `Foo.bars` weren’t registered, causing `FieldError`. I’ll rerun the repro using a dynamically created `app` module with an `AppConfig` included in `INSTALLED_APPS`, so relations are properly set up, and then compile both `(qs2 | qs1)` and `(qs1 | qs2)` to ensure no `AssertionError`.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types, os
+from django.conf import settings
+
+# Dynamically create an "app" module with an AppConfig so models are registered.
+app_mod = types.ModuleType("app")
+apps_mod = types.ModuleType("app.apps")
+models_mod = types.ModuleType("app.models")
+sys.modules["app"] = app_mod
+sys.modules["app.apps"] = apps_mod
+sys.modules["app.models"] = models_mod
+
+from django.apps import AppConfig
+class DynamicAppConfig(AppConfig):
+    name = "app"
+    label = "app"
+    path = os.getcwd()
+apps_mod.DynamicAppConfig = DynamicAppConfig
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes", "app.apps.DynamicAppConfig"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+
+import django
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Q
+
+# Define models with __module__ pointing at app.models.
+class Baz(models.Model):
+    class Meta:
+        app_label = "app"
+        managed = True
+Baz.__module__ = "app.models"
+
+class Qux(models.Model):
+    bazes = models.ManyToManyField("app.Baz", related_name="quxes")
+    class Meta:
+        app_label = "app"
+        managed = True
+Qux.__module__ = "app.models"
+
+class Foo(models.Model):
+    qux = models.ForeignKey("app.Qux", on_delete=models.CASCADE, related_name="foos")
+    class Meta:
+        app_label = "app"
+        managed = True
+Foo.__module__ = "app.models"
+
+class Bar(models.Model):
+    foo = models.ForeignKey("app.Foo", on_delete=models.CASCADE, related_name="bars")
+    another_foo = models.ForeignKey("app.Foo", on_delete=models.CASCADE, related_name="other_bars")
+    baz = models.ForeignKey("app.Baz", on_delete=models.CASCADE, related_name="bars")
+    class Meta:
+        app_label = "app"
+        managed = True
+Bar.__module__ = "app.models"
+
+# Attach to module for completeness.
+models_mod.Baz, models_mod.Qux, models_mod.Foo, models_mod.Bar = Baz, Qux, Foo, Bar
+
+with connection.schema_editor() as se:
+    se.create_model(Baz)
+    se.create_model(Qux)  # Also creates M2M table.
+    se.create_model(Foo)
+    se.create_model(Bar)
+
+qux = Qux.objects.create()
+qs1 = qux.foos.all()
+qs2 = Foo.objects.filter(
+    Q(bars__baz__in=qux.bazes.all()) | Q(other_bars__baz__in=qux.bazes.all())
+)
+
+(qs2 | qs1).query.sql_with_params()
+(qs1 | qs2).query.sql_with_params()
+print("OK: both OR directions compiled without AssertionError.")
+PY
+```
+
+THOUGHT: The fix is implemented, but before submitting I need to review the exact changes for correctness/style and to ensure only intended source files were modified. I’ll show the current git diff.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The full `git diff` likely timed out due to size. I’ll restrict the diff to the single modified file and only show the first ~200 lines so I can quickly review the changes without hitting output/time limits.
+
+```bash
+cd /testbed && git diff -- django/db/models/sql/query.py | sed -n '1,200p'
+```
+
+THOUGHT: The core fix works, but `Query.combine()` currently recomputes `set(rhs.alias_map)` inside the join loop. I’ll make a small efficiency/clarity improvement by computing the RHS alias set once before the loop and reusing it, keeping behavior identical while avoiding repeated work.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+lines = path.read_text(encoding="utf-8").splitlines()
+
+# Insert `rhs_aliases = set(rhs.alias_map)` just before the loop, and replace
+# avoid=set(rhs.alias_map) with avoid=rhs_aliases.
+out = []
+inserted = False
+for i, line in enumerate(lines):
+    out.append(line)
+    if not inserted and line.strip() == "rhs_tables = list(rhs.alias_map)[1:]":
+        out.append("        rhs_aliases = set(rhs.alias_map)")
+        inserted = True
+
+text = "\n".join(out)
+text = text.replace(
+    "            new_alias = self.join(join, reuse=reuse, avoid=set(rhs.alias_map))",
+    "            new_alias = self.join(join, reuse=reuse, avoid=rhs_aliases)",
+)
+
+if not inserted:
+    raise SystemExit("Failed to insert rhs_aliases (pattern not found).")
+if "avoid=rhs_aliases" not in text:
+    raise SystemExit("Failed to update join() call to use rhs_aliases.")
+
+path.write_text(text + "\n", encoding="utf-8")
+print("Updated combine() to reuse rhs_aliases.")
+PY
+```
+
+THOUGHT: I should quickly re-run the same minimal reproduction to ensure the refactor didn’t break anything, and then I’ll prepare the final staged diff for submission.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types, os
+from django.conf import settings
+
+app_mod = types.ModuleType("app")
+apps_mod = types.ModuleType("app.apps")
+models_mod = types.ModuleType("app.models")
+sys.modules["app"] = app_mod
+sys.modules["app.apps"] = apps_mod
+sys.modules["app.models"] = models_mod
+
+from django.apps import AppConfig
+class DynamicAppConfig(AppConfig):
+    name = "app"
+    label = "app"
+    path = os.getcwd()
+apps_mod.DynamicAppConfig = DynamicAppConfig
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes", "app.apps.DynamicAppConfig"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    SECRET_KEY="x",
+)
+
+import django
+django.setup()
+
+from django.db import models, connection
+from django.db.models import Q
+
+class Baz(models.Model):
+    class Meta:
+        app_label = "app"
+        managed = True
+Baz.__module__ = "app.models"
+
+class Qux(models.Model):
+    bazes = models.ManyToManyField("app.Baz", related_name="quxes")
+    class Meta:
+        app_label = "app"
+        managed = True
+Qux.__module__ = "app.models"
+
+class Foo(models.Model):
+    qux = models.ForeignKey("app.Qux", on_delete=models.CASCADE, related_name="foos")
+    class Meta:
+        app_label = "app"
+        managed = True
+Foo.__module__ = "app.models"
+
+class Bar(models.Model):
+    foo = models.ForeignKey("app.Foo", on_delete=models.CASCADE, related_name="bars")
+    another_foo = models.ForeignKey("app.Foo", on_delete=models.CASCADE, related_name="other_bars")
+    baz = models.ForeignKey("app.Baz", on_delete=models.CASCADE, related_name="bars")
+    class Meta:
+        app_label = "app"
+        managed = True
+Bar.__module__ = "app.models"
+
+models_mod.Baz, models_mod.Qux, models_mod.Foo, models_mod.Bar = Baz, Qux, Foo, Bar
+
+with connection.schema_editor() as se:
+    se.create_model(Baz)
+    se.create_model(Qux)
+    se.create_model(Foo)
+    se.create_model(Bar)
+
+qux = Qux.objects.create()
+qs1 = qux.foos.all()
+qs2 = Foo.objects.filter(
+    Q(bars__baz__in=qux.bazes.all()) | Q(other_bars__baz__in=qux.bazes.all())
+)
+
+(qs2 | qs1).query.sql_with_params()
+(qs1 | qs2).query.sql_with_params()
+print("OK")
+PY
+```
+
+THOUGHT: With the fix validated, I’ll stage all changes and show the staged diff as required for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

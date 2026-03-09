@@ -1,0 +1,106 @@
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 1cecb1f79..ac838d44e 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -2663,6 +2663,30 @@ class PropertyDocumenter(DocstringStripSignatureMixin, ClassLevelDocumenter):  #
+                             ) -> bool:
+         return inspect.isproperty(member) and isinstance(parent, ClassDocumenter)
+ 
++    def import_object(self, raiseerror: bool = False) -> bool:
++        ret = super().import_object(raiseerror)
++        if not ret:
++            return ret
++
++        # For ``@classmethod @property`` (py3.9+), importing via getattr() evaluates the
++        # descriptor and returns the computed value, losing the docstring.
++        # Re-fetch the raw descriptor without invoking it.
++        try:
++            import inspect as pyinspect
++            static_obj = pyinspect.getattr_static(self.parent, self.object_name)
++        except Exception:
++            return ret
++
++        if isinstance(static_obj, classmethod):
++            wrapped = getattr(static_obj, '__func__', None)
++            if inspect.isproperty(wrapped):
++                static_obj = wrapped
++
++        if inspect.isproperty(static_obj):
++            self.object = static_obj
++
++        return ret
++
+     def document_members(self, all_members: bool = False) -> None:
+         pass
+ 
+diff --git a/sphinx/ext/autodoc/importer.py b/sphinx/ext/autodoc/importer.py
+index 1a8ea0973..3524c8820 100644
+--- a/sphinx/ext/autodoc/importer.py
++++ b/sphinx/ext/autodoc/importer.py
+@@ -9,6 +9,7 @@
+ """
+ 
+ import importlib
++import inspect
+ import traceback
+ import warnings
+ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+@@ -18,7 +19,7 @@ from sphinx.ext.autodoc.mock import ismock, undecorate
+ from sphinx.pycode import ModuleAnalyzer, PycodeError
+ from sphinx.util import logging
+ from sphinx.util.inspect import (getannotations, getmro, getslots, isclass, isenumclass,
+-                                 safe_getattr)
++                                 isproperty, safe_getattr)
+ 
+ if False:
+     # For type annotation
+@@ -242,6 +243,29 @@ def get_class_members(subject: Any, objpath: List[str], attrgetter: Callable
+     """Get members and attributes of target class."""
+     from sphinx.ext.autodoc import INSTANCEATTR, ObjectMember
+ 
++    def _unwrap_classmethod_property(obj: Any) -> Any:
++        """Unwrap ``classmethod(property(...))`` without invoking the descriptor.
++
++        Since Python 3.9 classmethod can wrap other descriptors.  When it wraps
++        a property, evaluating the attribute via ``getattr()`` returns the computed
++        value (not the descriptor object holding the docstring).  Returning the
++        wrapped property lets autodoc document it correctly.
++        """
++        if isinstance(obj, classmethod):
++            wrapped = getattr(obj, '__func__', None)
++            if isinstance(wrapped, property):
++                return wrapped
++
++            try:
++                from functools import cached_property  # type: ignore
++            except Exception:
++                cached_property = None  # type: ignore
++
++            if cached_property and isinstance(wrapped, cached_property):  # type: ignore[arg-type]
++                return wrapped
++
++        return obj
++
+     # the members directly defined in the class
+     obj_dict = attrgetter(subject, '__dict__', {})
+ 
+@@ -274,7 +298,18 @@ def get_class_members(subject: Any, objpath: List[str], attrgetter: Callable
+     # other members
+     for name in dir(subject):
+         try:
+-            value = attrgetter(subject, name)
++            # Avoid invoking descriptors when it is a classmethod-wrapped property.
++            # Using getattr() would evaluate the property and lose its docstring.
++            try:
++                static_value = inspect.getattr_static(subject, name)
++            except Exception:
++                static_value = None
++
++            static_value = _unwrap_classmethod_property(static_value)
++            if static_value is not None and isproperty(static_value):
++                value = static_value
++            else:
++                value = attrgetter(subject, name)
+             if ismock(value):
+                 value = undecorate(value)
+ 

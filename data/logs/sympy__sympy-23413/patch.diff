@@ -1,0 +1,94 @@
+diff --git a/sympy/polys/matrices/normalforms.py b/sympy/polys/matrices/normalforms.py
+index 30f5534b08..b2fa5c7cd0 100644
+--- a/sympy/polys/matrices/normalforms.py
++++ b/sympy/polys/matrices/normalforms.py
+@@ -204,12 +204,48 @@ def _hermite_normal_form(A):
+     """
+     if not A.domain.is_ZZ:
+         raise DMDomainError('Matrix must be over domain ZZ.')
++
++    m, n = A.shape
++    # The algorithms here work with elementary column operations.
++    Arep = A.to_dense().rep.copy()
++
++    # Cohen's Algorithm 2.4.5 is designed for the case m <= n (and in
++    # particular for full row rank). Historically we have applied essentially
++    # the same loop structure for m > n by only processing the last n rows,
++    # but that can miss pivots when the matrix has full column rank and the
++    # needed pivot entries occur in earlier rows (leading to a too-small HNF
++    # and, after transpose tricks, apparent dropped rows).
++    if m > n:
++        rank = A.convert_to(QQ).rank()
++        if rank == n:
++            k = n
++            for i in range(m - 1, -1, -1):
++                if k == 0:
++                    break
++                k -= 1
++                for j in range(k - 1, -1, -1):
++                    if Arep[i][j] != 0:
++                        u, v, d = _gcdex(Arep[i][k], Arep[i][j])
++                        r, s = Arep[i][k] // d, Arep[i][j] // d
++                        add_columns(Arep, k, j, u, v, -s, r)
++                b = Arep[i][k]
++                if b < 0:
++                    add_columns(Arep, k, k, -1, 0, -1, 0)
++                    b = -b
++                if b == 0:
++                    k += 1
++                else:
++                    for j in range(k + 1, n):
++                        q = Arep[i][j] // b
++                        add_columns(Arep, j, k, 1, -q, 0, 1)
++            return DomainMatrix.from_rep(Arep)[:, k:]
++        # For rank-deficient tall matrices we keep the historical behaviour
++        # (only consider the last n rows).
++
+     # We work one row at a time, starting from the bottom row, and working our
+     # way up. The total number of rows we will consider is min(m, n), where
+     # A is an m x n matrix.
+-    m, n = A.shape
+     rows = min(m, n)
+-    A = A.to_dense().rep.copy()
+     # Our goal is to put pivot entries in the rightmost columns.
+     # Invariant: Before processing each row, k should be the index of the
+     # leftmost column in which we have so far put a pivot.
+@@ -219,17 +255,17 @@ def _hermite_normal_form(A):
+         # k now points to the column in which we want to put a pivot.
+         # We want zeros in all entries to the left of the pivot column.
+         for j in range(k - 1, -1, -1):
+-            if A[i][j] != 0:
++            if Arep[i][j] != 0:
+                 # Replace cols j, k by lin combs of these cols such that, in row i,
+                 # col j has 0, while col k has the gcd of their row i entries. Note
+                 # that this ensures a nonzero entry in col k.
+-                u, v, d = _gcdex(A[i][k], A[i][j])
+-                r, s = A[i][k] // d, A[i][j] // d
+-                add_columns(A, k, j, u, v, -s, r)
+-        b = A[i][k]
++                u, v, d = _gcdex(Arep[i][k], Arep[i][j])
++                r, s = Arep[i][k] // d, Arep[i][j] // d
++                add_columns(Arep, k, j, u, v, -s, r)
++        b = Arep[i][k]
+         # Do not want the pivot entry to be negative.
+         if b < 0:
+-            add_columns(A, k, k, -1, 0, -1, 0)
++            add_columns(Arep, k, k, -1, 0, -1, 0)
+             b = -b
+         # The pivot entry will be 0 iff the row was 0 from the pivot col all the
+         # way to the left. In this case, we are still working on the same pivot
+@@ -241,11 +277,11 @@ def _hermite_normal_form(A):
+         # w.r.t. the pivot as divisor.
+         else:
+             for j in range(k + 1, n):
+-                q = A[i][j] // b
+-                add_columns(A, j, k, 1, -q, 0, 1)
++                q = Arep[i][j] // b
++                add_columns(Arep, j, k, 1, -q, 0, 1)
+     # Finally, the HNF consists of those columns of A in which we succeeded in making
+     # a nonzero pivot.
+-    return DomainMatrix.from_rep(A)[:, k:]
++    return DomainMatrix.from_rep(Arep)[:, k:]
+ 
+ 
+ def _hermite_normal_form_modulo_D(A, D):

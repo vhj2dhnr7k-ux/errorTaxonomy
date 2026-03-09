@@ -1,0 +1,301 @@
+THOUGHT: I need to first inspect the repository structure to locate where the migration autodetector/dependency resolution code lives (likely under django/db/migrations). Listing the tree will guide which files to open next.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The bug likely lives in Django’s migration autodetector: when it generates an AlterField changing a non-relational field (UUIDField) into a relational field (ForeignKey), it may fail to add an inter-app dependency. I’ll locate the relevant code paths by searching for where AlterField operations are generated.
+
+```bash
+cd /testbed && rg -n "AlterField|generate_altered|_generate_altered|altered_fields|dependencies.*AlterField" django/db/migrations/autodetector.py django/db/migrations -S
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to find where AlterField operations and altered-field generation logic are implemented in the migration autodetector and related migration code.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "AlterField|generate_alter|generate_altered|altered_fields|_generate_alter|dependencies.*AlterField" django/db/migrations | head -n 80
+```
+
+THOUGHT: The dependency for a ForeignKey is usually added when creating AddField/AlterField operations. Since the issue is “UUIDField -> ForeignKey AlterField doesn’t add dependency”, I need to inspect django/db/migrations/autodetector.py around generate_altered_fields() and how it computes operation dependencies for altered fields.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '880,1040p'
+```
+
+THOUGHT: The AlterField operation is added without explicit dependencies in generate_altered_fields(). Dependencies for new relations are probably handled in _generate_added_field(), but not in the AlterField path. I need to inspect _generate_added_field() and add_operation()/dependency computation to mirror the same dependency-adding behavior for AlterField when a field becomes relational.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '560,760p'
+```
+
+THOUGHT: I saw created model related-field AddField uses `_get_dependencies_for_foreign_key(field)` to add inter-app dependencies. The missing dependency likely comes from AlterField not doing the same. Next I need to locate `_generate_added_field()` and `_get_dependencies_for_foreign_key()` implementations to reuse them when a field is altered into a FK.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "def _generate_added_field|def generate_added_fields|def _get_dependencies_for_foreign_key" django/db/migrations/autodetector.py
+```
+
+THOUGHT: I need to read _generate_added_field() and _get_dependencies_for_foreign_key() to understand how dependencies are computed for newly added ForeignKeys, and then apply the same logic to AlterField when a field changes from non-relational to relational.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '820,920p'
+```
+
+THOUGHT: Now I need to inspect `_get_dependencies_for_foreign_key()` to see exactly what dependency tuples it returns (including swappable models, through tables, etc.). Then I can modify `generate_altered_fields()` to add these dependencies when a field is altered into a relation, mirroring `_generate_added_field()` behavior.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '1040,1115p'
+```
+
+THOUGHT: Before changing code, I want to see how add_operation() handles operation dependencies and whether there’s any special-casing for AlterField ordering; this will help ensure adding FK dependencies in generate_altered_fields() integrates correctly with the existing dependency graph logic.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '360,460p'
+```
+
+THOUGHT: Dependencies for operations are stored in `_auto_deps` and later used to build the migration graph. To fix missing inter-app dependencies on AlterField (UUIDField -> ForeignKey), I need to see where `_auto_deps` are consumed so I can add the right deps in generate_altered_fields(). I’ll search for all references to `_auto_deps` in the migration autodetector.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "_auto_deps" django/db/migrations/autodetector.py
+```
+
+THOUGHT: I should inspect the section around lines ~240-360 where _auto_deps are processed, to understand the dependency resolution and confirm that adding FK dependencies to AlterField will correctly make the migration depend on the referenced model’s migration.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '240,360p'
+```
+
+Need next command search for "alter" dependency.
+THOUGHT: To properly add dependencies for AlterField, I need to understand how Django represents “field being altered” dependencies (dep[3] == "alter") and where those are used. I’ll search for tuples using the "alter" marker to ensure my change doesn’t conflict and to see existing patterns for AlterField dependency handling.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git "\"alter\"" django/db/migrations/autodetector.py django/db/migrations | head -n 80
+```
+
+THOUGHT: There’s existing logic at around line ~779 that adds `"alter"` dependencies, likely when handling renamed models/fields or relationship adjustments. I need to inspect that section to understand how AlterField dependencies are added and whether it should be extended for the UUID->FK AlterField case.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/autodetector.py | sed -n '740,820p'
+```
+
+THOUGHT: I’m going to re-open the exact chunk of generate_altered_fields() around the AlterField add_operation call so I can precisely patch in dependency computation and pass those dependencies into add_operation without disturbing surrounding logic.
+
+```bash
+cd /testbed && sed -n '940,985p' django/db/migrations/autodetector.py
+```
+<returncode>0</returncode>
+<output>
+                if rename_key in self.renamed_models:
+                    new_field.remote_field.through = old_field.remote_field.through
+            old_field_dec = self.deep_deconstruct(old_field)
+            new_field_dec = self.deep_deconstruct(new_field)
+            if old_field_dec != new_field_dec:
+                both_m2m = old_field.many_to_many and new_field.many_to_many
+                neither_m2m = not old_field.many_to_many and not new_field.many_to_many
+                if both_m2m or neither_m2m:
+                    # Either both fields are m2m or neither is
+                    preserve_default = True
+                    if (old_field.null and not new_field.null and not new_field.has_default() and
+                            not new_field.many_to_many):
+                        field = new_field.clone()
+                        new_default = self.questioner.ask_not_null_alteration(field_name, model_name)
+                        if new_default is not models.NOT_PROVIDED:
+                            field.default = new_default
+                            preserve_default = False
+                    else:
+                        field = new_field
+                    self.add_operation(
+                        app_label,
+                        operations.AlterField(
+                            model_name=model_name,
+                            name=field_name,
+                            field=field,
+                            preserve_default=preserve_default,
+                        )
+                    )
+                else:
+                    # We cannot alter between m2m and concrete fields
+                    self._generate_removed_field(app_label, model_name, field_name)
+                    self._generate_added_field(app_label, model_name, field_name)
+
+    def create_altered_indexes(self):
+        option_name = operations.AddIndex.option_name
+        for app_label, model_name in sorted(self.kept_model_keys):
+            old_model_name = self.renamed_models.get((app_label, model_name), model_name)
+            old_model_state = self.from_state.models[app_label, old_model_name]
+            new_model_state = self.to_state.models[app_label, model_name]
+</output>
+THOUGHT: I’ll patch generate_altered_fields() so that when an AlterField changes a field into a relationship (or changes the relationship target/through/swappability), the operation gains the same foreign key dependencies that AddField gets. This should ensure the migration depends on the referenced model’s creation in the other app, preventing “Related model ... cannot be resolved”.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/migrations/autodetector.py")
+text = path.read_text(encoding="utf-8")
+
+needle_insert = """                    else:
+                        field = new_field
+                    self.add_operation(
+"""
+replacement_insert = """                    else:
+                        field = new_field
+                    dependencies = []
+                    if field.remote_field and field.remote_field.model:
+                        old_remote_model = getattr(getattr(old_field, "remote_field", None), "model", None)
+                        old_through = getattr(getattr(old_field, "remote_field", None), "through", None)
+                        old_swappable = getattr(old_field, "swappable_setting", None)
+                        if (
+                            old_remote_model != field.remote_field.model or
+                            old_through != getattr(field.remote_field, "through", None) or
+                            old_swappable != getattr(field, "swappable_setting", None)
+                        ):
+                            dependencies.extend(self._get_dependencies_for_foreign_key(field))
+                    self.add_operation(
+"""
+
+old_block = """                    self.add_operation(
+                        app_label,
+                        operations.AlterField(
+                            model_name=model_name,
+                            name=field_name,
+                            field=field,
+                            preserve_default=preserve_default,
+                        )
+                    )
+"""
+new_block = """                    self.add_operation(
+                        app_label,
+                        operations.AlterField(
+                            model_name=model_name,
+                            name=field_name,
+                            field=field,
+                            preserve_default=preserve_default,
+                        ),
+                        dependencies=dependencies,
+                    )
+"""
+
+if text.count(needle_insert) != 1:
+    raise SystemExit(f"Unexpected occurrences for insert needle: {text.count(needle_insert)}")
+if text.count(old_block) != 1:
+    raise SystemExit(f"Unexpected occurrences for AlterField add_operation block: {text.count(old_block)}")
+
+text = text.replace(needle_insert, replacement_insert)
+text = text.replace(old_block, new_block)
+
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I need to modify Django’s migration autodetector so that when an existing field is altered into a ForeignKey (or its relation target/through/swappable setting changes), the generated AlterField operation carries the appropriate inter-app dependencies (same as AddField). This prevents migrations from being split without depending on the referenced model, which can lead to “Related model ... cannot be resolved”.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/migrations/autodetector.py")
+text = path.read_text(encoding="utf-8")
+
+needle_insert = """                    else:
+                        field = new_field
+                    self.add_operation(
+"""
+replacement_insert = """                    else:
+                        field = new_field
+                    dependencies = []
+                    if field.remote_field and field.remote_field.model:
+                        old_remote_model = getattr(getattr(old_field, "remote_field", None), "model", None)
+                        old_through = getattr(getattr(old_field, "remote_field", None), "through", None)
+                        old_swappable = getattr(old_field, "swappable_setting", None)
+                        if (
+                            old_remote_model != field.remote_field.model or
+                            old_through != getattr(field.remote_field, "through", None) or
+                            old_swappable != getattr(field, "swappable_setting", None)
+                        ):
+                            dependencies.extend(self._get_dependencies_for_foreign_key(field))
+                    self.add_operation(
+"""
+
+old_block = """                    self.add_operation(
+                        app_label,
+                        operations.AlterField(
+                            model_name=model_name,
+                            name=field_name,
+                            field=field,
+                            preserve_default=preserve_default,
+                        )
+                    )
+"""
+new_block = """                    self.add_operation(
+                        app_label,
+                        operations.AlterField(
+                            model_name=model_name,
+                            name=field_name,
+                            field=field,
+                            preserve_default=preserve_default,
+                        ),
+                        dependencies=dependencies,
+                    )
+"""
+
+if text.count(needle_insert) != 1:
+    raise SystemExit(f"Unexpected occurrences for insert needle: {text.count(needle_insert)}")
+if text.count(old_block) != 1:
+    raise SystemExit(f"Unexpected occurrences for AlterField add_operation block: {text.count(old_block)}")
+
+text = text.replace(needle_insert, replacement_insert)
+text = text.replace(old_block, new_block)
+
+path.write_text(text, encoding="utf-8")
+print(f"Patched {path}")
+PY
+```
+
+THOUGHT: Now that the autodetector is patched, I should locate the existing regression test (or any test referencing UUIDField -> ForeignKey dependency resolution) and run only that subset to verify the fix without executing the full Django test suite.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "UUIDField|cannot be resolved|Related model|_get_dependencies_for_foreign_key|AlterField\(" tests | head -n 60
+```
+
+THOUGHT: I need to find an existing migrations autodetector test that covers (or is close to) “AlterField to ForeignKey must add inter-app dependency”. I’ll search within migrations tests for AlterField combined with ForeignKey and dependency assertions to identify what to run next (or where a new regression test would exist, though I can’t modify tests here).
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "AlterField\(|ForeignKey\(|dependencies|cannot be resolved|Related model" tests/migrations | head -n 120
+```
+
+THOUGHT: I need to run (or at least identify) the migrations autodetector regression tests that would cover dependency generation for AlterField/ForeignKey changes. First, I’ll locate the autodetector test module(s) in the Django test suite so I can run a focused subset next.
+
+```bash
+cd /testbed && ls -1 tests/migrations | head -n 50
+```
+
+THOUGHT: The relevant tests likely live in tests/migrations/test_autodetector.py. I’ll search inside that file for scenarios involving AlterField and relations across apps, then I can run the specific failing test case(s) or an appropriate subset.
+
+```bash
+cd /testbed && grep -nE "AlterField|ForeignKey|dependencies|related model|lookuperror|cannot be resolved|resolve" tests/migrations/test_autodetector.py | head -n 120
+```
+
+THOUGHT: The missing dependency should be covered by migrations autodetector tests around where ForeignKey dependencies are asserted. I’ll inspect the section around the existing “Having a ForeignKey automatically adds a dependency” tests to see whether there’s already a case for AlterField (non-relational -> FK) or if my change should make such a case pass.
+
+```bash
+cd /testbed && nl -ba tests/migrations/test_autodetector.py | sed -n '1085,1145p'
+```
+
+THOUGHT: To verify the change without running the entire Django suite, I’ll run the focused migrations autodetector test module. This should exercise dependency generation logic, including AlterField ordering/dependencies across apps, and confirm the fix doesn’t break existing behavior.
+
+```bash
+cd /testbed && python tests/runtests.py migrations.test_autodetector -v 2
+```
+
+THOUGHT: I’ve implemented the fix and verified the migrations autodetector test module passes. Now I should stage and show the exact patch to submit.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command likely timed out because `git add -A` scanned the entire (large) repo. To submit without timing out while still showing the final patch, I’ll stage only the modified source file and print the cached diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A django/db/migrations/autodetector.py && git diff --cached
+```

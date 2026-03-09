@@ -1,0 +1,117 @@
+THOUGHT: I need to locate where session headers are stored and merged into requests, so first I’ll inspect the repository structure to find the relevant source files (likely under a `requests/` package).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The issue is about `Session.headers` and how headers get prepared for sending. In Requests this logic typically lives in `requests/sessions.py` and/or `requests/models.py` (PreparedRequest). I’ll open `requests/sessions.py` to find where session headers are merged with per-request headers, and where `None` might be converted to the string `"None"`.
+
+```bash
+cd /testbed && sed -n '1,240p' requests/sessions.py
+```
+
+THOUGHT: The merge logic that already removes keys set to `None` is in `merge_setting`, but it only considers `request_setting` values being `None`. Our bug is about setting `session.headers['X']=None`, so we need to see how `Session.prepare_request` uses `merge_setting` and whether session headers with `None` are filtered anywhere. I’ll search for `prepare_request` and header merging in this file.
+
+```bash
+cd /testbed && grep -n "def prepare_request" -n requests/sessions.py && sed -n '240,520p' requests/sessions.py
+```
+
+THOUGHT: The merge logic already deletes keys set to None in *request* headers, but session headers with value None still survive and later get stringified into `"None"`. To decide the best fix location (merge_setting vs PreparedRequest.prepare_headers), I need to inspect how headers are prepared in `PreparedRequest`, especially whether it converts values to strings without filtering None.
+
+```bash
+cd /testbed && grep -n "def prepare_headers" -n requests/models.py && sed -n '1,220p' requests/models.py
+```
+
+THOUGHT: I’ve located `PreparedRequest.prepare_headers` which is likely where header values get coerced into strings. I need to view that function to confirm whether it handles `None` values (it probably does `str(v)`), and then decide whether to filter `None` either here or earlier in `merge_setting` for session dictionaries too.
+
+```bash
+cd /testbed && sed -n '360,460p' requests/models.py
+```
+
+THOUGHT: The session header set to `None` survives merging and reaches `PreparedRequest.prepare_headers`, which currently copies headers verbatim into a `CaseInsensitiveDict`. Later layers stringify the value and `"None"` gets sent. The most general, consistent fix is to treat any header with value `None` as “unset” at the point headers are prepared for sending—i.e., filter them out in `PreparedRequest.prepare_headers`. This will also make direct uses of `PreparedRequest.prepare(headers={...})` behave sensibly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("requests/models.py")
+text = path.read_text(encoding="utf-8")
+
+old = """    def prepare_headers(self, headers):
+        \"\"\"Prepares the given HTTP headers.\"\"\"
+
+        if headers:
+            self.headers = CaseInsensitiveDict((to_native_string(name), value) for name, value in headers.items())
+        else:
+            self.headers = CaseInsensitiveDict()
+"""
+
+new = """    def prepare_headers(self, headers):
+        \"\"\"Prepares the given HTTP headers.\"\"\"
+
+        if headers:
+            # Header values set to None should not be sent.
+            self.headers = CaseInsensitiveDict(
+                (to_native_string(name), value)
+                for name, value in headers.items()
+                if value is not None
+            )
+        else:
+            self.headers = CaseInsensitiveDict()
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting to avoid accidental edit.")
+
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the bug and confirm the fix by creating a small script that prepares a request from a session with a default header set to None and ensures the header is absent (not the string "None"). I’ll run an inline Python snippet using this local `requests` package and inspect the prepared headers.
+
+```bash
+cd /testbed && python - <<'PY'
+import requests
+
+s = requests.Session()
+s.headers['Accept-Encoding'] = None
+
+req = requests.Request('GET', 'http://example.com/')
+prep = s.prepare_request(req)
+
+print('Accept-Encoding' in prep.headers)
+print(prep.headers.get('Accept-Encoding'))
+print('Some headers sample:', {k: prep.headers[k] for k in list(prep.headers)[:5]})
+PY
+```
+
+THOUGHT: The immediate reproduction shows the header is removed, which is desired. I should also ensure existing behavior—removing per-request headers by passing `headers={'X': None}`—still works, and that other code paths aren’t broken. I’ll quickly check a case where session has a header value, request overrides to None: merge_setting should delete it, and prepare_headers will also filter any remaining None (belt and suspenders). I’ll run a quick snippet.
+
+```bash
+cd /testbed && python - <<'PY'
+import requests
+
+s = requests.Session()
+s.headers['X-Test'] = 'abc'
+
+prep = s.prepare_request(requests.Request('GET', 'http://example.com/', headers={'X-Test': None}))
+print('X-Test' in prep.headers, prep.headers.get('X-Test'))
+
+# also: direct per-request with None but no session
+prep2 = requests.Request('GET', 'http://example.com/', headers={'X-Other': None}).prepare()
+print('X-Other' in prep2.headers, prep2.headers.get('X-Other'))
+PY
+```
+
+THOUGHT: The change behaves correctly in both session and non-session preparations. Next I should ensure there are no formatting or syntax issues and view the diff to confirm it’s minimal and only in non-test files. Then I can submit staged diff.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is small and targeted. I’ll now stage the change and provide the final submission diff as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

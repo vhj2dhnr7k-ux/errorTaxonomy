@@ -1,0 +1,797 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/doc/faq.rst b/doc/faq.rst\nindex c817855f8..183695d62 100644\n--- a/doc/faq.rst\n+++ b/doc/faq.rst\n@@ -93,10 +93,9 @@ localized using the following rules:\n \n * value of the PYLINTHOME environment variable if set\n \n-* \".pylint.d\" subdirectory of the user's home directory if it is found\n-\t(not always findable on Windows platforms)\n+* ``$XDG_DATA_HOME/pylint`` (or ``~/.local/share/pylint`` if ``$XDG_DATA_HOME`` is not set)\n \n-* \".pylint.d\" directory in the current directory\n+* ``.pylint.d`` directory in the current directory (fallback used when the home directory cannot be determined)\n \n 3.3 How do I find the option name (for pylintrc) corresponding to a specific command line option?\n --------------------------------------------------------------------------------------------------------\ndiff --git a/pylint/config/__init__.py b/pylint/config/__init__.py\nindex 84774d0e3..9402cd7a7 100644\n--- a/pylint/config/__init__.py\n+++ b/pylint/config/__init__.py\n@@ -56,14 +56,32 @@ __all__ = [\n ]\n \n USER_HOME = os.path.expanduser(\"~\")\n+\n+\n+def _get_default_pylint_home(user_home: str) -> str:\n+    \"\"\"Return the default directory used by pylint to store persistent data.\n+\n+    This follows the XDG Base Directory Specification:\n+    - $XDG_DATA_HOME/pylint, or\n+    - ~/.local/share/pylint when XDG_DATA_HOME is not set.\n+\n+    If the home directory cannot be determined (expanduser(\"~\") == \"~\"),\n+    fallback to a local directory in the current working directory.\n+    \"\"\"\n+    if user_home == \"~\":\n+        return \".pylint.d\"\n+    xdg_data_home = os.environ.get(\"XDG_DATA_HOME\")\n+    if xdg_data_home:\n+        return os.path.join(xdg_data_home, \"pylint\")\n+    return os.path.join(user_home, \".local\", \"share\", \"pylint\")\n+\n+\n if \"PYLINTHOME\" in os.environ:\n     PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n     if USER_HOME == \"~\":\n         USER_HOME = os.path.dirname(PYLINT_HOME)\n-elif USER_HOME == \"~\":\n-    PYLINT_HOME = \".pylint.d\"\n else:\n-    PYLINT_HOME = os.path.join(USER_HOME, \".pylint.d\")\n+    PYLINT_HOME = _get_default_pylint_home(USER_HOME)\n \n \n def _get_pdata_path(base_name, recurs):\n@@ -83,7 +101,7 @@ def load_results(base):\n def save_results(results, base):\n     if not os.path.exists(PYLINT_HOME):\n         try:\n-            os.mkdir(PYLINT_HOME)\n+            os.makedirs(PYLINT_HOME, exist_ok=True)\n         except OSError:\n             print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\n     data_file = _get_pdata_path(base, 1)\n@@ -110,8 +128,7 @@ ENV_HELP = (\n The following environment variables are used:\n     * PYLINTHOME\n     Path to the directory where persistent data for the run will be stored. If\n-not found, it defaults to ~/.pylint.d/ or .pylint.d (in the current working\n-directory).\n+not found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), or .pylint.d (in the current working directory if the home directory cannot be determined).\n     * PYLINTRC\n     Path to the configuration file. See the documentation for the method used\n to search for configuration file.\n",
+    "model_stats": {
+      "instance_cost": 0.1378881,
+      "api_calls": 14
+    },
+    "mini_version": "1.17.2",
+    "config": {
+      "agent": {
+        "system_template": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n",
+        "instance_template": "<pr_description>\nConsider the following PR description:\n{{task}}\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>\n",
+        "timeout_template": "The last command <command>{{action['action']}}</command> timed out and has been killed.\nThe output of the command was:\n <output>\n{{output}}\n</output>\nPlease try another command and make sure to avoid those requiring interactive input.",
+        "format_error_template": "Please always provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions.\n\nPlease format your action in triple backticks as shown in <response_example>.\n\n<response_example>\nHere are some thoughts about why you want to perform the action.\n\n```bash\n<action>\n```\n</response_example>\n\nIf you have completed your assignment, please consult the first message about how to\nsubmit your solution (you will not be able to continue working on this task after that).\n",
+        "action_observation_template": "<returncode>{{output.returncode}}</returncode>\n{% if output.output | length < 10000 -%}\n<output>\n{{ output.output -}}\n</output>\n{%- else -%}\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning>\n{%- set elided_chars = output.output | length - 10000 -%}\n<output_head>\n{{ output.output[:5000] }}\n</output_head>\n<elided_chars>\n{{ elided_chars }} characters elided\n</elided_chars>\n<output_tail>\n{{ output.output[-5000:] }}\n</output_tail>\n{%- endif -%}\n",
+        "action_regex": "```bash\\s*\\n(.*?)\\n```",
+        "step_limit": 250,
+        "cost_limit": 3.0
+      },
+      "model": {
+        "model_name": "@openai/gpt-5.2-2025-12-11",
+        "model_kwargs": {
+          "reasoning_effort": "medium"
+        },
+        "litellm_model_registry": "/home/klieret/litellm_model_registry.json",
+        "litellm_model_name_override": "",
+        "set_cache_control": null,
+        "cost_tracking": "default"
+      },
+      "environment": {
+        "image": "docker.io/swebench/sweb.eval.x86_64.pylint-dev_1776_pylint-4661:latest",
+        "cwd": "/testbed",
+        "env": {
+          "PAGER": "cat",
+          "MANPAGER": "cat",
+          "LESS": "-R",
+          "PIP_PROGRESS_BAR": "off",
+          "TQDM_DISABLE": "1"
+        },
+        "forward_env": [],
+        "timeout": 60,
+        "executable": "docker",
+        "run_args": [
+          "--rm"
+        ],
+        "container_timeout": "2h",
+        "pull_timeout": 120
+      },
+      "agent_type": "minisweagent.run.extra.swebench.ProgressTrackingAgent",
+      "model_type": "minisweagent.models.portkey_model.PortkeyModel",
+      "environment_type": "minisweagent.environments.docker.DockerEnvironment"
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.",
+      "timestamp": 1765479035.6032908
+    },
+    {
+      "role": "user",
+      "content": "<pr_description>\nConsider the following PR description:\nMake pylint XDG Base Directory Specification compliant\nI have this really annoying `.pylint.d` directory in my home folder. From what I can tell (I don't do C or C++), this directory is storing data. \r\n\r\nThe problem with this is, quite simply, that data storage has a designated spot. The `$HOME/.local/share/<PROGRAM_NAME>` folder. This is a part of the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html). A system that designates the folders for specific things like cached files (`$HOME/.cache/<PROGRAM_NAME>`), configuration files (`$HOME/.config/<PROGRAM_NAME>`), and data files (`$HOME/.local/share/<PROGRAM_NAME>`), among other things. The point is to keep user home directories clean and the user sane. \r\n\r\nThis should be pretty easy to implement. Simply change the variables/constants for where these files are made and stored to the appropriate directory. Simple as that, even for a large codebase (if it was done right). \n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>",
+      "timestamp": 1765479035.6047742
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to locate where pylint stores/creates its `.pylint.d` directory in this codebase. First step is to search the repository for references to `.pylint.d` and related path logic so we know what to change to comply with the XDG Base Directory spec.\n\n```bash\ncd /testbed && rg -n --hidden --no-ignore-vcs \"\\\\.pylint\\\\.d|pylint\\\\.d|PYLINTHOME|pylint home|cache dir|XDG\" .\n```",
+      "timestamp": 1765479039.0147407,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2F04bwhEVO3xYFw4v1oC6ncsyr",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to locate where pylint stores/creates its `.pylint.d` directory in this codebase. First step is to search the repository for references to `.pylint.d` and related path logic so we know what to change to comply with the XDG Base Directory spec.\n\n```bash\ncd /testbed && rg -n --hidden --no-ignore-vcs \"\\\\.pylint\\\\.d|pylint\\\\.d|PYLINTHOME|pylint home|cache dir|XDG\" .\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479035,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1416,
+            "completion_tokens": 139,
+            "total_tokens": 1555,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 18,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0027300000000000002
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>127</returncode>\n<output>\nbash: line 1: rg: command not found\n</output>",
+      "timestamp": 1765479042.933979
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: `rg` isn\u2019t available here, so I\u2019ll use `grep -R` to find any references to `.pylint.d`, `PYLINTHOME`, or XDG-related environment variables/paths in the repository to identify where the storage directory is defined.\n\n```bash\ncd /testbed && grep -RIn --exclude-dir=.git --exclude='*.pyc' --exclude-dir=__pycache__ -E '\\.pylint\\.d|PYLINTHOME|XDG_(CACHE|CONFIG|DATA)_HOME|pylint\\.d' .\n```",
+      "timestamp": 1765479046.5188882,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2NAYZtbfJFrWrBe2WdtWlLXZRw",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: `rg` isn\u2019t available here, so I\u2019ll use `grep -R` to find any references to `.pylint.d`, `PYLINTHOME`, or XDG-related environment variables/paths in the repository to identify where the storage directory is defined.\n\n```bash\ncd /testbed && grep -RIn --exclude-dir=.git --exclude='*.pyc' --exclude-dir=__pycache__ -E '\\.pylint\\.d|PYLINTHOME|XDG_(CACHE|CONFIG|DATA)_HOME|pylint\\.d' .\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479043,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1565,
+            "completion_tokens": 146,
+            "total_tokens": 1711,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 13,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0029207499999999997
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n./ChangeLog:4279:    * Create the PYLINTHOME directory when needed, it might fail and lead to\n./pylint/config/__init__.py:59:if \"PYLINTHOME\" in os.environ:\n./pylint/config/__init__.py:60:    PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n./pylint/config/__init__.py:64:    PYLINT_HOME = \".pylint.d\"\n./pylint/config/__init__.py:66:    PYLINT_HOME = os.path.join(USER_HOME, \".pylint.d\")\n./pylint/config/__init__.py:111:    * PYLINTHOME\n./pylint/config/__init__.py:113:not found, it defaults to ~/.pylint.d/ or .pylint.d (in the current working\n./doc/faq.rst:94:* value of the PYLINTHOME environment variable if set\n./doc/faq.rst:96:* \".pylint.d\" subdirectory of the user's home directory if it is found\n./doc/faq.rst:99:* \".pylint.d\" directory in the current directory\n./tests/lint/unittest_lint.py:632:        expected = \".pylint.d\"\n./tests/lint/unittest_lint.py:634:        expected = os.path.join(uhome, \".pylint.d\")\n./tests/lint/unittest_lint.py:638:        pylintd = join(tempfile.gettempdir(), \".pylint.d\")\n./tests/lint/unittest_lint.py:639:        os.environ[\"PYLINTHOME\"] = pylintd\n./tests/lint/unittest_lint.py:649:        del os.environ[\"PYLINTHOME\"]\n</output>",
+      "timestamp": 1765479055.7425096
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The key logic is in `pylint/config/__init__.py`, where `PYLINT_HOME` defaults to `.pylint.d` in CWD or `~/.pylint.d`. I need to inspect that file to understand current behavior and then adjust it to use XDG directories (while likely preserving `PYLINTHOME` override for backwards compatibility).\n\n```bash\ncd /testbed && nl -ba pylint/config/__init__.py | sed -n '1,220p'\n```",
+      "timestamp": 1765479058.5435922,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2Z0LBrDMxADqILYGIrzNy7VuI9",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The key logic is in `pylint/config/__init__.py`, where `PYLINT_HOME` defaults to `.pylint.d` in CWD or `~/.pylint.d`. I need to inspect that file to understand current behavior and then adjust it to use XDG directories (while likely preserving `PYLINTHOME` override for backwards compatibility).\n\n```bash\ncd /testbed && nl -ba pylint/config/__init__.py | sed -n '1,220p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479055,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2091,
+            "completion_tokens": 187,
+            "total_tokens": 2278,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 70,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.004639249999999999
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n     1\t# Copyright (c) 2006-2010, 2012-2014 LOGILAB S.A. (Paris, FRANCE) <contact@logilab.fr>\n     2\t# Copyright (c) 2008 pyves@crater.logilab.fr <pyves@crater.logilab.fr>\n     3\t# Copyright (c) 2013 Google, Inc.\n     4\t# Copyright (c) 2013 John McGehee <jmcgehee@altera.com>\n     5\t# Copyright (c) 2014-2020 Claudiu Popa <pcmanticore@gmail.com>\n     6\t# Copyright (c) 2014 Brett Cannon <brett@python.org>\n     7\t# Copyright (c) 2014 Arun Persaud <arun@nubati.net>\n     8\t# Copyright (c) 2015 Aru Sahni <arusahni@gmail.com>\n     9\t# Copyright (c) 2015 John Kirkham <jakirkham@gmail.com>\n    10\t# Copyright (c) 2015 Ionel Cristian Maries <contact@ionelmc.ro>\n    11\t# Copyright (c) 2016 Erik <erik.eriksson@yahoo.com>\n    12\t# Copyright (c) 2016 Alexander Todorov <atodorov@otb.bg>\n    13\t# Copyright (c) 2016 Moises Lopez <moylop260@vauxoo.com>\n    14\t# Copyright (c) 2017, 2020 hippo91 <guillaume.peillex@gmail.com>\n    15\t# Copyright (c) 2017-2019 Ville Skytt\u00e4 <ville.skytta@iki.fi>\n    16\t# Copyright (c) 2017 ahirnish <ahirnish@gmail.com>\n    17\t# Copyright (c) 2017 \u0141ukasz Rogalski <rogalski.91@gmail.com>\n    18\t# Copyright (c) 2018, 2020 Anthony Sottile <asottile@umich.edu>\n    19\t# Copyright (c) 2018 Jim Robertson <jrobertson98atx@gmail.com>\n    20\t# Copyright (c) 2018 ssolanki <sushobhitsolanki@gmail.com>\n    21\t# Copyright (c) 2018 Bryce Guinta <bryce.paul.guinta@gmail.com>\n    22\t# Copyright (c) 2018 Sushobhit <31987769+sushobhit27@users.noreply.github.com>\n    23\t# Copyright (c) 2018 Gary Tyler McLeod <mail@garytyler.com>\n    24\t# Copyright (c) 2018 Konstantin <Github@pheanex.de>\n    25\t# Copyright (c) 2018 Nick Drozd <nicholasdrozd@gmail.com>\n    26\t# Copyright (c) 2019-2021 Pierre Sassoulas <pierre.sassoulas@gmail.com>\n    27\t# Copyright (c) 2019 Janne R\u00f6nkk\u00f6 <jannero@users.noreply.github.com>\n    28\t# Copyright (c) 2019 Ashley Whetter <ashley@awhetter.co.uk>\n    29\t# Copyright (c) 2019 Hugo van Kemenade <hugovk@users.noreply.github.com>\n    30\t# Copyright (c) 2021 Marc Mueller <30130371+cdce8p@users.noreply.github.com>\n    31\t\n    32\t# Licensed under the GPL: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html\n    33\t# For details: https://github.com/PyCQA/pylint/blob/main/LICENSE\n    34\t\n    35\timport os\n    36\timport pickle\n    37\timport sys\n    38\t\n    39\tfrom pylint.config.configuration_mixin import ConfigurationMixIn\n    40\tfrom pylint.config.find_default_config_files import find_default_config_files\n    41\tfrom pylint.config.man_help_formatter import _ManHelpFormatter\n    42\tfrom pylint.config.option import Option\n    43\tfrom pylint.config.option_manager_mixin import OptionsManagerMixIn\n    44\tfrom pylint.config.option_parser import OptionParser\n    45\tfrom pylint.config.options_provider_mixin import OptionsProviderMixIn, UnsupportedAction\n    46\t\n    47\t__all__ = [\n    48\t    \"ConfigurationMixIn\",\n    49\t    \"find_default_config_files\",\n    50\t    \"_ManHelpFormatter\",\n    51\t    \"Option\",\n    52\t    \"OptionsManagerMixIn\",\n    53\t    \"OptionParser\",\n    54\t    \"OptionsProviderMixIn\",\n    55\t    \"UnsupportedAction\",\n    56\t]\n    57\t\n    58\tUSER_HOME = os.path.expanduser(\"~\")\n    59\tif \"PYLINTHOME\" in os.environ:\n    60\t    PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n    61\t    if USER_HOME == \"~\":\n    62\t        USER_HOME = os.path.dirname(PYLINT_HOME)\n    63\telif USER_HOME == \"~\":\n    64\t    PYLINT_HOME = \".pylint.d\"\n    65\telse:\n    66\t    PYLINT_HOME = os.path.join(USER_HOME, \".pylint.d\")\n    67\t\n    68\t\n    69\tdef _get_pdata_path(base_name, recurs):\n    70\t    base_name = base_name.replace(os.sep, \"_\")\n    71\t    return os.path.join(PYLINT_HOME, f\"{base_name}{recurs}.stats\")\n    72\t\n    73\t\n    74\tdef load_results(base):\n    75\t    data_file = _get_pdata_path(base, 1)\n    76\t    try:\n    77\t        with open(data_file, \"rb\") as stream:\n    78\t            return pickle.load(stream)\n    79\t    except Exception:  # pylint: disable=broad-except\n    80\t        return {}\n    81\t\n    82\t\n    83\tdef save_results(results, base):\n    84\t    if not os.path.exists(PYLINT_HOME):\n    85\t        try:\n    86\t            os.mkdir(PYLINT_HOME)\n    87\t        except OSError:\n    88\t            print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\n    89\t    data_file = _get_pdata_path(base, 1)\n    90\t    try:\n    91\t        with open(data_file, \"wb\") as stream:\n    92\t            pickle.dump(results, stream)\n    93\t    except OSError as ex:\n    94\t        print(f\"Unable to create file {data_file}: {ex}\", file=sys.stderr)\n    95\t\n    96\t\n    97\tdef find_pylintrc():\n    98\t    \"\"\"search the pylint rc file and return its path if it find it, else None\"\"\"\n    99\t    for config_file in find_default_config_files():\n   100\t        if config_file.endswith(\"pylintrc\"):\n   101\t            return config_file\n   102\t\n   103\t    return None\n   104\t\n   105\t\n   106\tPYLINTRC = find_pylintrc()\n   107\t\n   108\tENV_HELP = (\n   109\t    \"\"\"\n   110\tThe following environment variables are used:\n   111\t    * PYLINTHOME\n   112\t    Path to the directory where persistent data for the run will be stored. If\n   113\tnot found, it defaults to ~/.pylint.d/ or .pylint.d (in the current working\n   114\tdirectory).\n   115\t    * PYLINTRC\n   116\t    Path to the configuration file. See the documentation for the method used\n   117\tto search for configuration file.\n   118\t\"\"\"\n   119\t    % globals()  # type: ignore\n   120\t)\n</output>",
+      "timestamp": 1765479058.807368
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The default `PYLINT_HOME` is currently `~/.pylint.d` (or `.pylint.d` when `~` can\u2019t be resolved). To comply with the XDG Base Directory spec, persistent data should default to `$XDG_DATA_HOME/pylint` (or `~/.local/share/pylint` if `XDG_DATA_HOME` is unset), while still honoring `PYLINTHOME` if set and keeping the no-home fallback behavior. I\u2019ll update the initialization logic in `pylint/config/__init__.py` accordingly and keep `USER_HOME` coherent.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport re\nfrom pathlib import Path\n\npath = Path(\"pylint/config/__init__.py\")\nsrc = path.read_text(encoding=\"utf-8\")\n\npattern = re.compile(\n    r\"\"\"\nUSER_HOME\\s*=\\s*os\\.path\\.expanduser\\(\"~\"\\)\\n\nif\\s+\"PYLINTHOME\"\\s+in\\s+os\\.environ:\\n\n    \\s*PYLINT_HOME\\s*=\\s*os\\.environ\\[\"PYLINTHOME\"\\]\\n\n    \\s*if\\s+USER_HOME\\s*==\\s*\"~\":\\n\n        \\s*USER_HOME\\s*=\\s*os\\.path\\.dirname\\(PYLINT_HOME\\)\\n\nelif\\s+USER_HOME\\s*==\\s*\"~\":\\n\n    \\s*PYLINT_HOME\\s*=\\s*\"\\.pylint\\.d\"\\n\nelse:\\n\n    \\s*PYLINT_HOME\\s*=\\s*os\\.path\\.join\\(USER_HOME,\\s*\"\\.pylint\\.d\"\\)\\n\n\"\"\".strip(\"\\n\"),\n    re.VERBOSE,\n)\n\nreplacement = \"\"\"USER_HOME = os.path.expanduser(\"~\")\n\n\ndef _get_default_pylint_home(user_home: str) -> str:\n    \\\"\"\"Return the default directory used by pylint to store persistent data.\n\n    This follows the XDG Base Directory Specification:\n    - $XDG_DATA_HOME/pylint, or\n    - ~/.local/share/pylint when XDG_DATA_HOME is not set.\n\n    If the home directory cannot be determined (expanduser(\"~\") == \"~\"),\n    fallback to a local directory in the current working directory.\n    \\\"\"\"\n    if user_home == \"~\":\n        return \".pylint.d\"\n    xdg_data_home = os.environ.get(\"XDG_DATA_HOME\")\n    if xdg_data_home:\n        return os.path.join(xdg_data_home, \"pylint\")\n    return os.path.join(user_home, \".local\", \"share\", \"pylint\")\n\n\nif \"PYLINTHOME\" in os.environ:\n    PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n    if USER_HOME == \"~\":\n        USER_HOME = os.path.dirname(PYLINT_HOME)\nelse:\n    PYLINT_HOME = _get_default_pylint_home(USER_HOME)\n\"\"\"\n\nnew_src, n = pattern.subn(replacement, src, count=1)\nif n != 1:\n    raise SystemExit(f\"Expected to replace 1 block, replaced {n} blocks.\")\n\npath.write_text(new_src, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765479084.0840414,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2c4Pnwi2RPnnDn3YnkEBbBZLNl",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The default `PYLINT_HOME` is currently `~/.pylint.d` (or `.pylint.d` when `~` can\u2019t be resolved). To comply with the XDG Base Directory spec, persistent data should default to `$XDG_DATA_HOME/pylint` (or `~/.local/share/pylint` if `XDG_DATA_HOME` is unset), while still honoring `PYLINTHOME` if set and keeping the no-home fallback behavior. I\u2019ll update the initialization logic in `pylint/config/__init__.py` accordingly and keep `USER_HOME` coherent.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport re\nfrom pathlib import Path\n\npath = Path(\"pylint/config/__init__.py\")\nsrc = path.read_text(encoding=\"utf-8\")\n\npattern = re.compile(\n    r\"\"\"\nUSER_HOME\\s*=\\s*os\\.path\\.expanduser\\(\"~\"\\)\\n\nif\\s+\"PYLINTHOME\"\\s+in\\s+os\\.environ:\\n\n    \\s*PYLINT_HOME\\s*=\\s*os\\.environ\\[\"PYLINTHOME\"\\]\\n\n    \\s*if\\s+USER_HOME\\s*==\\s*\"~\":\\n\n        \\s*USER_HOME\\s*=\\s*os\\.path\\.dirname\\(PYLINT_HOME\\)\\n\nelif\\s+USER_HOME\\s*==\\s*\"~\":\\n\n    \\s*PYLINT_HOME\\s*=\\s*\"\\.pylint\\.d\"\\n\nelse:\\n\n    \\s*PYLINT_HOME\\s*=\\s*os\\.path\\.join\\(USER_HOME,\\s*\"\\.pylint\\.d\"\\)\\n\n\"\"\".strip(\"\\n\"),\n    re.VERBOSE,\n)\n\nreplacement = \"\"\"USER_HOME = os.path.expanduser(\"~\")\n\n\ndef _get_default_pylint_home(user_home: str) -> str:\n    \\\"\"\"Return the default directory used by pylint to store persistent data.\n\n    This follows the XDG Base Directory Specification:\n    - $XDG_DATA_HOME/pylint, or\n    - ~/.local/share/pylint when XDG_DATA_HOME is not set.\n\n    If the home directory cannot be determined (expanduser(\"~\") == \"~\"),\n    fallback to a local directory in the current working directory.\n    \\\"\"\"\n    if user_home == \"~\":\n        return \".pylint.d\"\n    xdg_data_home = os.environ.get(\"XDG_DATA_HOME\")\n    if xdg_data_home:\n        return os.path.join(xdg_data_home, \"pylint\")\n    return os.path.join(user_home, \".local\", \"share\", \"pylint\")\n\n\nif \"PYLINTHOME\" in os.environ:\n    PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n    if USER_HOME == \"~\":\n        USER_HOME = os.path.dirname(PYLINT_HOME)\nelse:\n    PYLINT_HOME = _get_default_pylint_home(USER_HOME)\n\"\"\"\n\nnew_src, n = pattern.subn(replacement, src, count=1)\nif n != 1:\n    raise SystemExit(f\"Expected to replace 1 block, replaced {n} blocks.\")\n\npath.write_text(new_src, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479058,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 3973,
+            "completion_tokens": 1337,
+            "total_tokens": 5310,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 627,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.015730749999999998
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479087.9568365
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now that the default location is XDG-based, `save_results()` must be able to create nested directories (e.g., `~/.local/share/pylint`) reliably; `os.mkdir` can fail if parent directories don\u2019t exist. I\u2019ll update the directory creation to use `os.makedirs(..., exist_ok=True)` and then re-open the file section to confirm it\u2019s correct.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\nimport re\n\np = Path(\"pylint/config/__init__.py\")\ns = p.read_text(encoding=\"utf-8\")\n\n# Replace the mkdir block with makedirs (keep error reporting behaviour).\ns2, n = re.subn(\n    r\"\"\"if not os\\.path\\.exists\\(PYLINT_HOME\\):\n\\s*try:\n\\s*os\\.mkdir\\(PYLINT_HOME\\)\n\\s*except OSError:\n\\s*print\\(\"Unable to create directory %s\" % PYLINT_HOME, file=sys\\.stderr\\)\"\"\",\n    \"\"\"if not os.path.exists(PYLINT_HOME):\n        try:\n            os.makedirs(PYLINT_HOME, exist_ok=True)\n        except OSError:\n            print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\"\"\",\n    s,\n    count=1,\n)\n\nif n != 1:\n    raise SystemExit(f\"Expected to replace 1 mkdir block, replaced {n} blocks.\")\n\np.write_text(s2, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765479098.1242936,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg36LjxdZPcxRtXU6KYM15ieQL4b",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now that the default location is XDG-based, `save_results()` must be able to create nested directories (e.g., `~/.local/share/pylint`) reliably; `os.mkdir` can fail if parent directories don\u2019t exist. I\u2019ll update the directory creation to use `os.makedirs(..., exist_ok=True)` and then re-open the file section to confirm it\u2019s correct.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\nimport re\n\np = Path(\"pylint/config/__init__.py\")\ns = p.read_text(encoding=\"utf-8\")\n\n# Replace the mkdir block with makedirs (keep error reporting behaviour).\ns2, n = re.subn(\n    r\"\"\"if not os\\.path\\.exists\\(PYLINT_HOME\\):\n\\s*try:\n\\s*os\\.mkdir\\(PYLINT_HOME\\)\n\\s*except OSError:\n\\s*print\\(\"Unable to create directory %s\" % PYLINT_HOME, file=sys\\.stderr\\)\"\"\",\n    \"\"\"if not os.path.exists(PYLINT_HOME):\n        try:\n            os.makedirs(PYLINT_HOME, exist_ok=True)\n        except OSError:\n            print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\"\"\",\n    s,\n    count=1,\n)\n\nif n != 1:\n    raise SystemExit(f\"Expected to replace 1 mkdir block, replaced {n} blocks.\")\n\np.write_text(s2, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479088,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 4699,
+            "completion_tokens": 709,
+            "total_tokens": 5408,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 377,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01350125
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479098.5683074
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I should update the help text (`ENV_HELP`) since it still documents the old default of `~/.pylint.d` or `.pylint.d`. I\u2019ll edit those lines to mention the new XDG default with fallback behavior, without touching test/config files.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\nimport re\n\np = Path(\"pylint/config/__init__.py\")\ns = p.read_text(encoding=\"utf-8\")\n\ns2, n = re.subn(\n    r\"not found, it defaults to ~/.pylint\\.d/ or \\.pylint\\.d \\(in the current working\\s+directory\\)\\.\",\n    \"not found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), \"\n    \"or .pylint.d (in the current working directory if the home directory cannot be determined).\",\n    s,\n    count=1,\n)\n\nif n != 1:\n    raise SystemExit(f\"Expected to update ENV_HELP once, updated {n} times.\")\n\np.write_text(s2, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765479102.5279067,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3G6agxPIGSVDjf8kBoMooHSVgc",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I should update the help text (`ENV_HELP`) since it still documents the old default of `~/.pylint.d` or `.pylint.d`. I\u2019ll edit those lines to mention the new XDG default with fallback behavior, without touching test/config files.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\nimport re\n\np = Path(\"pylint/config/__init__.py\")\ns = p.read_text(encoding=\"utf-8\")\n\ns2, n = re.subn(\n    r\"not found, it defaults to ~/.pylint\\.d/ or \\.pylint\\.d \\(in the current working\\s+directory\\)\\.\",\n    \"not found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), \"\n    \"or .pylint.d (in the current working directory if the home directory cannot be determined).\",\n    s,\n    count=1,\n)\n\nif n != 1:\n    raise SystemExit(f\"Expected to update ENV_HELP once, updated {n} times.\")\n\np.write_text(s2, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479098,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 5047,
+            "completion_tokens": 251,
+            "total_tokens": 5298,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 3712
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00649985
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479102.827657
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Since tests cannot be modified, I need to ensure this change doesn\u2019t break runtime basics. I\u2019ll quickly inspect the updated section for correctness (imports, indentation, docstring, logic) and then run a minimal import + save/load smoke test with a temporary XDG_DATA_HOME to ensure it writes under the expected directory and creates parents.\n\n```bash\ncd /testbed && nl -ba pylint/config/__init__.py | sed -n '45,140p'\n```",
+      "timestamp": 1765479105.4518354,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3LGCtuP2LuOTexbXnGeyanmIM6",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Since tests cannot be modified, I need to ensure this change doesn\u2019t break runtime basics. I\u2019ll quickly inspect the updated section for correctness (imports, indentation, docstring, logic) and then run a minimal import + save/load smoke test with a temporary XDG_DATA_HOME to ensure it writes under the expected directory and creates parents.\n\n```bash\ncd /testbed && nl -ba pylint/config/__init__.py | sed -n '45,140p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479103,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 5320,
+            "completion_tokens": 102,
+            "total_tokens": 5422,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.010738000000000001
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n    45\tfrom pylint.config.options_provider_mixin import OptionsProviderMixIn, UnsupportedAction\n    46\t\n    47\t__all__ = [\n    48\t    \"ConfigurationMixIn\",\n    49\t    \"find_default_config_files\",\n    50\t    \"_ManHelpFormatter\",\n    51\t    \"Option\",\n    52\t    \"OptionsManagerMixIn\",\n    53\t    \"OptionParser\",\n    54\t    \"OptionsProviderMixIn\",\n    55\t    \"UnsupportedAction\",\n    56\t]\n    57\t\n    58\tUSER_HOME = os.path.expanduser(\"~\")\n    59\t\n    60\t\n    61\tdef _get_default_pylint_home(user_home: str) -> str:\n    62\t    \"\"\"Return the default directory used by pylint to store persistent data.\n    63\t\n    64\t    This follows the XDG Base Directory Specification:\n    65\t    - $XDG_DATA_HOME/pylint, or\n    66\t    - ~/.local/share/pylint when XDG_DATA_HOME is not set.\n    67\t\n    68\t    If the home directory cannot be determined (expanduser(\"~\") == \"~\"),\n    69\t    fallback to a local directory in the current working directory.\n    70\t    \"\"\"\n    71\t    if user_home == \"~\":\n    72\t        return \".pylint.d\"\n    73\t    xdg_data_home = os.environ.get(\"XDG_DATA_HOME\")\n    74\t    if xdg_data_home:\n    75\t        return os.path.join(xdg_data_home, \"pylint\")\n    76\t    return os.path.join(user_home, \".local\", \"share\", \"pylint\")\n    77\t\n    78\t\n    79\tif \"PYLINTHOME\" in os.environ:\n    80\t    PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n    81\t    if USER_HOME == \"~\":\n    82\t        USER_HOME = os.path.dirname(PYLINT_HOME)\n    83\telse:\n    84\t    PYLINT_HOME = _get_default_pylint_home(USER_HOME)\n    85\t\n    86\t\n    87\tdef _get_pdata_path(base_name, recurs):\n    88\t    base_name = base_name.replace(os.sep, \"_\")\n    89\t    return os.path.join(PYLINT_HOME, f\"{base_name}{recurs}.stats\")\n    90\t\n    91\t\n    92\tdef load_results(base):\n    93\t    data_file = _get_pdata_path(base, 1)\n    94\t    try:\n    95\t        with open(data_file, \"rb\") as stream:\n    96\t            return pickle.load(stream)\n    97\t    except Exception:  # pylint: disable=broad-except\n    98\t        return {}\n    99\t\n   100\t\n   101\tdef save_results(results, base):\n   102\t    if not os.path.exists(PYLINT_HOME):\n   103\t        try:\n   104\t            os.makedirs(PYLINT_HOME, exist_ok=True)\n   105\t        except OSError:\n   106\t            print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\n   107\t    data_file = _get_pdata_path(base, 1)\n   108\t    try:\n   109\t        with open(data_file, \"wb\") as stream:\n   110\t            pickle.dump(results, stream)\n   111\t    except OSError as ex:\n   112\t        print(f\"Unable to create file {data_file}: {ex}\", file=sys.stderr)\n   113\t\n   114\t\n   115\tdef find_pylintrc():\n   116\t    \"\"\"search the pylint rc file and return its path if it find it, else None\"\"\"\n   117\t    for config_file in find_default_config_files():\n   118\t        if config_file.endswith(\"pylintrc\"):\n   119\t            return config_file\n   120\t\n   121\t    return None\n   122\t\n   123\t\n   124\tPYLINTRC = find_pylintrc()\n   125\t\n   126\tENV_HELP = (\n   127\t    \"\"\"\n   128\tThe following environment variables are used:\n   129\t    * PYLINTHOME\n   130\t    Path to the directory where persistent data for the run will be stored. If\n   131\tnot found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), or .pylint.d (in the current working directory if the home directory cannot be determined).\n   132\t    * PYLINTRC\n   133\t    Path to the configuration file. See the documentation for the method used\n   134\tto search for configuration file.\n   135\t\"\"\"\n   136\t    % globals()  # type: ignore\n   137\t)\n</output>",
+      "timestamp": 1765479107.385701
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The code looks syntactically fine. Next I\u2019ll run a small Python snippet that sets XDG_DATA_HOME to a temporary directory, imports `pylint.config` and calls `save_results`/`load_results` to verify it creates `$XDG_DATA_HOME/pylint` and writes/reads the stats file as expected.\n\n```bash\ncd /testbed && python - <<'PY'\nimport os, tempfile, shutil\nfrom pathlib import Path\n\ntmp = tempfile.mkdtemp(prefix=\"xdgdata_\")\ntry:\n    os.environ.pop(\"PYLINTHOME\", None)\n    os.environ[\"XDG_DATA_HOME\"] = tmp\n\n    import importlib\n    cfg = importlib.import_module(\"pylint.config\")\n\n    print(\"PYLINT_HOME:\", cfg.PYLINT_HOME)\n    assert cfg.PYLINT_HOME == os.path.join(tmp, \"pylint\")\n\n    base = \"myproj\"\n    cfg.save_results({\"a\": 1}, base)\n    p = Path(cfg.PYLINT_HOME)\n    assert p.exists() and p.is_dir()\n    loaded = cfg.load_results(base)\n    print(\"loaded:\", loaded)\n    assert loaded == {\"a\": 1}\n\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\nPY\n```",
+      "timestamp": 1765479111.695997,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3PkD9CQf3XDjUMmpLwKJzLxD60",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The code looks syntactically fine. Next I\u2019ll run a small Python snippet that sets XDG_DATA_HOME to a temporary directory, imports `pylint.config` and calls `save_results`/`load_results` to verify it creates `$XDG_DATA_HOME/pylint` and writes/reads the stats file as expected.\n\n```bash\ncd /testbed && python - <<'PY'\nimport os, tempfile, shutil\nfrom pathlib import Path\n\ntmp = tempfile.mkdtemp(prefix=\"xdgdata_\")\ntry:\n    os.environ.pop(\"PYLINTHOME\", None)\n    os.environ[\"XDG_DATA_HOME\"] = tmp\n\n    import importlib\n    cfg = importlib.import_module(\"pylint.config\")\n\n    print(\"PYLINT_HOME:\", cfg.PYLINT_HOME)\n    assert cfg.PYLINT_HOME == os.path.join(tmp, \"pylint\")\n\n    base = \"myproj\"\n    cfg.save_results({\"a\": 1}, base)\n    p = Path(cfg.PYLINT_HOME)\n    assert p.exists() and p.is_dir()\n    loaded = cfg.load_results(base)\n    print(\"loaded:\", loaded)\n    assert loaded == {\"a\": 1}\n\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479107,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 6471,
+            "completion_tokens": 269,
+            "total_tokens": 6740,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01509025
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nPYLINT_HOME: /tmp/xdgdata_i8sbwocm/pylint\nloaded: {'a': 1}\n</output>",
+      "timestamp": 1765479114.8476694
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The runtime behavior is now XDG-compliant, but the repository documentation still mentions the legacy `.pylint.d` defaults (see `doc/faq.rst` from the earlier grep). I should update that doc text to match the new default search order while keeping mention of `PYLINTHOME` and the fallback when no home dir is resolvable.\n\n```bash\ncd /testbed && nl -ba doc/faq.rst | sed -n '70,120p'\n```",
+      "timestamp": 1765479119.981994,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3XjJSf06DcEqmFuvECk5HmBM1f",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The runtime behavior is now XDG-compliant, but the repository documentation still mentions the legacy `.pylint.d` defaults (see `doc/faq.rst` from the earlier grep). I should update that doc text to match the new default search order while keeping mention of `PYLINTHOME` and the fallback when no home dir is resolvable.\n\n```bash\ncd /testbed && nl -ba doc/faq.rst | sed -n '70,120p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479115,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 6791,
+            "completion_tokens": 266,
+            "total_tokens": 7057,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 152,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.014012249999999999
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n    70\t\"pylint directory/mymodule.py\" will work if \"directory\" is a python\n    71\tpackage (i.e. has an __init__.py file), an implicit namespace package\n    72\tor if \"directory\" is in the python path.\n    73\t\n    74\t\"pylint /whatever/directory/mymodule.py\" will work if either:\n    75\t\n    76\t\t- \"/whatever/directory\" is in the python path\n    77\t\n    78\t\t- your cwd is \"/whatever/directory\"\n    79\t\n    80\t\t- \"directory\" is a python package and \"/whatever\" is in the python\n    81\t          path\n    82\t\n    83\t        - \"directory\" is an implicit namespace package and is in the python path.\n    84\t\n    85\t\t- \"directory\" is a python package and your cwd is \"/whatever\" and so\n    86\t          on...\n    87\t\n    88\t3.2 Where is the persistent data stored to compare between successive runs?\n    89\t----------------------------------------------------------------------------\n    90\t\n    91\tAnalysis data are stored as a pickle file in a directory which is\n    92\tlocalized using the following rules:\n    93\t\n    94\t* value of the PYLINTHOME environment variable if set\n    95\t\n    96\t* \".pylint.d\" subdirectory of the user's home directory if it is found\n    97\t\t(not always findable on Windows platforms)\n    98\t\n    99\t* \".pylint.d\" directory in the current directory\n   100\t\n   101\t3.3 How do I find the option name (for pylintrc) corresponding to a specific command line option?\n   102\t--------------------------------------------------------------------------------------------------------\n   103\t\n   104\tYou can always generate a sample pylintrc file with --generate-rcfile\n   105\tEvery option present on the command line before this will be included in\n   106\tthe rc file\n   107\t\n   108\tFor example::\n   109\t\n   110\t\tpylint --disable=bare-except,invalid-name --class-rgx='[A-Z][a-z]+' --generate-rcfile\n   111\t\n   112\t3.4 I'd rather not run Pylint from the command line. Can I integrate it with my editor?\n   113\t---------------------------------------------------------------------------------------\n   114\t\n   115\tMuch probably. Read :ref:`ide-integration`\n   116\t\n   117\t\n   118\t4. Message Control\n   119\t==================\n   120\t\n</output>",
+      "timestamp": 1765479123.828993
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The FAQ still documents the old `.pylint.d` home-directory default. I\u2019ll update that section to reflect the new XDG-compliant default: `PYLINTHOME` if set, otherwise `$XDG_DATA_HOME/pylint` (or `~/.local/share/pylint`), with `.pylint.d` in the current directory only as a fallback when the home directory can\u2019t be determined.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\nimport re\n\np = Path(\"doc/faq.rst\")\ns = p.read_text(encoding=\"utf-8\")\n\nold = re.compile(\n    r\"\"\"\\* value of the PYLINTHOME environment variable if set\n\n\\* \"\\.pylint\\.d\" subdirectory of the user's home directory if it is found\n\\t*\\(not always findable on Windows platforms\\)\n\n\\* \"\\.pylint\\.d\" directory in the current directory\n\"\"\",\n    re.M,\n)\n\nnew = \"\"\"* value of the PYLINTHOME environment variable if set\n\n* ``$XDG_DATA_HOME/pylint`` (or ``~/.local/share/pylint`` if ``$XDG_DATA_HOME`` is not set)\n\n* ``.pylint.d`` directory in the current directory (fallback used when the home directory cannot be determined)\n\"\"\"\n\ns2, n = old.subn(new, s, count=1)\nif n != 1:\n    raise SystemExit(f\"Failed to update FAQ block (replaced {n} occurrences).\")\n\np.write_text(s2, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765479131.0434763,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3gY0LhMwjW0Fgdmu5yD2ZiX2EL",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The FAQ still documents the old `.pylint.d` home-directory default. I\u2019ll update that section to reflect the new XDG-compliant default: `PYLINTHOME` if set, otherwise `$XDG_DATA_HOME/pylint` (or `~/.local/share/pylint`), with `.pylint.d` in the current directory only as a fallback when the home directory can\u2019t be determined.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom pathlib import Path\nimport re\n\np = Path(\"doc/faq.rst\")\ns = p.read_text(encoding=\"utf-8\")\n\nold = re.compile(\n    r\"\"\"\\* value of the PYLINTHOME environment variable if set\n\n\\* \"\\.pylint\\.d\" subdirectory of the user's home directory if it is found\n\\t*\\(not always findable on Windows platforms\\)\n\n\\* \"\\.pylint\\.d\" directory in the current directory\n\"\"\",\n    re.M,\n)\n\nnew = \"\"\"* value of the PYLINTHOME environment variable if set\n\n* ``$XDG_DATA_HOME/pylint`` (or ``~/.local/share/pylint`` if ``$XDG_DATA_HOME`` is not set)\n\n* ``.pylint.d`` directory in the current directory (fallback used when the home directory cannot be determined)\n\"\"\"\n\ns2, n = old.subn(new, s, count=1)\nif n != 1:\n    raise SystemExit(f\"Failed to update FAQ block (replaced {n} occurrences).\")\n\np.write_text(s2, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479124,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7498,
+            "completion_tokens": 459,
+            "total_tokens": 7957,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 105,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 5120
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0065275
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479133.8294787
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Tests in this repo likely still assert the legacy `.pylint.d` defaults, but we are not allowed to modify tests. For submission, I\u2019ll just provide the code changes; still, I should scan for any other mentions of `~/.pylint.d` or `.pylint.d` in non-test files that may need updating (docs, changelog). I\u2019ll use grep excluding tests.\n\n```bash\ncd /testbed && grep -RIn --exclude-dir=.git --exclude-dir=tests --exclude='*.pyc' --exclude-dir=__pycache__ -E '(\\.pylint\\.d|~\\/\\.pylint\\.d|PYLINTHOME)' .\n```",
+      "timestamp": 1765479136.1649404,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3pZwabtXoSYtZKI79sXb0r3OXE",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Tests in this repo likely still assert the legacy `.pylint.d` defaults, but we are not allowed to modify tests. For submission, I\u2019ll just provide the code changes; still, I should scan for any other mentions of `~/.pylint.d` or `.pylint.d` in non-test files that may need updating (docs, changelog). I\u2019ll use grep excluding tests.\n\n```bash\ncd /testbed && grep -RIn --exclude-dir=.git --exclude-dir=tests --exclude='*.pyc' --exclude-dir=__pycache__ -E '(\\.pylint\\.d|~\\/\\.pylint\\.d|PYLINTHOME)' .\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479133,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7868,
+            "completion_tokens": 154,
+            "total_tokens": 8022,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.015925
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n./pylint/config/__init__.py:72:        return \".pylint.d\"\n./pylint/config/__init__.py:79:if \"PYLINTHOME\" in os.environ:\n./pylint/config/__init__.py:80:    PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n./pylint/config/__init__.py:129:    * PYLINTHOME\n./pylint/config/__init__.py:131:not found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), or .pylint.d (in the current working directory if the home directory cannot be determined).\n./doc/faq.rst:94:* value of the PYLINTHOME environment variable if set\n./doc/faq.rst:98:* ``.pylint.d`` directory in the current directory (fallback used when the home directory cannot be determined)\n./ChangeLog:4279:    * Create the PYLINTHOME directory when needed, it might fail and lead to\n</output>",
+      "timestamp": 1765479138.1436086
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Before submitting, I want to ensure the modified files are syntactically valid across the codebase. Running `compileall` is a quick safety check that doesn\u2019t touch tests/config and catches indentation/syntax errors introduced by my edits.\n\n```bash\ncd /testbed && python -m compileall -q pylint\n```",
+      "timestamp": 1765479144.1976027,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg3u9xS4bIKoXRBhGhuQhkNkYd60",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Before submitting, I want to ensure the modified files are syntactically valid across the codebase. Running `compileall` is a quick safety check that doesn\u2019t touch tests/config and catches indentation/syntax errors introduced by my edits.\n\n```bash\ncd /testbed && python -m compileall -q pylint\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479138,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 8265,
+            "completion_tokens": 306,
+            "total_tokens": 8571,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 228,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 6656
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00717255
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479166.2940097
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I\u2019ll review the git diff to ensure only intended non-test, non-config changes were made: `pylint/config/__init__.py` and documentation `doc/faq.rst`. Then I can stage and submit.\n\n```bash\ncd /testbed && git diff\n```",
+      "timestamp": 1765479168.19812,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg4MZyKv0NgmepcEVvnB7e9lA6yP",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now I\u2019ll review the git diff to ensure only intended non-test, non-config changes were made: `pylint/config/__init__.py` and documentation `doc/faq.rst`. Then I can stage and submit.\n\n```bash\ncd /testbed && git diff\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479166,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 8359,
+            "completion_tokens": 65,
+            "total_tokens": 8424,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 6784
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0048534500000000005
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndiff --git a/doc/faq.rst b/doc/faq.rst\nindex c817855f8..183695d62 100644\n--- a/doc/faq.rst\n+++ b/doc/faq.rst\n@@ -93,10 +93,9 @@ localized using the following rules:\n \n * value of the PYLINTHOME environment variable if set\n \n-* \".pylint.d\" subdirectory of the user's home directory if it is found\n-\t(not always findable on Windows platforms)\n+* ``$XDG_DATA_HOME/pylint`` (or ``~/.local/share/pylint`` if ``$XDG_DATA_HOME`` is not set)\n \n-* \".pylint.d\" directory in the current directory\n+* ``.pylint.d`` directory in the current directory (fallback used when the home directory cannot be determined)\n \n 3.3 How do I find the option name (for pylintrc) corresponding to a specific command line option?\n --------------------------------------------------------------------------------------------------------\ndiff --git a/pylint/config/__init__.py b/pylint/config/__init__.py\nindex 84774d0e3..9402cd7a7 100644\n--- a/pylint/config/__init__.py\n+++ b/pylint/config/__init__.py\n@@ -56,14 +56,32 @@ __all__ = [\n ]\n \n USER_HOME = os.path.expanduser(\"~\")\n+\n+\n+def _get_default_pylint_home(user_home: str) -> str:\n+    \"\"\"Return the default directory used by pylint to store persistent data.\n+\n+    This follows the XDG Base Directory Specification:\n+    - $XDG_DATA_HOME/pylint, or\n+    - ~/.local/share/pylint when XDG_DATA_HOME is not set.\n+\n+    If the home directory cannot be determined (expanduser(\"~\") == \"~\"),\n+    fallback to a local directory in the current working directory.\n+    \"\"\"\n+    if user_home == \"~\":\n+        return \".pylint.d\"\n+    xdg_data_home = os.environ.get(\"XDG_DATA_HOME\")\n+    if xdg_data_home:\n+        return os.path.join(xdg_data_home, \"pylint\")\n+    return os.path.join(user_home, \".local\", \"share\", \"pylint\")\n+\n+\n if \"PYLINTHOME\" in os.environ:\n     PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n     if USER_HOME == \"~\":\n         USER_HOME = os.path.dirname(PYLINT_HOME)\n-elif USER_HOME == \"~\":\n-    PYLINT_HOME = \".pylint.d\"\n else:\n-    PYLINT_HOME = os.path.join(USER_HOME, \".pylint.d\")\n+    PYLINT_HOME = _get_default_pylint_home(USER_HOME)\n \n \n def _get_pdata_path(base_name, recurs):\n@@ -83,7 +101,7 @@ def load_results(base):\n def save_results(results, base):\n     if not os.path.exists(PYLINT_HOME):\n         try:\n-            os.mkdir(PYLINT_HOME)\n+            os.makedirs(PYLINT_HOME, exist_ok=True)\n         except OSError:\n             print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\n     data_file = _get_pdata_path(base, 1)\n@@ -110,8 +128,7 @@ ENV_HELP = (\n The following environment variables are used:\n     * PYLINTHOME\n     Path to the directory where persistent data for the run will be stored. If\n-not found, it defaults to ~/.pylint.d/ or .pylint.d (in the current working\n-directory).\n+not found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), or .pylint.d (in the current working directory if the home directory cannot be determined).\n     * PYLINTRC\n     Path to the configuration file. See the documentation for the method used\n to search for configuration file.\n</output>",
+      "timestamp": 1765479172.8611994
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The diff matches the intended change: move persistent data from `~/.pylint.d` to XDG data dir while preserving `PYLINTHOME`, add recursive directory creation, and update docs/help text. I\u2019ll now stage all changes and output the cached diff for submission.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+      "timestamp": 1765479174.660998,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg4Tawq5YC7Ky9lhH2mU80Qj0W84",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The diff matches the intended change: move persistent data from `~/.pylint.d` to XDG data dir while preserving `PYLINTHOME`, add recursive directory creation, and update docs/help text. I\u2019ll now stage all changes and output the cached diff for submission.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479173,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 9291,
+            "completion_tokens": 92,
+            "total_tokens": 9383,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01754725
+      }
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/doc/faq.rst b/doc/faq.rst\nindex c817855f8..183695d62 100644\n--- a/doc/faq.rst\n+++ b/doc/faq.rst\n@@ -93,10 +93,9 @@ localized using the following rules:\n \n * value of the PYLINTHOME environment variable if set\n \n-* \".pylint.d\" subdirectory of the user's home directory if it is found\n-\t(not always findable on Windows platforms)\n+* ``$XDG_DATA_HOME/pylint`` (or ``~/.local/share/pylint`` if ``$XDG_DATA_HOME`` is not set)\n \n-* \".pylint.d\" directory in the current directory\n+* ``.pylint.d`` directory in the current directory (fallback used when the home directory cannot be determined)\n \n 3.3 How do I find the option name (for pylintrc) corresponding to a specific command line option?\n --------------------------------------------------------------------------------------------------------\ndiff --git a/pylint/config/__init__.py b/pylint/config/__init__.py\nindex 84774d0e3..9402cd7a7 100644\n--- a/pylint/config/__init__.py\n+++ b/pylint/config/__init__.py\n@@ -56,14 +56,32 @@ __all__ = [\n ]\n \n USER_HOME = os.path.expanduser(\"~\")\n+\n+\n+def _get_default_pylint_home(user_home: str) -> str:\n+    \"\"\"Return the default directory used by pylint to store persistent data.\n+\n+    This follows the XDG Base Directory Specification:\n+    - $XDG_DATA_HOME/pylint, or\n+    - ~/.local/share/pylint when XDG_DATA_HOME is not set.\n+\n+    If the home directory cannot be determined (expanduser(\"~\") == \"~\"),\n+    fallback to a local directory in the current working directory.\n+    \"\"\"\n+    if user_home == \"~\":\n+        return \".pylint.d\"\n+    xdg_data_home = os.environ.get(\"XDG_DATA_HOME\")\n+    if xdg_data_home:\n+        return os.path.join(xdg_data_home, \"pylint\")\n+    return os.path.join(user_home, \".local\", \"share\", \"pylint\")\n+\n+\n if \"PYLINTHOME\" in os.environ:\n     PYLINT_HOME = os.environ[\"PYLINTHOME\"]\n     if USER_HOME == \"~\":\n         USER_HOME = os.path.dirname(PYLINT_HOME)\n-elif USER_HOME == \"~\":\n-    PYLINT_HOME = \".pylint.d\"\n else:\n-    PYLINT_HOME = os.path.join(USER_HOME, \".pylint.d\")\n+    PYLINT_HOME = _get_default_pylint_home(USER_HOME)\n \n \n def _get_pdata_path(base_name, recurs):\n@@ -83,7 +101,7 @@ def load_results(base):\n def save_results(results, base):\n     if not os.path.exists(PYLINT_HOME):\n         try:\n-            os.mkdir(PYLINT_HOME)\n+            os.makedirs(PYLINT_HOME, exist_ok=True)\n         except OSError:\n             print(\"Unable to create directory %s\" % PYLINT_HOME, file=sys.stderr)\n     data_file = _get_pdata_path(base, 1)\n@@ -110,8 +128,7 @@ ENV_HELP = (\n The following environment variables are used:\n     * PYLINTHOME\n     Path to the directory where persistent data for the run will be stored. If\n-not found, it defaults to ~/.pylint.d/ or .pylint.d (in the current working\n-directory).\n+not found, it defaults to $XDG_DATA_HOME/pylint (or ~/.local/share/pylint), or .pylint.d (in the current working directory if the home directory cannot be determined).\n     * PYLINTRC\n     Path to the configuration file. See the documentation for the method used\n to search for configuration file.\n",
+      "timestamp": 1765479176.82994
+    }
+  ],
+  "trajectory_format": "mini-swe-agent-1",
+  "instance_id": "pylint-dev__pylint-4661"
+}

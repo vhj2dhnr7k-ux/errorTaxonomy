@@ -1,0 +1,279 @@
+THOUGHT: I need to inspect the repository structure to locate the ORM/queryset implementation that handles `QuerySet.update()` and model inheritance resolution. Listing files will guide where to look next.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like a Django ORM bug in how `QuerySet.update()` targets parent tables during multi-table inheritance. To fix it, I first need to find where update queries decide which primary key/parent-link field to use when updating fields from a parent model. I’ll search the Django source for the `UpdateQuery` implementation and any logic around updating ancestor/parent models.
+
+```bash
+cd /testbed && rg -n "class UpdateQuery|UpdateQuery|add_update_fields|update_batch|related_updates|update\(" django/db/models/sql
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate the ORM SQL update implementation (`UpdateQuery`, `add_update_fields`, and related methods) inside Django’s `django/db/models/sql` package.
+
+```bash
+cd /testbed && grep -RIn --line-number "class UpdateQuery\|UpdateQuery\|add_update_fields\|update_batch\|related_updates\|def update(" django/db/models/sql
+```
+
+THOUGHT: The bug likely lives in `UpdateQuery.add_update_fields()` / `get_related_updates()` where Django splits updates across parent tables for multi-table inheritance. I need to read that code to see how it determines which primary key field (or parent-link field) to use when updating a parent model from a child queryset, especially under multiple inheritance.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/subqueries.py | sed -n '1,220p'
+```
+
+THOUGHT: The `UpdateQuery` stores `related_ids` and then uses them to filter ancestor updates with `pk__in`, which is likely wrong for multiple inheritance because each parent has its own PK and the child links to each parent via different parent-link fields. I need to inspect `SQLUpdateCompiler` and how it computes/uses `related_ids` so we can adjust it to collect the correct IDs per ancestor parent-link, not just the child PKs.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '1730,1905p'
+```
+
+THOUGHT: To implement a correct fix, I need to understand how Django determines the “ancestor link” field between a child model and a parent/ancestor model (used for multi-table inheritance). The current bug suggests the wrong PK field is being selected (child PK instead of the appropriate parent-link). I’ll inspect the implementation of `Options.get_ancestor_link()` to see how to reliably fetch the correct linking field for each parent model in multiple inheritance.
+
+```bash
+cd /testbed && python -c "import inspect, django; from django.db.models.options import Options; import django.db.models.options as o; import textwrap; print(django.get_version()); print(o.__file__); src=inspect.getsource(Options.get_ancestor_link); print(src)"
+```
+
+Need next command to inspect django/db/models/sql/query.py add_fields. We'll use sed/grep.
+THOUGHT: To correctly preselect the right IDs for each parent table update, I need to know how `Query.add_fields()` interprets field identifiers (e.g., whether it expects `field.name` vs `field.attname`). I’ll inspect its implementation in `django/db/models/sql/query.py` to decide how to select the ancestor link columns for multiple inheritance.
+
+```bash
+cd /testbed && python -c "import inspect; from django.db.models.sql.query import Query; import textwrap; print(inspect.getsource(Query.add_fields))"
+```
+
+THOUGHT: The bug occurs because `SQLUpdateCompiler.pre_sql_setup()` preselects only the child model PKs, then uses that same list to filter updates to each ancestor table. With multiple inheritance, each parent has its own PK and the child stores it in a separate parent-link field (e.g., `otherbase_ptr_id`), so filtering ancestor updates by the child PK updates the wrong rows. I’ll modify the update preselection to also fetch the correct ancestor-link IDs per related parent model and store them in a per-model mapping, then adjust `UpdateQuery.get_related_updates()` to use those per-model IDs when adding `pk__in` for each ancestor update.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+# --- Patch django/db/models/sql/subqueries.py ---
+path = Path("django/db/models/sql/subqueries.py")
+s = path.read_text()
+
+old = """    def get_related_updates(self):
+        \"""
+        Return a list of query objects: one for each update required to an
+        ancestor model. Each query will have the same filtering conditions as
+        the current query but will only update a single table.
+        \"""
+        if not self.related_updates:
+            return []
+        result = []
+        for model, values in self.related_updates.items():
+            query = UpdateQuery(model)
+            query.values = values
+            if self.related_ids is not None:
+                query.add_filter("pk__in", self.related_ids)
+            result.append(query)
+        return result
+"""
+new = """    def get_related_updates(self):
+        \"""
+        Return a list of query objects: one for each update required to an
+        ancestor model. Each query will have the same filtering conditions as
+        the current query but will only update a single table.
+        \"""
+        if not self.related_updates:
+            return []
+        result = []
+        for model, values in self.related_updates.items():
+            query = UpdateQuery(model)
+            query.values = values
+            if self.related_ids is not None:
+                if isinstance(self.related_ids, dict):
+                    ids = self.related_ids.get(model)
+                else:
+                    ids = self.related_ids
+                # Guard against accidentally updating all rows if related ids
+                # couldn't be determined.
+                if ids is None:
+                    ids = []
+                query.add_filter("pk__in", ids)
+            result.append(query)
+        return result
+"""
+if old not in s:
+    raise SystemExit("Expected block not found in subqueries.py")
+path.write_text(s.replace(old, new))
+
+# --- Patch django/db/models/sql/compiler.py ---
+path = Path("django/db/models/sql/compiler.py")
+s = path.read_text()
+
+old = """        query.select = []
+        query.add_fields([query.get_meta().pk.name])
+        super().pre_sql_setup()
+"""
+new = """        query.select = []
+        related_models = []
+        select_fields = [query.get_meta().pk.name]
+        if self.query.related_updates:
+            opts = query.get_meta()
+            for model in self.query.related_updates:
+                link_field = opts.get_ancestor_link(model)
+                if link_field is not None:
+                    related_models.append(model)
+                    select_fields.append(link_field.name)
+        query.add_fields(select_fields)
+        super().pre_sql_setup()
+"""
+if old not in s:
+    raise SystemExit("Expected select-fields block not found in compiler.py")
+s = s.replace(old, new)
+
+old = """            idents = []
+            for rows in query.get_compiler(self.using).execute_sql(MULTI):
+                idents.extend(r[0] for r in rows)
+            self.query.add_filter("pk__in", idents)
+            self.query.related_ids = idents
+"""
+new = """            idents = []
+            related_idents = {model: [] for model in related_models}
+            for rows in query.get_compiler(self.using).execute_sql(MULTI):
+                for r in rows:
+                    idents.append(r[0])
+                    for idx, model in enumerate(related_models, start=1):
+                        val = r[idx]
+                        if val is not None:
+                            related_idents[model].append(val)
+            self.query.add_filter("pk__in", idents)
+            if self.query.related_updates:
+                # Store per-ancestor identifiers so related updates filter on
+                # the correct primary key values (important for multiple
+                # inheritance where each parent has its own PK).
+                self.query.related_ids = related_idents
+"""
+if old not in s:
+    raise SystemExit("Expected idents block not found in compiler.py")
+path.write_text(s.replace(old, new))
+
+print("Patched:", "django/db/models/sql/subqueries.py", "django/db/models/sql/compiler.py")
+PY
+```
+
+THOUGHT: Now that the core logic is patched, I need to validate it by reproducing the scenario from the PR description using a small standalone Django setup (SQLite, in-memory) and verifying that `Child.objects.update(field_otherbase=55)` updates the correct `OtherBase` rows linked to `Child` instances (not unrelated `OtherBase` instances). I’ll run a Python script that defines the models, creates tables, inserts data, runs the update, and prints the resulting values.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    DEFAULT_AUTO_FIELD="django.db.models.AutoField",
+)
+django.setup()
+
+from django.db import models, connection
+
+class Base(models.Model):
+    base_id = models.AutoField(primary_key=True)
+    field_base = models.IntegerField()
+    class Meta:
+        app_label = "tapp"
+
+class OtherBase(models.Model):
+    otherbase_id = models.AutoField(primary_key=True)
+    field_otherbase = models.IntegerField()
+    class Meta:
+        app_label = "tapp"
+
+class Child(Base, OtherBase):
+    class Meta:
+        app_label = "tapp"
+
+with connection.schema_editor() as schema:
+    schema.create_model(Base)
+    schema.create_model(OtherBase)
+    schema.create_model(Child)
+
+# Create unrelated OtherBase rows.
+OtherBase.objects.create(field_otherbase=100)
+OtherBase.objects.create(field_otherbase=101)
+
+# Create Child rows (each creates its own Base + OtherBase parent rows).
+Child.objects.create(field_base=0, field_otherbase=0)
+Child.objects.create(field_base=1, field_otherbase=1)
+
+# Capture ids.
+unrelated = list(OtherBase.objects.filter(otherbase_id__in=[1,2]).values_list("field_otherbase", flat=True))
+child_before = list(Child.objects.values_list("field_otherbase", flat=True))
+
+updated = Child.objects.update(field_otherbase=55)
+
+child_after = list(Child.objects.values_list("field_otherbase", flat=True))
+unrelated_after = list(OtherBase.objects.filter(otherbase_id__in=[1,2]).values_list("field_otherbase", flat=True))
+
+print("updated:", updated)
+print("child_before:", child_before)
+print("child_after:", child_after)
+print("unrelated_before:", unrelated)
+print("unrelated_after:", unrelated_after)
+
+# Assert: child rows updated; unrelated unchanged.
+assert child_after == [55, 55], "Child's OtherBase parent rows weren't updated."
+assert unrelated_after == unrelated, "Unrelated OtherBase rows were modified."
+print("OK")
+PY
+```
+
+THOUGHT: The reproduction now behaves correctly. Next I should ensure the change doesn’t break the simpler single-parent multi-table inheritance case where the parent pk equals the child pk; our mapping-based `related_ids` should still work. I’ll run a quick script where `Child(Parent)` updates a parent field and confirm it updates the correct rows and returns the proper rowcount.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    DEFAULT_AUTO_FIELD="django.db.models.AutoField",
+)
+django.setup()
+
+from django.db import models, connection
+
+class Parent(models.Model):
+    name = models.CharField(max_length=20)
+    class Meta:
+        app_label = "tapp2"
+
+class Child(Parent):
+    extra = models.IntegerField(default=0)
+    class Meta:
+        app_label = "tapp2"
+
+with connection.schema_editor() as schema:
+    schema.create_model(Parent)
+    schema.create_model(Child)
+
+Child.objects.create(name="a", extra=1)
+Child.objects.create(name="b", extra=2)
+
+rows = Child.objects.update(name="z")
+vals = list(Child.objects.values_list("name", flat=True))
+print("rows:", rows, "vals:", vals)
+assert rows == 2
+assert vals == ["z", "z"]
+print("OK")
+PY
+```
+
+THOUGHT: The fix is implemented and validated with reproductions. Now I need to review and stage the changes for submission by showing the git diff of modified source files (non-test) as required.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The repo is large, so `git add -A` likely took too long. I only changed two source files, so I’ll stage just those and then show the cached diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/db/models/sql/subqueries.py django/db/models/sql/compiler.py && git diff --cached
+```
+
+THOUGHT: The previous timed-out git operation left a stale `.git/index.lock` file. I need to remove that lock file and then stage only the two modified source files before showing the cached diff for submission.
+
+```bash
+cd /testbed && rm -f .git/index.lock && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/db/models/sql/subqueries.py django/db/models/sql/compiler.py && git diff --cached
+```

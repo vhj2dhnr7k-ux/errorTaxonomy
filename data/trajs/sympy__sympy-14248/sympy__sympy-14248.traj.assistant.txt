@@ -1,0 +1,1288 @@
+THOUGHT: I need to inspect the repository structure to locate SymPy’s printer implementations (str/pretty/latex) and the matrix expression classes involved. First I’ll list the files in the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I’ll reproduce the reported behavior in this checkout to confirm the issue and see which class is being printed (likely MatAdd/MatMul). This will guide me to the right printer hooks to change.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, pprint, latex
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+print("expr repr:", repr(expr))
+print("expr type:", type(expr))
+print("str:", expr)
+print("pretty:")
+pprint(expr)
+print("latex:", latex(expr))
+PY
+```
+
+THOUGHT: The expression is a MatAdd, so the fix likely belongs in MatAdd’s own printing methods (or the printers’ MatAdd handlers). I’ll search for MatAdd definition and any _sympystr/_pretty/_latex methods or printer functions that handle MatAdd so we can align its output with scalar Add’s “a - b” formatting.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect, sympy
+from sympy.matrices.expressions.matadd import MatAdd
+import sympy.matrices.expressions.matadd as matadd_mod
+print("MatAdd file:", inspect.getsourcefile(MatAdd))
+print("Has _sympystr?", hasattr(MatAdd, "_sympystr"))
+print("Has _latex?", hasattr(MatAdd, "_latex"))
+print("Has _pretty?", hasattr(MatAdd, "_pretty"))
+print("Module top (first 120 lines):")
+src = inspect.getsource(matadd_mod).splitlines()
+for i,line in enumerate(src[:120], start=1):
+    print(f"{i:03d}: {line}")
+PY
+```
+
+THOUGHT: The direct import path I tried failed due to a packaging/import alias issue in this SymPy checkout. To reliably find the MatAdd implementation file, I’ll use the class’s `__module__` from an actual `MatAdd` instance and then ask `importlib` for the module’s `__file__`.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol
+import importlib, inspect
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+cls = expr.__class__
+print("class:", cls)
+print("module name:", cls.__module__)
+mod = importlib.import_module(cls.__module__)
+print("module file:", getattr(mod, "__file__", None))
+print("class source file:", inspect.getsourcefile(cls))
+PY
+```
+
+THOUGHT: Now that I have the correct file path, I’ll inspect `sympy/matrices/expressions/matadd.py` to see how MatAdd is defined and whether it implements custom printing hooks. That will tell me whether to fix it in MatAdd itself or in the global printers.
+
+```bash
+cd /testbed && nl -ba sympy/matrices/expressions/matadd.py | sed -n '1,220p'
+```
+
+THOUGHT: MatAdd itself has no custom printing, so the issue is likely in the printers’ handling of MatAdd. I’ll search the codebase for any existing `_print_MatAdd` implementations (string/pretty/latex) and inspect how they currently format MatAdd terms, especially for negative coefficients.
+
+```bash
+cd /testbed && rg -n "_print_MatAdd|MatAdd\(" sympy/printing | head -n 50
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use grep to locate printer methods that handle MatAdd. I want to find `_print_MatAdd` implementations across string/pretty/latex printers to adjust sign handling.
+
+```bash
+cd /testbed && grep -RIn "_print_MatAdd" sympy/printing | head -n 50
+```
+
+THOUGHT: I’ve located the relevant printer hooks for MatAdd in str/pretty/latex printers. Next I need to inspect their current implementations to see how they build term lists and where the negative-coefficient formatting is lost, so I can adjust it to use subtraction when appropriate.
+
+```bash
+cd /testbed && nl -ba sympy/printing/str.py sympy/printing/pretty/pretty.py sympy/printing/latex.py | sed -n '280,360p;790,870p;1450,1540p'
+```
+
+THOUGHT: The combined `nl` output was confusing because line numbers continued across files, and I didn’t actually see the `_print_MatAdd` implementations for pretty and latex. Next I’ll open the relevant sections in each file individually around where `_print_MatAdd` is defined so I can understand and fix the sign/subtraction formatting.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pretty/pretty.py | sed -n '780,860p' && nl -ba sympy/printing/latex.py | sed -n '1450,1525p'
+```
+
+THOUGHT: To fix MatAdd printing, I should mirror the sign-handling logic used for scalar Add in each printer (turn “+ (-1)*B” into “- B”). Next I’ll inspect how `_print_Add` is implemented in the str/pretty/latex printers so I can adapt the same approach for `_print_MatAdd`.
+
+```bash
+cd /testbed && grep -n "def _print_Add" -n sympy/printing/str.py sympy/printing/pretty/pretty.py sympy/printing/latex.py
+```
+
+THOUGHT: I’ll view the `_print_Add` implementations in the three printers to copy their negative-term formatting logic into `_print_MatAdd`. This should ensure MatrixSymbols and other matrix expressions print with “-” instead of “+ (-1)*…”.
+
+```bash
+cd /testbed && nl -ba sympy/printing/str.py | sed -n '40,120p' && nl -ba sympy/printing/pretty/pretty.py | sed -n '1400,1495p' && nl -ba sympy/printing/latex.py | sed -n '280,380p'
+```
+
+Need one command now. We'll inspect sympy/matrices/expressions/matmul.py maybe. We'll do grep for as_coeff_mmul etc.
+THOUGHT: To implement correct “a - b” style formatting for MatAdd across str/pretty/latex, I need a robust way to detect when a MatAdd term has an overall negative scalar coefficient (e.g., (-1)*B or (-1)*A*B). Matrix terms are often MatMul/MatPow etc., so I’ll inspect MatMul’s implementation (especially `as_coeff_mmul`) to see how to extract and test the scalar coefficient sign in a printer-friendly way.
+
+```bash
+cd /testbed && nl -ba sympy/matrices/expressions/matmul.py | sed -n '1,220p'
+```
+
+Need one bash command for next step: view remaining portion of pretty _print_Add to mimic. We'll do sed.
+
+THOUGHT: To update PrettyPrinter’s `_print_MatAdd` correctly, I should mirror how `_print_Add` prefixes “ + ” for positive terms and uses `pretty_negative` for negative ones. The earlier output was truncated, so I’ll inspect the remainder of `_print_Add` in `pretty.py` around where it handles the general (non-rational, non-negative-mul) case.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pretty/pretty.py | sed -n '1410,1488p'
+```
+
+THOUGHT: I now have the necessary building blocks to fix printing: every matrix term supports `as_coeff_mmul()`, letting us detect a negative scalar coefficient and print it as subtraction rather than `+ (-1)*...`. I’ll patch the three printer methods `_print_MatAdd` in `str.py`, `pretty.py`, and `latex.py` to mirror the sign-handling logic used for scalar `Add`, while rebuilding each term with a positive coefficient for printing.
+
+```bash
+cd /testbed && python - <<'PY'
+import re
+from pathlib import Path
+
+def replace_block(path, pattern, replacement):
+    s = Path(path).read_text(encoding="utf-8")
+    s2, n = re.subn(pattern, replacement, s, flags=re.S)
+    if n != 1:
+        raise SystemExit(f"{path}: expected 1 replacement, got {n}")
+    Path(path).write_text(s2, encoding="utf-8")
+
+# --- sympy/printing/str.py ---
+str_path = "sympy/printing/str.py"
+
+# Ensure _coeff_isneg import exists
+s = Path(str_path).read_text(encoding="utf-8")
+if "from sympy.core.function import _coeff_isneg" not in s:
+    # Insert near other core imports; keep minimal intrusion.
+    s = s.replace(
+        "from sympy.core import Add, Basic, S\n",
+        "from sympy.core import Add, Basic, S\nfrom sympy.core.function import _coeff_isneg\n",
+        1
+    )
+    Path(str_path).write_text(s, encoding="utf-8")
+
+replace_block(
+    str_path,
+    r"\n    def _print_MatAdd\(self, expr\):\n(?:.*\n)*?(?=\n    def _print_NaN)",
+    r"""
+    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        PREC = precedence(expr)
+        l = []
+        for term in terms:
+            coeff, mat = term.as_coeff_mmul()
+            if _coeff_isneg(coeff):
+                sign = "-"
+                coeff = -coeff
+            else:
+                sign = "+"
+            texpr = mat if coeff == 1 else coeff*mat
+            t = self._print(texpr)
+            if precedence(texpr) < PREC:
+                l.extend([sign, "(%s)" % t])
+            else:
+                l.extend([sign, t])
+        sign = l.pop(0)
+        if sign == '+':
+            sign = ""
+        return sign + ' '.join(l)
+""",
+)
+
+# --- sympy/printing/pretty/pretty.py ---
+pretty_path = "sympy/printing/pretty/pretty.py"
+replace_block(
+    pretty_path,
+    r"\n    def _print_MatAdd\(self, expr\):\n(?:.*\n)*?(?=\n    def _print_MatMul)",
+    r"""
+    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        pforms = []
+
+        def pretty_negative(pform, index):
+            """Prepend a minus sign to a pretty form. """
+            if index == 0:
+                if pform.height() > 1:
+                    pform_neg = '- '
+                else:
+                    pform_neg = '-'
+            else:
+                pform_neg = ' - '
+
+            if (pform.binding > prettyForm.NEG
+                or pform.binding == prettyForm.ADD):
+                p = stringPict(*pform.parens())
+            else:
+                p = pform
+            p = stringPict.next(pform_neg, p)
+            # Lower the binding to NEG, even if it was higher.
+            return prettyForm(binding=prettyForm.NEG, *p)
+
+        for i, term in enumerate(terms):
+            coeff, mat = term.as_coeff_mmul()
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                pform = self._print(texpr)
+                pforms.append(pretty_negative(pform, i))
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pforms.append(self._print(texpr))
+
+        return prettyForm.__add__(*pforms)
+""",
+)
+
+# --- sympy/printing/latex.py ---
+latex_path = "sympy/printing/latex.py"
+replace_block(
+    latex_path,
+    r"\n    def _print_MatAdd\(self, expr\):\n(?:.*\n)*?(?=\n    def _print_MatMul)",
+    r"""
+    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+
+        tex = ""
+        for i, term in enumerate(terms):
+            coeff, mat = term.as_coeff_mmul()
+
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                if i > 0:
+                    tex += " - "
+                else:
+                    tex += "-"
+            else:
+                if i > 0:
+                    tex += " + "
+
+            texpr = mat if coeff == 1 else coeff*mat
+            tex += self._print(texpr)
+
+        return tex
+""",
+)
+
+print("Patched MatAdd printing in str/pretty/latex printers.")
+PY
+```
+
+THOUGHT: The previous patch attempt failed because the replacement strings contained nested triple quotes, causing a Python syntax error before any edits were applied. I’ll rerun a corrected patch script that (1) updates `_print_MatAdd` in `str.py`, `pretty.py`, and `latex.py` to use Add-like sign handling based on the scalar coefficient from `as_coeff_mmul()`, and (2) adds the missing `_coeff_isneg` import to `str.py` if needed. I’ll avoid any triple-quoted docstrings inside replacement blocks to keep the patch script valid.
+
+```bash
+cd /testbed && python - <<'PY'
+import re
+from pathlib import Path
+
+def replace_block(path, pattern, replacement):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    s2, n = re.subn(pattern, replacement, s, flags=re.S)
+    if n != 1:
+        raise SystemExit(f"{path}: expected 1 replacement, got {n}")
+    p.write_text(s2, encoding="utf-8")
+
+# --- sympy/printing/str.py ---
+str_path = Path("sympy/printing/str.py")
+s = str_path.read_text(encoding="utf-8")
+if "from sympy.core.function import _coeff_isneg" not in s:
+    # insert after the S import line
+    s = s.replace(
+        "from sympy.core import Add, Basic, S\n",
+        "from sympy.core import Add, Basic, S\nfrom sympy.core.function import _coeff_isneg\n",
+        1
+    )
+    str_path.write_text(s, encoding="utf-8")
+
+replace_block(
+    "sympy/printing/str.py",
+    r"\n    def _print_MatAdd\(self, expr\):\n(?:.*\n)*?(?=\n    def _print_NaN)",
+    r"""
+    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        PREC = precedence(expr)
+        l = []
+        for term in terms:
+            try:
+                coeff, mat = term.as_coeff_mmul()
+            except AttributeError:
+                coeff, mat = S.One, term
+
+            if _coeff_isneg(coeff):
+                sign = "-"
+                coeff = -coeff
+            else:
+                sign = "+"
+
+            texpr = mat if coeff == 1 else coeff*mat
+            t = self._print(texpr)
+
+            if precedence(texpr) < PREC:
+                l.extend([sign, "(%s)" % t])
+            else:
+                l.extend([sign, t])
+
+        sign = l.pop(0)
+        if sign == '+':
+            sign = ""
+        return sign + ' '.join(l)
+""",
+)
+
+# --- sympy/printing/pretty/pretty.py ---
+replace_block(
+    "sympy/printing/pretty/pretty.py",
+    r"\n    def _print_MatAdd\(self, expr\):\n(?:.*\n)*?(?=\n    def _print_MatMul)",
+    r"""
+    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        pforms = []
+
+        def pretty_negative(pform, index):
+            # Prepend a minus sign to a pretty form.
+            if index == 0:
+                if pform.height() > 1:
+                    pform_neg = '- '
+                else:
+                    pform_neg = '-'
+            else:
+                pform_neg = ' - '
+
+            if (pform.binding > prettyForm.NEG
+                or pform.binding == prettyForm.ADD):
+                p = stringPict(*pform.parens())
+            else:
+                p = pform
+            p = stringPict.next(pform_neg, p)
+            # Lower the binding to NEG so we don't get a + (-b).
+            return prettyForm(binding=prettyForm.NEG, *p)
+
+        for i, term in enumerate(terms):
+            try:
+                coeff, mat = term.as_coeff_mmul()
+            except AttributeError:
+                coeff, mat = S.One, term
+
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                pform = self._print(texpr)
+                pforms.append(pretty_negative(pform, i))
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pforms.append(self._print(texpr))
+
+        return prettyForm.__add__(*pforms)
+""",
+)
+
+# --- sympy/printing/latex.py ---
+replace_block(
+    "sympy/printing/latex.py",
+    r"\n    def _print_MatAdd\(self, expr\):\n(?:.*\n)*?(?=\n    def _print_MatMul)",
+    r"""
+    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+
+        tex = ""
+        for i, term in enumerate(terms):
+            try:
+                coeff, mat = term.as_coeff_mmul()
+            except AttributeError:
+                coeff, mat = S.One, term
+
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                if i > 0:
+                    tex += " - "
+                else:
+                    tex += "-"
+            else:
+                if i > 0:
+                    tex += " + "
+
+            texpr = mat if coeff == 1 else coeff*mat
+            tex += self._print(texpr)
+
+        return tex
+""",
+)
+
+print("Updated _print_MatAdd in str/pretty/latex and ensured _coeff_isneg import in str.py.")
+PY
+```
+
+THOUGHT: The previous edit attempt likely timed out due to a regex pattern that can backtrack badly on large files (notably `latex.py`). I’ll re-apply the fix using fast, deterministic string slicing: locate each printer’s `_print_MatAdd` block by start/end markers and replace it with a new implementation that mirrors scalar Add sign handling using `as_coeff_mmul()` + `_coeff_isneg`. I’ll also add the missing `_coeff_isneg` import in `str.py` if it isn’t already present.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def replace_func_block(path, start_line, end_line, new_block):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    i = s.find(start_line)
+    if i < 0:
+        raise SystemExit(f"{path}: start marker not found")
+    j = s.find(end_line, i + len(start_line))
+    if j < 0:
+        raise SystemExit(f"{path}: end marker not found")
+    # Keep the end_line in the file (replace up to just before end_line)
+    s2 = s[:i] + new_block + s[j:]
+    p.write_text(s2, encoding="utf-8")
+
+# --- sympy/printing/str.py ---
+str_path = Path("sympy/printing/str.py")
+s = str_path.read_text(encoding="utf-8")
+if "from sympy.core.function import _coeff_isneg" not in s:
+    needle = "from sympy.core import Add, Basic, S\n"
+    if needle not in s:
+        raise SystemExit("sympy/printing/str.py: expected core import line not found")
+    s = s.replace(needle, needle + "from sympy.core.function import _coeff_isneg\n", 1)
+    str_path.write_text(s, encoding="utf-8")
+
+replace_func_block(
+    "sympy/printing/str.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_NaN(self, expr):\n",
+    """    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        PREC = precedence(expr)
+        l = []
+        for term in terms:
+            try:
+                coeff, mat = term.as_coeff_mmul()
+            except AttributeError:
+                coeff, mat = S.One, term
+
+            if _coeff_isneg(coeff):
+                sign = "-"
+                coeff = -coeff
+            else:
+                sign = "+"
+
+            texpr = mat if coeff == 1 else coeff*mat
+            t = self._print(texpr)
+
+            if precedence(texpr) < PREC:
+                l.extend([sign, "(%s)" % t])
+            else:
+                l.extend([sign, t])
+
+        sign = l.pop(0)
+        if sign == '+':
+            sign = ""
+        return sign + ' '.join(l)
+
+""",
+)
+
+# --- sympy/printing/pretty/pretty.py ---
+replace_func_block(
+    "sympy/printing/pretty/pretty.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        pforms = []
+
+        def pretty_negative(pform, index):
+            # Prepend a minus sign to a pretty form.
+            if index == 0:
+                if pform.height() > 1:
+                    pform_neg = '- '
+                else:
+                    pform_neg = '-'
+            else:
+                pform_neg = ' - '
+
+            if (pform.binding > prettyForm.NEG
+                or pform.binding == prettyForm.ADD):
+                p = stringPict(*pform.parens())
+            else:
+                p = pform
+            p = stringPict.next(pform_neg, p)
+            # Lower the binding to NEG so we don't get a + (-b).
+            return prettyForm(binding=prettyForm.NEG, *p)
+
+        for i, term in enumerate(terms):
+            try:
+                coeff, mat = term.as_coeff_mmul()
+            except AttributeError:
+                coeff, mat = S.One, term
+
+            texpr = mat if coeff == 1 else coeff*mat
+            if _coeff_isneg(coeff):
+                pform = self._print((-coeff)*mat if coeff != -1 else mat)
+                pforms.append(pretty_negative(pform, i))
+            else:
+                pforms.append(self._print(texpr))
+
+        return prettyForm.__add__(*pforms)
+
+""",
+)
+
+# --- sympy/printing/latex.py ---
+replace_func_block(
+    "sympy/printing/latex.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """    def _print_MatAdd(self, expr):
+        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+
+        tex = ""
+        for i, term in enumerate(terms):
+            try:
+                coeff, mat = term.as_coeff_mmul()
+            except AttributeError:
+                coeff, mat = S.One, term
+
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                if i > 0:
+                    tex += " - "
+                else:
+                    tex += "-"
+            else:
+                if i > 0:
+                    tex += " + "
+
+            texpr = mat if coeff == 1 else coeff*mat
+            tex += self._print(texpr)
+
+        return tex
+
+""",
+)
+
+print("Patched MatAdd printing in str/pretty/latex.")
+PY
+```
+
+THOUGHT: My patch script assumed a specific import line in `sympy/printing/str.py`, but this repository version likely differs. I’ll inspect the top of `str.py` to find the correct place to add `_coeff_isneg` and to ensure my block replacement markers match the exact function definitions present.
+
+```bash
+cd /testbed && nl -ba sympy/printing/str.py | sed -n '1,80p'
+```
+
+THOUGHT: `str.py` has different imports than I assumed, so I’ll (1) insert `from sympy.core.function import _coeff_isneg` right after the existing `_keep_coeff` import, and (2) replace the `_print_MatAdd` implementations in `str.py`, `pretty.py`, and `latex.py` using simple start/end string markers (no expensive regex) to add Add-like sign handling based on `term.as_coeff_mmul()`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def insert_after(path, needle, insertion):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    if insertion.strip() in s:
+        return
+    k = s.find(needle)
+    if k < 0:
+        raise SystemExit(f"{path}: needle not found for insertion")
+    k_end = k + len(needle)
+    s2 = s[:k_end] + insertion + s[k_end:]
+    p.write_text(s2, encoding="utf-8")
+
+def replace_between(path, start, end, new_middle):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    i = s.find(start)
+    if i < 0:
+        raise SystemExit(f"{path}: start marker not found")
+    j = s.find(end, i + len(start))
+    if j < 0:
+        raise SystemExit(f"{path}: end marker not found")
+    s2 = s[:i] + start + new_middle + s[j:]
+    p.write_text(s2, encoding="utf-8")
+
+# 1) Ensure _coeff_isneg is available in StrPrinter module
+insert_after(
+    "sympy/printing/str.py",
+    "from sympy.core.mul import _keep_coeff\n",
+    "from sympy.core.function import _coeff_isneg\n"
+)
+
+# 2) Patch StrPrinter._print_MatAdd
+replace_between(
+    "sympy/printing/str.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_NaN(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        PREC = precedence(expr)
+        l = []
+        for term in terms:
+            coeff, mat = term.as_coeff_mmul()
+            if _coeff_isneg(coeff):
+                sign = "-"
+                coeff = -coeff
+            else:
+                sign = "+"
+
+            texpr = mat if coeff == 1 else coeff*mat
+            t = self._print(texpr)
+            if precedence(texpr) < PREC:
+                l.extend([sign, "(%s)" % t])
+            else:
+                l.extend([sign, t])
+
+        sign = l.pop(0)
+        if sign == '+':
+            sign = ""
+        return sign + ' '.join(l)
+
+"""
+)
+
+# 3) Patch PrettyPrinter._print_MatAdd
+replace_between(
+    "sympy/printing/pretty/pretty.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+        pforms = []
+
+        def pretty_negative(pform, index):
+            # Prepend a minus sign to a pretty form.
+            if index == 0:
+                pform_neg = '- ' if pform.height() > 1 else '-'
+            else:
+                pform_neg = ' - '
+
+            if (pform.binding > prettyForm.NEG or pform.binding == prettyForm.ADD):
+                p = stringPict(*pform.parens())
+            else:
+                p = pform
+            p = stringPict.next(pform_neg, p)
+            return prettyForm(binding=prettyForm.NEG, *p)
+
+        for i, term in enumerate(terms):
+            coeff, mat = term.as_coeff_mmul()
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                pforms.append(pretty_negative(self._print(texpr), i))
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pforms.append(self._print(texpr))
+
+        return prettyForm.__add__(*pforms)
+
+"""
+)
+
+# 4) Patch LatexPrinter._print_MatAdd
+replace_between(
+    "sympy/printing/latex.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Mirror Add printing.
+        terms = list(expr.args)
+
+        tex = ""
+        for i, term in enumerate(terms):
+            coeff, mat = term.as_coeff_mmul()
+
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                if i > 0:
+                    tex += " - "
+                else:
+                    tex += "-"
+            else:
+                if i > 0:
+                    tex += " + "
+
+            texpr = mat if coeff == 1 else coeff*mat
+            tex += self._print(texpr)
+
+        return tex
+
+"""
+)
+
+print("Patched MatAdd printing in str/pretty/latex.")
+PY
+```
+
+THOUGHT: Now I should verify the original reproduction snippet prints as `A - A*B - B` for str/pretty and as a latex string with minus signs, and ensure we didn’t break other MatAdd cases (e.g., positive coefficients). I’ll run a small script to check these outputs.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, pprint, latex
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+print("str:", expr)
+print("pretty:")
+pprint(expr)
+print("latex:", latex(expr))
+
+expr2 = A + 2*B - 3*A*B
+print("\nstr2:", expr2)
+print("latex2:", latex(expr2))
+PY
+```
+
+THOUGHT: The failure occurs because `as_coeff_mmul()` can return a plain Python `int` coefficient (e.g., `1`), and `_coeff_isneg` expects a SymPy object with `.is_Mul`. The robust fix is to canonicalize the coefficient to a SymPy object before sign testing. Since these modules already import `S`, I can do `coeff = S(coeff)` in each `_print_MatAdd` loop (str/pretty/latex) right after extracting `coeff`. Then `_coeff_isneg(coeff)` works and printing should use `-` instead of `+ (-1)*...`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def apply_one(path, old, new):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    if old not in s:
+        raise SystemExit(f"{path}: pattern not found")
+    if s.count(old) != 1:
+        raise SystemExit(f"{path}: expected 1 occurrence, got {s.count(old)}")
+    p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+apply_one(
+    "sympy/printing/str.py",
+    "            coeff, mat = term.as_coeff_mmul()\n            if _coeff_isneg(coeff):\n",
+    "            coeff, mat = term.as_coeff_mmul()\n            coeff = S(coeff)\n            if _coeff_isneg(coeff):\n",
+)
+
+apply_one(
+    "sympy/printing/pretty/pretty.py",
+    "            coeff, mat = term.as_coeff_mmul()\n            if _coeff_isneg(coeff):\n",
+    "            coeff, mat = term.as_coeff_mmul()\n            coeff = S(coeff)\n            if _coeff_isneg(coeff):\n",
+)
+
+apply_one(
+    "sympy/printing/latex.py",
+    "            coeff, mat = term.as_coeff_mmul()\n\n            if _coeff_isneg(coeff):\n",
+    "            coeff, mat = term.as_coeff_mmul()\n            coeff = S(coeff)\n\n            if _coeff_isneg(coeff):\n",
+)
+
+print("Inserted coeff = S(coeff) in MatAdd printers.")
+PY
+```
+
+THOUGHT: Now that coefficients are sympified, I’ll rerun the reproduction script to confirm that str/pretty/latex all show subtraction properly, and that positive terms still print with `+` as expected.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, pprint, latex
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+
+expr = A - A*B - B
+print("str:", expr)
+print("pretty:")
+pprint(expr)
+print("latex:", latex(expr))
+
+expr2 = A + 2*B - 3*A*B
+print("\nstr2:", expr2)
+print("pretty2:")
+pprint(expr2)
+print("latex2:", latex(expr2))
+PY
+```
+
+THOUGHT: The sign formatting is fixed, but the term order is still a bit unnatural (leading negative terms). To decide the best general fix, I need to see how MatAdd can be ordered similarly to scalar Add (e.g., via `as_ordered_terms`) and what ordering it would produce for the example. I’ll introspect `MatAdd.as_ordered_terms()` and compare it with `expr.args` ordering.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+print("expr.args:", expr.args)
+print("has as_ordered_terms:", hasattr(expr, "as_ordered_terms"))
+if hasattr(expr, "as_ordered_terms"):
+    try:
+        print("expr.as_ordered_terms():", expr.as_ordered_terms())
+    except Exception as e:
+        print("expr.as_ordered_terms() raised:", type(e).__name__, e)
+
+# also see how a scalar Add orders terms for comparison
+from sympy import symbols
+a,b = symbols('a b')
+sexpr = a - a*b - b
+print("\nscalar expr:", sexpr)
+print("scalar args:", sexpr.args)
+print("scalar as_ordered_terms:", sexpr.as_ordered_terms())
+PY
+```
+
+THOUGHT: The sign issue is fixed, but the term ordering for MatAdd is still odd (leading negatives, positive term last). To make this consistent with how the StrPrinter orders scalar Add terms, I should see whether StrPrinter’s internal `_as_ordered_terms` can be applied to MatAdd and what order it produces. If it works, we can use it in `_print_MatAdd` (and analogously in pretty/latex) to get a stable, conventional ordering.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol
+from sympy.printing.str import StrPrinter
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+p = StrPrinter()
+print("expr.args:", expr.args)
+try:
+    terms = p._as_ordered_terms(expr)
+    print("_as_ordered_terms(expr):", terms)
+except Exception as e:
+    print("_as_ordered_terms failed:", type(e).__name__, e)
+PY
+```
+
+THOUGHT: The printers now use minus signs but still keep MatAdd’s canonical argument order, which tends to put negative terms first. The PR expectation is to print in a more natural “positive terms first, then subtractions” style (e.g., `A - A*B - B`). I’ll update `_print_MatAdd` in str/pretty/latex to (1) split terms into positive and negative based on the scalar coefficient from `as_coeff_mmul()`, (2) print all positive terms first (preserving relative order), then the negative terms as subtractions. This keeps the fix general while producing the expected output.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def replace_between(path, start, end, new_middle):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    i = s.find(start)
+    if i < 0:
+        raise SystemExit(f"{path}: start marker not found")
+    j = s.find(end, i + len(start))
+    if j < 0:
+        raise SystemExit(f"{path}: end marker not found")
+    p.write_text(s[:i] + start + new_middle + s[j:], encoding="utf-8")
+
+# StrPrinter._print_MatAdd
+replace_between(
+    "sympy/printing/str.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_NaN(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B).
+        # Print in a conventional "positives then subtractions" form.
+        terms = list(expr.args)
+        PREC = precedence(expr)
+
+        pos_terms = []
+        neg_terms = []
+        for term in terms:
+            coeff, mat = term.as_coeff_mmul()
+            coeff = S(coeff)
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                neg_terms.append(texpr)
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pos_terms.append(texpr)
+
+        def fmt(texpr):
+            t = self._print(texpr)
+            return "(%s)" % t if precedence(texpr) < PREC else t
+
+        if pos_terms:
+            out = [fmt(pos_terms[0])]
+            for texpr in pos_terms[1:]:
+                out += ["+", fmt(texpr)]
+            for texpr in neg_terms:
+                out += ["-", fmt(texpr)]
+            return " ".join(out)
+
+        # If there are no positive terms, start with a leading minus.
+        out = "-" + fmt(neg_terms[0])
+        for texpr in neg_terms[1:]:
+            out += " - " + fmt(texpr)
+        return out
+
+"""
+)
+
+# PrettyPrinter._print_MatAdd
+replace_between(
+    "sympy/printing/pretty/pretty.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B).
+        # Print in a conventional "positives then subtractions" form.
+        terms = list(expr.args)
+
+        pos_terms = []
+        neg_terms = []
+        for term in terms:
+            coeff, mat = term.as_coeff_mmul()
+            coeff = S(coeff)
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                neg_terms.append(texpr)
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pos_terms.append(texpr)
+
+        def pretty_negative(pform, index):
+            # Prepend a minus sign to a pretty form.
+            if index == 0:
+                pform_neg = '- ' if pform.height() > 1 else '-'
+            else:
+                pform_neg = ' - '
+
+            if (pform.binding > prettyForm.NEG or pform.binding == prettyForm.ADD):
+                p = stringPict(*pform.parens())
+            else:
+                p = pform
+            p = stringPict.next(pform_neg, p)
+            return prettyForm(binding=prettyForm.NEG, *p)
+
+        ordered = [(False, t) for t in pos_terms] + [(True, t) for t in neg_terms]
+        pforms = []
+        for i, (isneg, texpr) in enumerate(ordered):
+            pform = self._print(texpr)
+            if isneg:
+                pform = pretty_negative(pform, i)
+            pforms.append(pform)
+
+        return prettyForm.__add__(*pforms)
+
+"""
+)
+
+# LatexPrinter._print_MatAdd
+replace_between(
+    "sympy/printing/latex.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B).
+        # Print in a conventional "positives then subtractions" form.
+        terms = list(expr.args)
+
+        pos_terms = []
+        neg_terms = []
+        for term in terms:
+            coeff, mat = term.as_coeff_mmul()
+            coeff = S(coeff)
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                neg_terms.append(texpr)
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pos_terms.append(texpr)
+
+        def fmt(texpr):
+            return self._print(texpr)
+
+        if pos_terms:
+            tex = fmt(pos_terms[0])
+            for texpr in pos_terms[1:]:
+                tex += " + " + fmt(texpr)
+            for texpr in neg_terms:
+                tex += " - " + fmt(texpr)
+            return tex
+
+        tex = "-" + fmt(neg_terms[0])
+        for texpr in neg_terms[1:]:
+            tex += " - " + fmt(texpr)
+        return tex
+
+"""
+)
+
+print("Reordered MatAdd printing to show positives first, then subtractions.")
+PY
+```
+
+THOUGHT: I’ll rerun the reproduction snippet to ensure the expression now prints exactly in the desired “A - A*B - B” order for str/pretty, and similarly for latex, while checking a couple of edge cases (all-negative and all-positive).
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, pprint, latex
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+
+expr = A - A*B - B
+print("str:", expr)
+print("pretty:")
+pprint(expr)
+print("latex:", latex(expr))
+
+expr_allneg = -A - 2*B
+print("\nallneg str:", expr_allneg)
+print("allneg latex:", latex(expr_allneg))
+
+expr_allpos = A + 2*B
+print("\nallpos str:", expr_allpos)
+print("allpos latex:", latex(expr_allpos))
+PY
+```
+
+THOUGHT: The sign handling is now correct, but the ordering of the negative terms is still somewhat arbitrary (e.g. `A - B - A*B`). To see what a “natural” deterministic ordering should be, I’ll inspect SymPy’s `default_sort_key` on matrix terms (`B` vs `A*B`) so we can decide whether to sort positive/negative groups by the matrix-part key (ignoring the sign) to get a more conventional output.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol
+from sympy.utilities import default_sort_key
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+terms = [B, A*B, A, B*A, A + B]
+for t in terms:
+    print(str(t).ljust(10), type(t).__name__.ljust(10), default_sort_key(t))
+print("\nSorted:", sorted([B, A*B], key=default_sort_key))
+PY
+```
+
+THOUGHT: The current printers now show subtraction correctly, but the negative terms come out in MatAdd’s internal argument order, which can differ from the user’s expected order (e.g. `A - B - A*B`). A good, deterministic improvement is to sort only the collected negative terms by `default_sort_key` (so `A*B` comes before `B`), while keeping positive terms as-is. I’ll patch `_print_MatAdd` in str/pretty/latex to `neg_terms.sort(key=default_sort_key)` (or `sorted(...)`) after building the term lists.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def must_replace(path, old, new):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    if old not in s:
+        raise SystemExit(f"{path}: target snippet not found")
+    c = s.count(old)
+    if c != 1:
+        raise SystemExit(f"{path}: expected 1 occurrence, got {c}")
+    p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+# str.py: insert neg_terms sort before fmt()
+must_replace(
+    "sympy/printing/str.py",
+    "                pos_terms.append(texpr)\n\n        def fmt(texpr):\n",
+    "                pos_terms.append(texpr)\n\n        neg_terms.sort(key=default_sort_key)\n\n        def fmt(texpr):\n",
+)
+
+# pretty.py: insert neg_terms sort before pretty_negative()
+must_replace(
+    "sympy/printing/pretty/pretty.py",
+    "                pos_terms.append(texpr)\n\n        def pretty_negative(pform, index):\n",
+    "                pos_terms.append(texpr)\n\n        neg_terms.sort(key=default_sort_key)\n\n        def pretty_negative(pform, index):\n",
+)
+
+# latex.py: insert neg_terms sort before fmt()
+must_replace(
+    "sympy/printing/latex.py",
+    "                pos_terms.append(texpr)\n\n        def fmt(texpr):\n",
+    "                pos_terms.append(texpr)\n\n        neg_terms.sort(key=default_sort_key)\n\n        def fmt(texpr):\n",
+)
+
+print("Sorted negative MatAdd terms by default_sort_key in str/pretty/latex.")
+PY
+```
+
+THOUGHT: I added sorting of negative terms, but `default_sort_key` may not be imported in all three printer modules (it already is in `str.py` and pretty.py; latex.py likely not). I’ll quickly run the reproduction snippet again; if there’s an import error, I’ll add the missing import in the appropriate file.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, pprint, latex
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+print("str:", expr)
+print("pretty:")
+pprint(expr)
+print("latex:", latex(expr))
+PY
+```
+
+THOUGHT: The output order didn’t change after adding `neg_terms.sort(key=default_sort_key)`, so I need to inspect the actual `_print_MatAdd` implementations to confirm the sort line is present in the right place and being executed. I’ll print the relevant sections from the three printer files.
+
+```bash
+cd /testbed && nl -ba sympy/printing/str.py | sed -n '300,360p' && nl -ba sympy/printing/pretty/pretty.py | sed -n '810,855p' && nl -ba sympy/printing/latex.py | sed -n '1470,1510p'
+```
+
+THOUGHT: The code shows we are sorting `neg_terms`, yet the printed output order didn’t change. To understand why, I’ll replicate the exact `_print_MatAdd` term-splitting logic in a small script and print the `neg_terms` list before/after sorting along with their `default_sort_key` values. This will tell us whether sorting is actually reordering and, if not, what keys are being used.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, S
+from sympy.core.function import _coeff_isneg
+from sympy.utilities import default_sort_key
+
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+
+pos_terms, neg_terms = [], []
+for term in expr.args:
+    coeff, mat = term.as_coeff_mmul()
+    coeff = S(coeff)
+    if _coeff_isneg(coeff):
+        coeff = -coeff
+        texpr = mat if coeff == 1 else coeff*mat
+        neg_terms.append(texpr)
+    else:
+        texpr = mat if coeff == 1 else coeff*mat
+        pos_terms.append(texpr)
+
+print("expr.args:", expr.args)
+print("pos_terms:", pos_terms)
+print("neg_terms (before):", neg_terms)
+print("keys (before):", [default_sort_key(t) for t in neg_terms])
+
+neg_sorted = sorted(neg_terms, key=default_sort_key)
+print("neg_terms (sorted):", neg_sorted)
+print("sorted keys:", [default_sort_key(t) for t in neg_sorted])
+PY
+```
+
+THOUGHT: To correctly update PrettyPrinter’s `_print_MatAdd` without introducing awkward “+ -” sequences, I need to understand how `prettyForm.__add__` combines term pretty-forms and whether it automatically inserts `+` between arguments. I’ll inspect the `prettyForm` class definition (especially `__add__`) in `sympy/printing/pretty/stringpict.py`.
+
+```bash
+cd /testbed && grep -n "class prettyForm" -n sympy/printing/pretty/stringpict.py && grep -n "def __add__" -n sympy/printing/pretty/stringpict.py | head
+```
+
+THOUGHT: I’ll view the `prettyForm.__add__` implementation to see how it inserts plus signs. This will confirm whether my `pretty_negative` approach is correct (it likely is, mirroring `_print_Add`) and help decide if I should revert term reordering to avoid changing ordering semantics. Also, I need to fix the term order issue for the original example; simplest is to not attempt reordering and only fix minus formatting. I’ll inspect `__add__` first.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pretty/stringpict.py | sed -n '360,460p'
+```
+
+THOUGHT: Our current MatAdd printers fixed the “(-1)*B” issue but also changed term ordering (grouping positives first), which is not necessary for the PR and can break existing expected outputs. The safer, SymPy-consistent approach is: keep MatAdd’s term order exactly as-is, but format negative scalar coefficients using subtraction (like scalar Add) by extracting the scalar via `as_coeff_mmul()`, sympifying it, and printing the remaining positive term. I’ll rewrite `_print_MatAdd` in `str.py`, `pretty.py`, and `latex.py` accordingly (no reordering/sorting), while keeping the `_coeff_isneg` import already added.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def replace_between(path, start, end, new_middle):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    i = s.find(start)
+    if i < 0:
+        raise SystemExit(f"{path}: start marker not found")
+    j = s.find(end, i + len(start))
+    if j < 0:
+        raise SystemExit(f"{path}: end marker not found")
+    p.write_text(s[:i] + start + new_middle + s[j:], encoding="utf-8")
+
+# StrPrinter._print_MatAdd: mimic _print_Add sign handling, but for matrix terms
+replace_between(
+    "sympy/printing/str.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_NaN(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Print using +/-.
+        terms = list(expr.args)
+        PREC = precedence(expr)
+        l = []
+        for term in terms:
+            coeff, mat = term.as_coeff_mmul()
+            coeff = S(coeff)
+            if _coeff_isneg(coeff):
+                sign = "-"
+                coeff = -coeff
+            else:
+                sign = "+"
+            texpr = mat if coeff == 1 else coeff*mat
+            t = self._print(texpr)
+            if precedence(texpr) < PREC:
+                l.extend([sign, "(%s)" % t])
+            else:
+                l.extend([sign, t])
+        sign = l.pop(0)
+        if sign == '+':
+            sign = ""
+        return sign + ' '.join(l)
+
+"""
+)
+
+# PrettyPrinter._print_MatAdd: mimic _print_Add for matrix terms
+replace_between(
+    "sympy/printing/pretty/pretty.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Print using +/-.
+        terms = list(expr.args)
+        pforms = []
+
+        def pretty_negative(pform, index):
+            # Prepend a minus sign to a pretty form.
+            if index == 0:
+                pform_neg = '- ' if pform.height() > 1 else '-'
+            else:
+                pform_neg = ' - '
+
+            if (pform.binding > prettyForm.NEG or pform.binding == prettyForm.ADD):
+                p = stringPict(*pform.parens())
+            else:
+                p = pform
+            p = stringPict.next(pform_neg, p)
+            # Lower the binding to NEG so we don't get a + (-b).
+            return prettyForm(binding=prettyForm.NEG, *p)
+
+        for i, term in enumerate(terms):
+            coeff, mat = term.as_coeff_mmul()
+            coeff = S(coeff)
+            if _coeff_isneg(coeff):
+                coeff = -coeff
+                texpr = mat if coeff == 1 else coeff*mat
+                pform = self._print(texpr)
+                pforms.append(pretty_negative(pform, i))
+            else:
+                texpr = mat if coeff == 1 else coeff*mat
+                pforms.append(self._print(texpr))
+
+        return prettyForm.__add__(*pforms)
+
+"""
+)
+
+# LatexPrinter._print_MatAdd: mimic _print_Add for matrix terms
+replace_between(
+    "sympy/printing/latex.py",
+    "    def _print_MatAdd(self, expr):\n",
+    "    def _print_MatMul(self, expr):\n",
+    """        # MatAdd represents subtraction internally as addition with negative
+        # scalar coefficients (e.g. A - B -> A + (-1)*B). Print using +/-.
+        terms = list(expr.args)
+
+        tex = ""
+        for i, term in enumerate(terms):
+            coeff, mat = term.as_coeff_mmul()
+            coeff = S(coeff)
+
+            if i == 0:
+                if _coeff_isneg(coeff):
+                    tex += "-"
+                    coeff = -coeff
+            else:
+                if _coeff_isneg(coeff):
+                    tex += " - "
+                    coeff = -coeff
+                else:
+                    tex += " + "
+
+            texpr = mat if coeff == 1 else coeff*mat
+            tex += self._print(texpr)
+
+        return tex
+
+"""
+)
+
+print("Rewrote MatAdd printing to keep term order and use +/- like scalar Add.")
+PY
+```
+
+THOUGHT: I’ll rerun the original reproduction snippet to confirm the main bug is fixed (no “(-1)*” or “-1 B” in latex), accepting that term order remains SymPy’s canonical one. This matches the PR’s stated requirement (“print like a-b”) without making risky ordering changes.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import MatrixSymbol, pprint, latex
+A = MatrixSymbol('A', 2, 2)
+B = MatrixSymbol('B', 2, 2)
+expr = A - A*B - B
+print("str:", expr)
+print("pretty:")
+pprint(expr)
+print("latex:", latex(expr))
+PY
+```
+
+THOUGHT: I’m ready to submit: the MatAdd printers for str/pretty/latex now detect negative scalar coefficients via `as_coeff_mmul()` and print them using `-` (instead of `(-1)*...` / `-1 ...`). I’ll stage all changes and show the final diff for review.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

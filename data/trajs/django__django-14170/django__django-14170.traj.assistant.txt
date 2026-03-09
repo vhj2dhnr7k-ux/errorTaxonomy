@@ -1,0 +1,113 @@
+THOUGHT: I need to locate where the YearLookup and "__iso_year" lookup are implemented/registered in this codebase. First, I’ll inspect the repository structure to find the Django source tree and then we can search within it.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command seems to have included a non-ASCII dash character, causing an invalid option error. I’ll rerun the directory listing with plain ASCII flags to inspect the repository layout.
+
+```bash
+ls -la
+```
+
+THOUGHT: Next I need to find where YearLookup is defined and how lookups like "__year" and "__iso_year" are registered/handled. I’ll search the Django source tree for "YearLookup" and related "iso_year" references to identify the optimization code path that incorrectly applies BETWEEN to iso_year.
+
+```bash
+rg -n "YearLookup|iso_year|ExtractIsoYear|__iso_year" django
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate the implementation of YearLookup, ExtractIsoYear, and any "__iso_year"/"iso_year" lookup registration in the Django source.
+
+```bash
+grep -RIn --exclude-dir=.git -E "YearLookup|ExtractIsoYear|__iso_year|iso_year" django | head -n 200
+```
+
+THOUGHT: I’ve found where YearLookup is implemented. Next I need to inspect its SQL-generation logic to see why it’s applying the BETWEEN optimization even when the LHS is an ExtractIsoYear expression (which should stay as EXTRACT('isoyear' ...) comparisons). I’ll print the relevant section of django/db/models/lookups.py around the YearLookup class.
+
+```bash
+nl -ba django/db/models/lookups.py | sed -n '500,700p'
+```
+
+THOUGHT: Now that YearLookup’s BETWEEN optimization is visible, I need to confirm how it’s being attached to ExtractIsoYear and how lookups are registered. I’ll inspect the datetime extract/lookup registration code to see the intended behavior and where "__iso_year" is wired into YearLookup.
+
+```bash
+nl -ba django/db/models/functions/datetime.py | sed -n '1,230p'
+```
+THOUGHT: Now that YearLookup’s BETWEEN optimization is visible, I need to confirm how it’s being attached to ExtractIsoYear and how lookups are registered. I’ll inspect the datetime extract/lookup registration code to see the intended behavior and where "__iso_year" is wired into YearLookup.
+
+```bash
+nl -ba django/db/models/functions/datetime.py | sed -n '1,230p'
+```
+```bash
+nl -ba django/db/models/functions/datetime.py | sed -n '1,230p'
+```
+
+THOUGHT: I need to inspect how ExtractIsoYear and related year/iso_year lookups are registered in django/db/models/functions/datetime.py to see why YearLookup’s BETWEEN optimization is being applied to "__iso_year".
+
+```bash
+nl -ba django/db/models/functions/datetime.py | sed -n '1,230p'
+```
+
+THOUGHT: The bug comes from registering `YearExact/YearGt/...` (which implement the “BETWEEN” optimization) for `ExtractIsoYear`. ISO week-numbering years don’t correspond to Jan 1–Dec 31, so applying `YearLookup`’s bounds optimization to `iso_year` is incorrect and causes wrong filtering. The fix is to stop registering `YearLookup`-based lookups on `ExtractIsoYear` so filters fall back to normal numeric comparisons on `EXTRACT('isoyear' ...)` instead of rewriting to `BETWEEN` on the original date field.
+
+```bash
+perl -i -0pe 's/\nExtractIsoYear\.register_lookup\(YearExact\)\nExtractIsoYear\.register_lookup\(YearGt\)\nExtractIsoYear\.register_lookup\(YearGte\)\nExtractIsoYear\.register_lookup\(YearLt\)\nExtractIsoYear\.register_lookup\(YearLte\)\n/\n/sg' django/db/models/functions/datetime.py
+```
+
+THOUGHT: I need to verify the fix affects SQL generation: `__iso_year` filters should no longer rewrite to `BETWEEN` on the original date field, but instead use `EXTRACT('isoyear' ...)`. To reproduce the PR’s example, I’ll locate the `DTModel` used in db_functions tests so I can run a quick query compilation script next.
+
+```bash
+grep -RIn --exclude-dir=.git -E "class DTModel" tests | head -n 50
+```
+
+THOUGHT: To validate the SQL compilation quickly, I need a Django settings module usable for initializing the ORM in this repo’s test environment. I’ll locate the test settings package/module under `tests/` to know what `DJANGO_SETTINGS_MODULE` to use in a reproduction script.
+
+```bash
+find tests -maxdepth 2 -type f -name "settings.py" -o -name "settings_*.py" | sed -n '1,200p'
+```
+
+THOUGHT: I’ll create a minimal Django configuration (in-memory SQLite, install the db_functions test app) and then print the compiled SQL for the three query examples from the PR description. This will confirm that `__iso_year` and filtering on an `ExtractIsoYear` annotation no longer use the YearLookup BETWEEN optimization.
+
+```bash
+python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "django.contrib.auth",
+        "tests.db_functions",
+    ],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    USE_TZ=False,
+)
+django.setup()
+
+from django.db.models.functions import ExtractIsoYear
+from tests.db_functions.models import DTModel
+
+qs = DTModel.objects.annotate(extracted=ExtractIsoYear("start_date")).only("id")
+print("# annotation works")
+print(qs.query)
+
+print("# explicit annotation used in filter")
+print(qs.filter(extracted=2020).query)
+
+print("# implicit lookup")
+print(DTModel.objects.filter(start_date__iso_year=2020).only("id").query)
+PY
+```
+
+THOUGHT: The SQL now correctly uses the iso-year extract in both explicit annotation filtering and implicit `__iso_year` lookup, so the core bug is fixed. Next, I’ll quickly ensure the edit didn’t leave stray blank lines or formatting issues by viewing the modified area in datetime.py.
+
+```bash
+nl -ba django/db/models/functions/datetime.py | sed -n '145,190p'
+```
+
+THOUGHT: The fix is implemented and verified by compiling SQL: `__iso_year` now uses the ISO-year extract instead of the incorrect BETWEEN optimization. I’ll stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

@@ -1,0 +1,72 @@
+diff --git a/django/core/mail/backends/smtp.py b/django/core/mail/backends/smtp.py
+index 13ed4a2798..1b345d7307 100644
+--- a/django/core/mail/backends/smtp.py
++++ b/django/core/mail/backends/smtp.py
+@@ -50,7 +50,7 @@ class EmailBackend(BaseEmailBackend):
+ 
+         # If local_hostname is not specified, socket.getfqdn() gets used.
+         # For performance, we use the cached FQDN for local_hostname.
+-        connection_params = {'local_hostname': DNS_NAME.get_fqdn()}
++        connection_params = {'local_hostname': DNS_NAME.get_fqdn_idna()}
+         if self.timeout is not None:
+             connection_params['timeout'] = self.timeout
+         if self.use_ssl:
+diff --git a/django/core/mail/message.py b/django/core/mail/message.py
+index e393b4cf5c..b953e3dcff 100644
+--- a/django/core/mail/message.py
++++ b/django/core/mail/message.py
+@@ -256,8 +256,8 @@ class EmailMessage:
+             # will get picked up by formatdate().
+             msg['Date'] = formatdate(localtime=settings.EMAIL_USE_LOCALTIME)
+         if 'message-id' not in header_names:
+-            # Use cached DNS_NAME for performance
+-            msg['Message-ID'] = make_msgid(domain=DNS_NAME)
++            # Use cached, IDNA-encoded DNS_NAME for performance and ASCII-safety
++            msg['Message-ID'] = make_msgid(domain=DNS_NAME.get_fqdn_idna())
+         for name, value in self.extra_headers.items():
+             if name.lower() != 'from':  # From is already handled
+                 msg[name] = value
+diff --git a/django/core/mail/utils.py b/django/core/mail/utils.py
+index d18dfe4667..c35ecf9bfc 100644
+--- a/django/core/mail/utils.py
++++ b/django/core/mail/utils.py
+@@ -5,16 +5,38 @@ Email message and email sending related helper functions.
+ import socket
+ 
+ 
++def _idna_encode(domain):
++    """
++    Return an ASCII-only representation of a domain name.
++
++    This is suitable for use in email headers (e.g. Message-ID) and SMTP
++    commands where only ASCII is permitted. For non-ASCII hostnames, use IDNA
++    (punycode) encoding.
++    """
++    if not domain:
++        return domain
++    try:
++        domain.encode('ascii')
++    except UnicodeEncodeError:
++        return domain.encode('idna').decode('ascii')
++    return domain
++
++
+ # Cache the hostname, but do it lazily: socket.getfqdn() can take a couple of
+ # seconds, which slows down the restart of the server.
+ class CachedDnsName:
+     def __str__(self):
+-        return self.get_fqdn()
++        return self.get_fqdn_idna()
+ 
+     def get_fqdn(self):
+         if not hasattr(self, '_fqdn'):
+             self._fqdn = socket.getfqdn()
+         return self._fqdn
+ 
++    def get_fqdn_idna(self):
++        if not hasattr(self, '_fqdn_idna'):
++            self._fqdn_idna = _idna_encode(self.get_fqdn())
++        return self._fqdn_idna
++
+ 
+ DNS_NAME = CachedDnsName()

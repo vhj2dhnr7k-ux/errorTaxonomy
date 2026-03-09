@@ -1,0 +1,124 @@
+diff --git a/sympy/printing/latex.py b/sympy/printing/latex.py
+index 8253b2f682..a18977364a 100644
+--- a/sympy/printing/latex.py
++++ b/sympy/printing/latex.py
+@@ -1477,8 +1477,29 @@ def _print_Adjoint(self, expr):
+             return r"%s^\dagger" % self._print(mat)
+ 
+     def _print_MatAdd(self, expr):
++        # MatAdd represents subtraction internally as addition with negative
++        # scalar coefficients (e.g. A - B -> A + (-1)*B). Print using +/-.
+         terms = list(expr.args)
+-        tex = " + ".join(map(self._print, terms))
++
++        tex = ""
++        for i, term in enumerate(terms):
++            coeff, mat = term.as_coeff_mmul()
++            coeff = S(coeff)
++
++            if i == 0:
++                if _coeff_isneg(coeff):
++                    tex += "-"
++                    coeff = -coeff
++            else:
++                if _coeff_isneg(coeff):
++                    tex += " - "
++                    coeff = -coeff
++                else:
++                    tex += " + "
++
++            texpr = mat if coeff == 1 else coeff*mat
++            tex += self._print(texpr)
++
+         return tex
+ 
+     def _print_MatMul(self, expr):
+diff --git a/sympy/printing/pretty/pretty.py b/sympy/printing/pretty/pretty.py
+index db24f4c612..9489414c1f 100644
+--- a/sympy/printing/pretty/pretty.py
++++ b/sympy/printing/pretty/pretty.py
+@@ -819,7 +819,39 @@ def _print_BlockMatrix(self, B):
+         return self._print(B.blocks)
+ 
+     def _print_MatAdd(self, expr):
+-        return self._print_seq(expr.args, None, None, ' + ')
++        # MatAdd represents subtraction internally as addition with negative
++        # scalar coefficients (e.g. A - B -> A + (-1)*B). Print using +/-.
++        terms = list(expr.args)
++        pforms = []
++
++        def pretty_negative(pform, index):
++            # Prepend a minus sign to a pretty form.
++            if index == 0:
++                pform_neg = '- ' if pform.height() > 1 else '-'
++            else:
++                pform_neg = ' - '
++
++            if (pform.binding > prettyForm.NEG or pform.binding == prettyForm.ADD):
++                p = stringPict(*pform.parens())
++            else:
++                p = pform
++            p = stringPict.next(pform_neg, p)
++            # Lower the binding to NEG so we don't get a + (-b).
++            return prettyForm(binding=prettyForm.NEG, *p)
++
++        for i, term in enumerate(terms):
++            coeff, mat = term.as_coeff_mmul()
++            coeff = S(coeff)
++            if _coeff_isneg(coeff):
++                coeff = -coeff
++                texpr = mat if coeff == 1 else coeff*mat
++                pform = self._print(texpr)
++                pforms.append(pretty_negative(pform, i))
++            else:
++                texpr = mat if coeff == 1 else coeff*mat
++                pforms.append(self._print(texpr))
++
++        return prettyForm.__add__(*pforms)
+ 
+     def _print_MatMul(self, expr):
+         args = list(expr.args)
+diff --git a/sympy/printing/str.py b/sympy/printing/str.py
+index 0baefe0f7f..58a693cf0b 100644
+--- a/sympy/printing/str.py
++++ b/sympy/printing/str.py
+@@ -6,6 +6,7 @@
+ 
+ from sympy.core import S, Rational, Pow, Basic, Mul
+ from sympy.core.mul import _keep_coeff
++from sympy.core.function import _coeff_isneg
+ from .printer import Printer
+ from sympy.printing.precedence import precedence, PRECEDENCE
+ 
+@@ -312,8 +313,29 @@ def _print_HadamardProduct(self, expr):
+             for arg in expr.args])
+ 
+     def _print_MatAdd(self, expr):
+-        return ' + '.join([self.parenthesize(arg, precedence(expr))
+-            for arg in expr.args])
++        # MatAdd represents subtraction internally as addition with negative
++        # scalar coefficients (e.g. A - B -> A + (-1)*B). Print using +/-.
++        terms = list(expr.args)
++        PREC = precedence(expr)
++        l = []
++        for term in terms:
++            coeff, mat = term.as_coeff_mmul()
++            coeff = S(coeff)
++            if _coeff_isneg(coeff):
++                sign = "-"
++                coeff = -coeff
++            else:
++                sign = "+"
++            texpr = mat if coeff == 1 else coeff*mat
++            t = self._print(texpr)
++            if precedence(texpr) < PREC:
++                l.extend([sign, "(%s)" % t])
++            else:
++                l.extend([sign, t])
++        sign = l.pop(0)
++        if sign == '+':
++            sign = ""
++        return sign + ' '.join(l)
+ 
+     def _print_NaN(self, expr):
+         return 'nan'

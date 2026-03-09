@@ -1,0 +1,310 @@
+diff --git a/sklearn/compose/_column_transformer.py b/sklearn/compose/_column_transformer.py
+index 5f76c2cc9..a6edc58fd 100644
+--- a/sklearn/compose/_column_transformer.py
++++ b/sklearn/compose/_column_transformer.py
+@@ -271,7 +271,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+         except (TypeError, ValueError):
+             self.transformers = value
+ 
+-    def set_output(self, *, transform=None):
++    def set_output(self, *, transform=None, preserve_dtypes=None):
+         """Set the output container when `"transform"` and `"fit_transform"` are called.
+ 
+         Calling `set_output` will set the output of all estimators in `transformers`
+@@ -291,7 +291,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+         self : estimator instance
+             Estimator instance.
+         """
+-        super().set_output(transform=transform)
++        super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)
+         transformers = (
+             trans
+             for _, trans, _ in chain(
+@@ -300,7 +300,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+             if trans not in {"passthrough", "drop"}
+         )
+         for trans in transformers:
+-            _safe_set_output(trans, transform=transform)
++            _safe_set_output(trans, transform=transform, preserve_dtypes=preserve_dtypes)
+ 
+         return self
+ 
+@@ -388,7 +388,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+                         accept_sparse=True,
+                         check_inverse=False,
+                         feature_names_out="one-to-one",
+-                    ).set_output(transform=output_config["dense"])
++                    ).set_output(transform=output_config["dense"], preserve_dtypes=output_config.get("preserve_dtypes", False))
+                 elif trans == "drop":
+                     continue
+                 elif _is_empty_column_selection(columns):
+diff --git a/sklearn/pipeline.py b/sklearn/pipeline.py
+index 94d9465d7..f1ac3fa59 100644
+--- a/sklearn/pipeline.py
++++ b/sklearn/pipeline.py
+@@ -154,7 +154,7 @@ class Pipeline(_BaseComposition):
+         self.memory = memory
+         self.verbose = verbose
+ 
+-    def set_output(self, *, transform=None):
++    def set_output(self, *, transform=None, preserve_dtypes=None):
+         """Set the output container when `"transform"` and `"fit_transform"` are called.
+ 
+         Calling `set_output` will set the output of all estimators in `steps`.
+@@ -174,7 +174,7 @@ class Pipeline(_BaseComposition):
+             Estimator instance.
+         """
+         for _, _, step in self._iter():
+-            _safe_set_output(step, transform=transform)
++            _safe_set_output(step, transform=transform, preserve_dtypes=preserve_dtypes)
+         return self
+ 
+     def get_params(self, deep=True):
+@@ -1027,7 +1027,7 @@ class FeatureUnion(TransformerMixin, _BaseComposition):
+         self.transformer_weights = transformer_weights
+         self.verbose = verbose
+ 
+-    def set_output(self, *, transform=None):
++    def set_output(self, *, transform=None, preserve_dtypes=None):
+         """Set the output container when `"transform"` and `"fit_transform"` are called.
+ 
+         `set_output` will set the output of all estimators in `transformer_list`.
+@@ -1046,9 +1046,9 @@ class FeatureUnion(TransformerMixin, _BaseComposition):
+         self : estimator instance
+             Estimator instance.
+         """
+-        super().set_output(transform=transform)
++        super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)
+         for _, step, _ in self._iter():
+-            _safe_set_output(step, transform=transform)
++            _safe_set_output(step, transform=transform, preserve_dtypes=preserve_dtypes)
+         return self
+ 
+     @property
+diff --git a/sklearn/preprocessing/_function_transformer.py b/sklearn/preprocessing/_function_transformer.py
+index a4f5448a0..1cbf12108 100644
+--- a/sklearn/preprocessing/_function_transformer.py
++++ b/sklearn/preprocessing/_function_transformer.py
+@@ -316,7 +316,7 @@ class FunctionTransformer(TransformerMixin, BaseEstimator):
+     def _more_tags(self):
+         return {"no_validation": not self.validate, "stateless": True}
+ 
+-    def set_output(self, *, transform=None):
++    def set_output(self, *, transform=None, preserve_dtypes=None):
+         """Set output container.
+ 
+         See :ref:`sphx_glr_auto_examples_miscellaneous_plot_set_output.py`
+@@ -337,7 +337,7 @@ class FunctionTransformer(TransformerMixin, BaseEstimator):
+             Estimator instance.
+         """
+         if hasattr(super(), "set_output"):
+-            return super().set_output(transform=transform)
++            return super().set_output(transform=transform, preserve_dtypes=preserve_dtypes)
+ 
+         if transform == "pandas" and self.feature_names_out is None:
+             warnings.warn(
+diff --git a/sklearn/utils/_set_output.py b/sklearn/utils/_set_output.py
+index 335773c6a..57e35adeb 100644
+--- a/sklearn/utils/_set_output.py
++++ b/sklearn/utils/_set_output.py
+@@ -12,6 +12,7 @@ def _wrap_in_pandas_container(
+     *,
+     columns,
+     index=None,
++    dtypes=None,
+ ):
+     """Create a Pandas DataFrame.
+ 
+@@ -36,6 +37,11 @@ def _wrap_in_pandas_container(
+     index : array-like, default=None
+         Index for data.
+ 
++    dtypes : dict or None, default=None
++        Optional dtype mapping to apply to the output DataFrame. When provided,
++        `DataFrame.astype(..., errors="ignore")` is used to avoid raising when
++        dtype conversion is not possible.
++
+     Returns
+     -------
+     dataframe : DataFrame
+@@ -57,9 +63,17 @@ def _wrap_in_pandas_container(
+             data_to_wrap.columns = columns
+         if index is not None:
+             data_to_wrap.index = index
+-        return data_to_wrap
++        output = data_to_wrap
++    else:
++        output = pd.DataFrame(data_to_wrap, index=index, columns=columns)
+ 
+-    return pd.DataFrame(data_to_wrap, index=index, columns=columns)
++    if dtypes is not None:
++        # Only try to cast columns that exist in the output container.
++        dtypes = {col: dtype for col, dtype in dtypes.items() if col in output.columns}
++        if dtypes:
++            output = output.astype(dtypes, errors="ignore")
++
++    return output
+ 
+ 
+ def _get_output_config(method, estimator=None):
+@@ -81,19 +95,28 @@ def _get_output_config(method, estimator=None):
+ 
+         - "dense": specifies the dense container for `method`. This can be
+           `"default"` or `"pandas"`.
++        - "preserve_dtypes": specifies whether the output should attempt to
++          preserve the dtypes of the original pandas input when wrapping.
+     """
+     est_sklearn_output_config = getattr(estimator, "_sklearn_output_config", {})
+     if method in est_sklearn_output_config:
+-        dense_config = est_sklearn_output_config[method]
++        method_config = est_sklearn_output_config[method]
+     else:
+-        dense_config = get_config()[f"{method}_output"]
++        method_config = get_config()[f"{method}_output"]
++
++    if isinstance(method_config, dict):
++        dense_config = method_config.get("dense", "default")
++        preserve_dtypes = method_config.get("preserve_dtypes", False)
++    else:
++        dense_config = method_config
++        preserve_dtypes = False
+ 
+     if dense_config not in {"default", "pandas"}:
+         raise ValueError(
+             f"output config must be 'default' or 'pandas' got {dense_config}"
+         )
+ 
+-    return {"dense": dense_config}
++    return {"dense": dense_config, "preserve_dtypes": preserve_dtypes}
+ 
+ 
+ def _wrap_data_with_container(method, data_to_wrap, original_input, estimator):
+@@ -126,11 +149,28 @@ def _wrap_data_with_container(method, data_to_wrap, original_input, estimator):
+     if output_config["dense"] == "default" or not _auto_wrap_is_configured(estimator):
+         return data_to_wrap
+ 
++    # If enabled, preserve dtypes from the original pandas input when possible.
++    # This is best-effort: we only attempt dtype preservation when output feature
++    # names map back to columns in the original input.
++    dtypes = None
++    if output_config.get("preserve_dtypes", False) and hasattr(original_input, "dtypes"):
++        try:
++            columns_out = estimator.get_feature_names_out()
++        except Exception:
++            columns_out = None
++
++        if columns_out is not None:
++            try:
++                dtypes = original_input.dtypes.loc[list(columns_out)].to_dict()
++            except Exception:
++                dtypes = None
++
+     # dense_config == "pandas"
+     return _wrap_in_pandas_container(
+         data_to_wrap=data_to_wrap,
+         index=getattr(original_input, "index", None),
+         columns=estimator.get_feature_names_out,
++        dtypes=dtypes,
+     )
+ 
+ 
+@@ -207,8 +247,9 @@ class _SetOutputMixin:
+             wrapped_method = _wrap_method_output(getattr(cls, method), key)
+             setattr(cls, method, wrapped_method)
+ 
++
+     @available_if(_auto_wrap_is_configured)
+-    def set_output(self, *, transform=None):
++    def set_output(self, *, transform=None, preserve_dtypes=None):
+         """Set output container.
+ 
+         See :ref:`sphx_glr_auto_examples_miscellaneous_plot_set_output.py`
+@@ -223,22 +264,53 @@ class _SetOutputMixin:
+             - `"pandas"`: DataFrame output
+             - `None`: Transform configuration is unchanged
+ 
++        preserve_dtypes : bool, default=None
++            When `transform="pandas"`, attempt to preserve dtypes from the
++            original pandas input in the output DataFrame when the output
++            feature names map back to input column names. If `None`, this
++            configuration is unchanged.
++
+         Returns
+         -------
+         self : estimator instance
+             Estimator instance.
+         """
+-        if transform is None:
++        if transform is None and preserve_dtypes is None:
+             return self
+ 
+         if not hasattr(self, "_sklearn_output_config"):
+             self._sklearn_output_config = {}
+ 
+-        self._sklearn_output_config["transform"] = transform
++        existing = self._sklearn_output_config.get("transform", None)
++        if existing is None:
++            existing_dense = get_config()["transform_output"]
++            existing_preserve = False
++        elif isinstance(existing, dict):
++            existing_dense = existing.get("dense", get_config()["transform_output"])
++            existing_preserve = existing.get("preserve_dtypes", False)
++        else:
++            existing_dense = existing
++            existing_preserve = False
++
++        if transform is None:
++            transform = existing_dense
++        if preserve_dtypes is None:
++            preserve_dtypes = existing_preserve
++
++        if preserve_dtypes:
++            self._sklearn_output_config["transform"] = {
++                "dense": transform,
++                "preserve_dtypes": True,
++            }
++        else:
++            # Keep the historical representation (string) when dtype preservation
++            # is disabled, for backward compatibility.
++            self._sklearn_output_config["transform"] = transform
++
+         return self
+ 
+ 
+-def _safe_set_output(estimator, *, transform=None):
++def _safe_set_output(estimator, *, transform=None, preserve_dtypes=None):
+     """Safely call estimator.set_output and error if it not available.
+ 
+     This is used by meta-estimators to set the output for child estimators.
+@@ -256,6 +328,11 @@ def _safe_set_output(estimator, *, transform=None):
+ 
+         If `None`, this operation is a no-op.
+ 
++    preserve_dtypes : bool, default=None
++        If True and `transform="pandas"`, attempt to preserve dtypes from the
++        original pandas input in the output DataFrame. If `None`, this
++        operation does not change the existing configuration.
++
+     Returns
+     -------
+     estimator : estimator instance
+@@ -264,7 +341,7 @@ def _safe_set_output(estimator, *, transform=None):
+     set_output_for_transform = (
+         hasattr(estimator, "transform")
+         or hasattr(estimator, "fit_transform")
+-        and transform is not None
++        and (transform is not None or preserve_dtypes is not None)
+     )
+     if not set_output_for_transform:
+         # If estimator can not transform, then `set_output` does not need to be
+@@ -276,4 +353,9 @@ def _safe_set_output(estimator, *, transform=None):
+             f"Unable to configure output for {estimator} because `set_output` "
+             "is not available."
+         )
+-    return estimator.set_output(transform=transform)
++    try:
++        return estimator.set_output(transform=transform, preserve_dtypes=preserve_dtypes)
++    except TypeError:
++        # Backward/third-party compatibility: custom estimators may implement
++        # `set_output` without the `preserve_dtypes` keyword.
++        return estimator.set_output(transform=transform)

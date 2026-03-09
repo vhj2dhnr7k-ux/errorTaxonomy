@@ -1,0 +1,223 @@
+THOUGHT: I need to locate the implementation of RepeatedKFold and RepeatedStratifiedKFold in this repository to see why they’re not getting the standard scikit-learn-style repr. I’ll search the codebase for their definitions and where __repr__ may be inherited/defined.
+
+```bash
+cd /testbed && rg -n "class Repeated(KFold|StratifiedKFold)|RepeatedKFold|RepeatedStratifiedKFold" -S .
+```
+
+THOUGHT: ripgrep isn’t available in this environment, so I’ll use grep recursively to find where RepeatedKFold and RepeatedStratifiedKFold are defined/mentioned, which will point to the relevant source file to inspect and fix the repr behavior.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class Repeated(KFold|StratifiedKFold)|RepeatedKFold|RepeatedStratifiedKFold" .
+```
+
+THOUGHT: The issue likely comes from these classes not inheriting a base class that provides scikit-learn’s pretty __repr__ (typically BaseEstimator) or not implementing __repr__ themselves. Next I’ll inspect the implementation around _RepeatedSplits, RepeatedKFold, and RepeatedStratifiedKFold in sklearn/model_selection/_split.py to see what they inherit from and how repr is handled.
+
+```bash
+cd /testbed && nl -ba sklearn/model_selection/_split.py | sed -n '1080,1305p'
+```
+
+THOUGHT: RepeatedKFold/RepeatedStratifiedKFold inherit from _RepeatedSplits, and the default object repr indicates neither they nor their parents provide scikit-learn’s pretty repr (usually from BaseEstimator). I need to inspect the definition of _RepeatedSplits (and related base CV splitters) to see what it inherits from and how other splitters get a proper repr, then align _RepeatedSplits accordingly.
+
+```bash
+cd /testbed && nl -ba sklearn/model_selection/_split.py | sed -n '1,220p'
+```
+
+THOUGHT: BaseCrossValidator already defines a scikit-learn-style __repr__ via _build_repr, but RepeatedKFold inherits from _RepeatedSplits, so the missing pretty repr likely means _RepeatedSplits does not subclass BaseCrossValidator (or overrides __repr__). I’ll locate the _RepeatedSplits class definition to confirm its inheritance and decide the minimal consistent fix (likely inheriting BaseCrossValidator).
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class _RepeatedSplits" sklearn/model_selection/_split.py
+```
+
+THOUGHT: _RepeatedSplits is currently an ABCMeta class but not a BaseCrossValidator, which explains why repr falls back to object repr. I’ll inspect around its definition to ensure there are no reasons it shouldn’t inherit from BaseCrossValidator (e.g., different split protocol), and then update it to inherit BaseCrossValidator so __repr__ is provided consistently.
+
+```bash
+cd /testbed && nl -ba sklearn/model_selection/_split.py | sed -n '1000,1095p'
+```
+
+Need single command now to implement changes; but first inspect _build_repr to ensure it handles these classes. We'll search for _build_repr definition.
+THOUGHT: Before changing inheritance, I want to confirm how the repr is constructed and what parameters it will include. BaseCrossValidator.__repr__ delegates to _build_repr, so I’ll locate _build_repr in this module to see what attributes it inspects (e.g., __init__ signature vs. instance dict) to ensure RepeatedKFold will render as expected once it inherits BaseCrossValidator.
+
+```bash
+cd /testbed && grep -n "def _build_repr" -n sklearn/model_selection/_split.py
+```
+
+THOUGHT: I’ll inspect the implementation of _build_repr to ensure it will include n_splits, n_repeats, and random_state for RepeatedKFold/RepeatedStratifiedKFold once they get BaseCrossValidator.__repr__. If _build_repr relies on attributes not currently present (e.g., n_splits), we may need to add properties/attributes or override __repr__.
+
+```bash
+cd /testbed && nl -ba sklearn/model_selection/_split.py | sed -n '2138,2195p'
+```
+
+THOUGHT: The default object repr happens because `_RepeatedSplits` doesn’t inherit `BaseCrossValidator`, which provides `__repr__`. But even after inheriting it, `_build_repr` will look for attributes matching the subclass `__init__` params (e.g., `n_splits`), and currently `_RepeatedSplits` only stores those in `self.cvargs`. So I’ll (1) make `_RepeatedSplits` inherit from `BaseCrossValidator` to get the standard repr, and (2) promote `cvargs` entries to real attributes (e.g., `self.n_splits`) so the repr shows correct values.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sklearn/model_selection/_split.py")
+text = path.read_text(encoding="utf-8")
+
+old_class = "class _RepeatedSplits(metaclass=ABCMeta):"
+new_class = "class _RepeatedSplits(BaseCrossValidator):"
+if old_class not in text:
+    raise SystemExit(f"Expected to find class definition: {old_class!r}")
+
+text = text.replace(old_class, new_class, 1)
+
+marker = "        self.cvargs = cvargs\n"
+if marker not in text:
+    raise SystemExit("Expected to find assignment 'self.cvargs = cvargs'")
+
+insertion = (
+    marker +
+    "\n"
+    "        # Expose cvargs as attributes so that __repr__ (via _build_repr)\n"
+    "        # can display constructor parameters such as n_splits.\n"
+    "        for key, value in cvargs.items():\n"
+    "            setattr(self, key, value)\n"
+)
+
+text = text.replace(marker, insertion, 1)
+
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to verify that repr(RepeatedKFold()) and repr(RepeatedStratifiedKFold()) matches the expected string. I’ll run a short Python snippet importing these classes from the local checkout (ensuring it picks up /testbed) and printing repr.
+
+```bash
+cd /testbed && python -c "import sys; sys.path.insert(0,'.'); from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold; print(repr(RepeatedKFold())); print(repr(RepeatedStratifiedKFold()))"
+```
+
+THOUGHT: Repr now works but parameter order differs from the PR’s expected output because `_build_repr` sorts parameter names alphabetically. Changing `_build_repr` would affect many other CV splitters, so the safest fix is to override `__repr__` only for `_RepeatedSplits` to preserve the constructor (signature) order: `n_splits, n_repeats, random_state`. I’ll patch `_RepeatedSplits` to include a local repr builder identical to `_build_repr` but without sorting.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sklearn/model_selection/_split.py")
+text = path.read_text(encoding="utf-8")
+
+needle = "class _RepeatedSplits(BaseCrossValidator):"
+start = text.find(needle)
+if start < 0:
+    raise SystemExit("Could not find _RepeatedSplits class header")
+
+# Insert __repr__ right after the __init__ method block (after setattr loop).
+marker = (
+    "        for key, value in cvargs.items():\n"
+    "            setattr(self, key, value)\n"
+)
+idx = text.find(marker, start)
+if idx < 0:
+    raise SystemExit("Could not find cvargs setattr loop to anchor insertion")
+
+insert_at = idx + len(marker)
+
+to_insert = (
+    "\n"
+    "    def __repr__(self):\n"
+    "        # Keep the constructor signature order (e.g. n_splits, n_repeats,\n"
+    "        # random_state) for readability.\n"
+    "        cls = self.__class__\n"
+    "        init = getattr(cls.__init__, 'deprecated_original', cls.__init__)\n"
+    "        init_signature = signature(init)\n"
+    "        if init is object.__init__:\n"
+    "            args = []\n"
+    "        else:\n"
+    "            args = [p.name for p in init_signature.parameters.values()\n"
+    "                    if p.name != 'self' and p.kind != p.VAR_KEYWORD]\n"
+    "\n"
+    "        class_name = cls.__name__\n"
+    "        params = {}\n"
+    "        for key in args:\n"
+    "            warnings.simplefilter('always', DeprecationWarning)\n"
+    "            try:\n"
+    "                with warnings.catch_warnings(record=True) as w:\n"
+    "                    value = getattr(self, key, None)\n"
+    "                if len(w) and w[0].category == DeprecationWarning:\n"
+    "                    continue\n"
+    "            finally:\n"
+    "                warnings.filters.pop(0)\n"
+    "            params[key] = value\n"
+    "\n"
+    "        return '%s(%s)' % (class_name, _pprint(params, offset=len(class_name)))\n"
+)
+
+text2 = text[:insert_at] + to_insert + text[insert_at:]
+path.write_text(text2, encoding="utf-8")
+print("Inserted _RepeatedSplits.__repr__")
+PY
+```
+
+THOUGHT: I’ll re-run the repr snippet to confirm order now matches the PR expected output exactly, and ensure no import errors due to signature/warnings usage inside the class.
+
+```bash
+cd /testbed && python -c "import sys; sys.path.insert(0,'.'); from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold; print(repr(RepeatedKFold())); print(repr(RepeatedStratifiedKFold()))"
+```
+
+THOUGHT: The order is still wrong because `_pprint` likely sorts dict keys before formatting, overriding insertion order. To guarantee the desired parameter order, I should change `_RepeatedSplits.__repr__` to manually format `key=value` pairs in the constructor-signature order without using `_pprint`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sklearn/model_selection/_split.py")
+text = path.read_text(encoding="utf-8")
+
+start = text.find("class _RepeatedSplits(BaseCrossValidator):")
+if start < 0:
+    raise SystemExit("Could not find _RepeatedSplits class")
+
+repr_start = text.find("    def __repr__(self):", start)
+if repr_start < 0:
+    raise SystemExit("Could not find _RepeatedSplits.__repr__")
+
+# End at the next method definition at same indent ("    def ") after __repr__
+next_def = text.find("\n    def ", repr_start + 1)
+if next_def < 0:
+    raise SystemExit("Could not find end of __repr__ block")
+
+new_repr = (
+"    def __repr__(self):\n"
+"        # Keep the constructor signature order (e.g. n_splits, n_repeats,\n"
+"        # random_state) and avoid _pprint which sorts dict keys.\n"
+"        cls = self.__class__\n"
+"        init = getattr(cls.__init__, 'deprecated_original', cls.__init__)\n"
+"        init_signature = signature(init)\n"
+"        if init is object.__init__:\n"
+"            args = []\n"
+"        else:\n"
+"            args = [p.name for p in init_signature.parameters.values()\n"
+"                    if p.name != 'self' and p.kind != p.VAR_KEYWORD]\n"
+"\n"
+"        items = []\n"
+"        for key in args:\n"
+"            value = getattr(self, key, None)\n"
+"            items.append(f\"{key}={value!r}\")\n"
+"        return f\"{cls.__name__}({', '.join(items)})\"\n"
+)
+
+text2 = text[:repr_start] + new_repr + text[next_def+1:]  # keep leading newline before next def
+path.write_text(text2, encoding="utf-8")
+print("Rewrote _RepeatedSplits.__repr__")
+PY
+```
+
+THOUGHT: I need to check the edited section of sklearn/model_selection/_split.py to ensure the new __repr__ method is correctly inserted (no indentation/syntax issues) and that surrounding code wasn’t accidentally removed by my text slicing.
+
+```bash
+cd /testbed && nl -ba sklearn/model_selection/_split.py | sed -n '1045,1165p'
+```
+
+THOUGHT: With the custom __repr__ now formatting arguments in constructor-signature order (and not using _pprint), repr for RepeatedKFold/RepeatedStratifiedKFold should match the expected output exactly. I’ll run a quick local import and print repr to confirm.
+
+```bash
+cd /testbed && python -c "import sys; sys.path.insert(0,'.'); from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold; print(repr(RepeatedKFold())); print(repr(RepeatedStratifiedKFold()))"
+```
+
+THOUGHT: The fix is implemented and validated via a quick runtime check. Now I need to stage the changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

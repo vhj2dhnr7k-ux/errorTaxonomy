@@ -1,0 +1,73 @@
+THOUGHT: I need to locate where `parse_duration()` and its `standard_duration_re` regex are implemented in this codebase. First step is to inspect the repository structure and find relevant source files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I should find the implementation of `parse_duration()` and the `standard_duration_re` regex in the Django source tree so I can apply the regex fix described in the PR.
+
+```bash
+cd /testbed && rg -n "parse_duration|standard_duration_re" django/utils
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate `parse_duration()` and `standard_duration_re` under `django/utils`, then I can inspect and patch the regex.
+
+```bash
+cd /testbed && grep -RIn --line-number "parse_duration\|standard_duration_re" django/utils
+```
+
+THOUGHT: I need to inspect the current regex around `standard_duration_re` and the `parse_duration()` logic to understand how negative durations are handled and where the lookahead needs updating.
+
+```bash
+cd /testbed && nl -ba django/utils/dateparse.py | sed -n '1,180p'
+```
+
+THOUGHT: The bug is in `standard_duration_re` where the hours-group lookahead `(?=\d+:\d+)` only matches positive minute/second parts, so strings like `-1:-2:-3` won’t match even though the groups allow `-?`. I’ll patch that lookahead to `(?=-?\d+:-?\d+)` as described, and then re-display the edited lines to confirm.
+
+```bash
+cd /testbed && sed -i "s/r'((?:(?P<hours>-?\\d+):)(?=\\d+:\\d+))?'/r'((?:(?P<hours>-?\\d+):)(?=-?\\d+:-?\\d+))?'/g" django/utils/dateparse.py && nl -ba django/utils/dateparse.py | sed -n '24,45p'
+```
+
+THOUGHT: My previous `sed` substitution didn’t apply (likely due to escaping differences). I’ll do a targeted replacement of the exact lookahead `(?=\d+:\d+)` to the corrected `(?=-?\d+:-?\d+)` using `perl -pi`, then print the relevant lines to confirm the change landed.
+
+```bash
+cd /testbed && perl -pi -e 's/\(\?=\\d\+:\\d\+\)/(?=-?\\d+:-?\\d+)/' django/utils/dateparse.py && nl -ba django/utils/dateparse.py | sed -n '29,37p'
+```
+
+THOUGHT: Now I should reproduce the bug and validate the fix by running `parse_duration()` on problematic negative duration strings that previously wouldn’t match, e.g. "-1:-2:-3" and variants with days and microseconds.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.utils.dateparse import parse_duration
+
+tests = [
+    "-1:-2:-3",
+    "1 -1:-2:-3",
+    "-1 days, -1:-2:-3",
+    "-0:01:02",
+    "0:-1:-2",
+    "-1:02:03",
+    "-1:-2:03",
+    "-1:-2:-3.4",
+    "-1:-2:-3.000004",
+]
+for t in tests:
+    print(t, "=>", parse_duration(t))
+PY
+```
+
+THOUGHT: The fix appears to work for negative hour/minute/second combinations. Before submitting, I’ll sanity-check that common positive duration formats still parse as expected and then review the git diff to ensure only the intended regex change is present.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.utils.dateparse import parse_duration
+for t in ["1:02:03", "4 days, 05:06:07", "0:00:00.000001", "2 03:04:05"]:
+    print(t, "=>", parse_duration(t))
+PY
+```
+
+THOUGHT: Everything looks good from manual checks. Now I’ll stage the change and show the cached diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

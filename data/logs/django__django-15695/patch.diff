@@ -1,0 +1,52 @@
+diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py
+index d17232e4ec..d6b2024c7f 100644
+--- a/django/db/migrations/operations/models.py
++++ b/django/db/migrations/operations/models.py
+@@ -967,7 +967,46 @@ class RenameIndex(IndexOperation):
+ 
+     def database_backwards(self, app_label, schema_editor, from_state, to_state):
+         if self.old_fields:
+-            # Backward operation with unnamed index is a no-op.
++            model = from_state.apps.get_model(app_label, self.model_name)
++            if not self.allow_migrate_model(schema_editor.connection.alias, model):
++                return
++
++            # Restore the original, auto-generated name for unnamed indexes
++            # (e.g. those created from index_together/unique_together). This is
++            # required for reversibility: otherwise re-applying the operation
++            # could attempt to rename/create an index that already exists.
++            from_model_state = from_state.models[app_label, self.model_name_lower]
++            renamed_index = from_model_state.get_index_by_name(self.new_name)
++
++            # Determine which auto-generated suffix was used by the original
++            # schema definition by introspecting the database object being
++            # renamed (unique constraints are backed by unique indexes on some
++            # backends).
++            with schema_editor.connection.cursor() as cursor:
++                constraints = schema_editor.connection.introspection.get_constraints(
++                    cursor,
++                    model._meta.db_table,
++                )
++            ic = schema_editor.connection.introspection.identifier_converter
++            renamed_name = ic(renamed_index.name)
++            unique = None
++            for name, infodict in constraints.items():
++                if ic(name) == renamed_name:
++                    unique = infodict.get("unique")
++                    break
++            suffix = "_uniq" if unique else "_idx"
++
++            columns = [model._meta.get_field(field).column for field in self.old_fields]
++            old_name = schema_editor._create_index_name(
++                model._meta.db_table,
++                columns,
++                suffix=suffix,
++            )
++            if renamed_index.name == old_name:
++                return
++
++            old_index = models.Index(fields=self.old_fields, name=old_name)
++            schema_editor.rename_index(model, renamed_index, old_index)
+             return
+ 
+         self.new_name_lower, self.old_name_lower = (

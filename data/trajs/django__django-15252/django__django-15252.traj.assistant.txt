@@ -1,0 +1,203 @@
+THOUGHT: I need to inspect the repository layout to find where the Django migration recorder implementation lives in this codebase, so I can modify it to respect database router allow_migrate rules. I’ll start by listing the project files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The issue likely originates in MigrationRecorder.ensure_schema() creating the django_migrations table regardless of routers. I’ll open the migration recorder source to see how ensure_schema/applied_migrations/record_* behave and where to hook in router checks.
+
+```bash
+cd /testbed && python -c "import inspect, django.db.migrations.recorder as r; import os; print(os.path.abspath(inspect.getsourcefile(r.MigrationRecorder)))"
+```
+
+THOUGHT: Now that I know the exact file, I need to read its contents (especially ensure_schema, applied_migrations, record_applied, record_unapplied) to understand current behavior and decide how to integrate router allow_migrate checks safely and generally.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/recorder.py | sed -n '1,220p'
+```
+
+THOUGHT: To fix MigrationRecorder in a way that matches this Django version, I need to see how database routers are consulted for migrations in this codebase (i.e., the expected allow_migrate signature and helper functions). I’ll search for allow_migrate definitions/usages across the django/ package.
+
+```bash
+cd /testbed && rg -n "def allow_migrate|allow_migrate\(" django/db | head -n 80
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll fall back to grep to locate where allow_migrate is defined/used. This will tell me the correct router API (args/kwargs) and which helper to call from MigrationRecorder to decide whether it should create/query the django_migrations table on a given connection.
+
+```bash
+cd /testbed && grep -RIn "allow_migrate" django/db | head -n 120
+```
+
+THOUGHT: I need to understand how the migration executor and router interact in this Django version, especially around when migrations are skipped per-database and when the recorder is asked to record them. I’ll inspect django/db/utils.py (router API) and the relevant part of django/db/migrations/executor.py where router.allow_migrate is referenced.
+
+```bash
+cd /testbed && nl -ba django/db/utils.py | sed -n '240,340p' && echo "-----" && nl -ba django/db/migrations/executor.py | sed -n '250,360p'
+```
+
+THOUGHT: I need to see whether the migration executor already consults the router to skip migrations per database, and if not, where MigrationRecorder is invoked regardless. I’ll scan executor.py for all router.allow_migrate* usage to understand the intended flow before changing MigrationRecorder.
+
+```bash
+cd /testbed && grep -n "router\.allow_migrate" -n django/db/migrations/executor.py
+```
+
+THOUGHT: The recorder currently always creates/uses the django_migrations table, even on connections where routers disallow migrations. That causes unwanted table creation on non-default DBs in multi-DB setups. I’ll update MigrationRecorder to consult the global DB router (router.allow_migrate_model) for its own Migration model and, when migrations aren’t allowed on that connection, make ensure_schema/record_* /applied_migrations/flush no-ops (or return empty), preventing table creation and queries.
+THOUGHT: The recorder currently always creates/uses the django_migrations table, even on connections where routers disallow migrations. That causes unwanted table creation on non-default DBs in multi-DB setups. I’ll update MigrationRecorder to consult the global DB router (router.allow_migrate_model) for its own Migration model and, when migrations aren’t allowed on that connection, make ensure_schema/record_* /applied_migrations/flush no-ops (or return empty), preventing table creation and queries.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/migrations/recorder.py")
+s = path.read_text()
+
+# 1) Import router.
+s = s.replace(
+    "from django.db import DatabaseError, models\n",
+    "from django.db import DatabaseError, models, router\n",
+)
+
+# 2) Add helper method after __init__.
+marker = "    def __init__(self, connection):\n        self.connection = connection\n"
+if marker in s and "def _migrations_allowed" not in s:
+    s = s.replace(
+        marker,
+        marker
+        + "\n"
+        + "    def _migrations_allowed(self):\n"
+        + "        \"\"\"Return True if the migration recorder may write to this connection.\"\"\"\n"
+        + "        return router.allow_migrate_model(self.connection.alias, self.Migration)\n"
+    )
+
+# 3) Guard ensure_schema/applied_migrations/record_applied/record_unapplied/flush.
+s = s.replace(
+    "    def ensure_schema(self):\n        \"\"\"Ensure the table exists and has the correct schema.\"\"\"\n",
+    "    def ensure_schema(self):\n"
+    "        \"\"\"Ensure the table exists and has the correct schema.\n\n"
+    "        If database routers disallow migrations on this connection, do\n"
+    "        nothing. This prevents creating the django_migrations table on\n"
+    "        databases that shouldn't receive any schema changes.\n"
+    "        \"\"\"\n"
+)
+
+s = s.replace(
+    "        # If the table's there, that's fine - we've never changed its schema\n",
+    "        if not self._migrations_allowed():\n"
+    "            return\n"
+    "        # If the table's there, that's fine - we've never changed its schema\n"
+)
+
+s = s.replace(
+    "        if self.has_table():\n            return {(migration.app, migration.name): migration for migration in self.migration_qs}\n",
+    "        if not self._migrations_allowed():\n"
+    "            return {}\n"
+    "        if self.has_table():\n"
+    "            return {(migration.app, migration.name): migration for migration in self.migration_qs}\n"
+)
+
+s = s.replace(
+    "    def record_applied(self, app, name):\n        \"\"\"Record that a migration was applied.\"\"\"\n        self.ensure_schema()\n        self.migration_qs.create(app=app, name=name)\n",
+    "    def record_applied(self, app, name):\n"
+    "        \"\"\"Record that a migration was applied.\"\"\"\n"
+    "        if not self._migrations_allowed():\n"
+    "            return\n"
+    "        self.ensure_schema()\n"
+    "        self.migration_qs.create(app=app, name=name)\n"
+)
+
+s = s.replace(
+    "    def record_unapplied(self, app, name):\n        \"\"\"Record that a migration was unapplied.\"\"\"\n        self.ensure_schema()\n        self.migration_qs.filter(app=app, name=name).delete()\n",
+    "    def record_unapplied(self, app, name):\n"
+    "        \"\"\"Record that a migration was unapplied.\"\"\"\n"
+    "        if not self._migrations_allowed():\n"
+    "            return\n"
+    "        self.ensure_schema()\n"
+    "        self.migration_qs.filter(app=app, name=name).delete()\n"
+)
+
+s = s.replace(
+    "    def flush(self):\n        \"\"\"Delete all migration records. Useful for testing migrations.\"\"\"\n        self.migration_qs.all().delete()\n",
+    "    def flush(self):\n"
+    "        \"\"\"Delete all migration records. Useful for testing migrations.\"\"\"\n"
+    "        if not self._migrations_allowed():\n"
+    "            return\n"
+    "        self.migration_qs.all().delete()\n"
+)
+
+path.write_text(s)
+PY
+```
+
+THOUGHT: I’ve applied code edits programmatically; now I need to inspect the updated recorder file to ensure the import and guards are correct, indentation is valid, and no unintended string replacements occurred. I’ll print the file with line numbers.
+
+```bash
+cd /testbed && nl -ba django/db/migrations/recorder.py | sed -n '1,220p'
+```
+
+THOUGHT: I should sanity-check that the modified source file is syntactically valid and imports resolve by compiling it (and ideally the whole django package) without touching tests. Running compileall is a quick way to catch syntax/indentation errors introduced by the edits.
+
+```bash
+cd /testbed && python -m compileall -q django/db/migrations/recorder.py
+```
+
+THOUGHT: To verify the fix matches the PR description, I’ll run a minimal Django setup in-process with two SQLite connections and a router that only allows migrations on “default”. Then I’ll call MigrationRecorder.ensure_schema() on both connections and confirm the django_migrations table exists only on default and not on the other DB.
+
+```bash
+cd /testbed && python - <<'PY'
+import os
+from django.conf import settings
+
+BASE = "/testbed/.tmp_mr"
+os.makedirs(BASE, exist_ok=True)
+default_db = os.path.join(BASE, "default.sqlite3")
+other_db = os.path.join(BASE, "other.sqlite3")
+for p in (default_db, other_db):
+    try:
+        os.remove(p)
+    except FileNotFoundError:
+        pass
+
+class Router:
+    def allow_migrate(self, db, app_label, **hints):
+        return db == "default"
+
+settings.configure(
+    SECRET_KEY="x",
+    INSTALLED_APPS=[],
+    DATABASES={
+        "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": default_db},
+        "other": {"ENGINE": "django.db.backends.sqlite3", "NAME": other_db},
+    },
+    DATABASE_ROUTERS=[__name__ + ".Router"],
+    USE_TZ=True,
+)
+
+import django
+django.setup()
+
+from django.db import connections
+from django.db.migrations.recorder import MigrationRecorder
+
+def table_exists(alias):
+    conn = connections[alias]
+    with conn.cursor() as cursor:
+        return "django_migrations" in conn.introspection.table_names(cursor)
+
+MigrationRecorder(connections["default"]).ensure_schema()
+MigrationRecorder(connections["other"]).ensure_schema()
+
+print("default has table:", table_exists("default"))
+print("other has table:", table_exists("other"))
+PY
+```
+
+THOUGHT: The fix is implemented and validated with a minimal multi-DB reproduction: the migration recorder now consults database routers and won’t create/query/write the django_migrations table on connections where migrations are disallowed. Next I’ll stage and show the resulting diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+THOUGHT: The timeout likely came from staging/diffing the entire repo. I’ll stage only the modified source file and show the cached diff just for that file to keep the command fast and non-interactive.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add django/db/migrations/recorder.py && git diff --cached -- django/db/migrations/recorder.py
+```

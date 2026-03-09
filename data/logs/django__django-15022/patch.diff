@@ -1,0 +1,42 @@
+diff --git a/django/contrib/admin/options.py b/django/contrib/admin/options.py
+index 66f3396a6b..60e052ab70 100644
+--- a/django/contrib/admin/options.py
++++ b/django/contrib/admin/options.py
+@@ -1031,18 +1031,32 @@ class ModelAdmin(BaseModelAdmin):
+         if search_fields and search_term:
+             orm_lookups = [construct_search(str(search_field))
+                            for search_field in search_fields]
+-            for bit in smart_split(search_term):
++            # Apply each search term to the queryset.
++            #
++            # Using one filter() per term preserves the expected semantics for
++            # multi-valued relations (e.g. M2M/reverse FK): different words can
++            # match different related rows.
++            #
++            # However, when the lookups don't traverse multi-valued relations,
++            # successive filter() calls can create unnecessary extra joins. In
++            # that case, mark the filters as "sticky" to allow join reuse.
++            bits = list(smart_split(search_term))
++            lookup_may_have_duplicates = any(
++                lookup_spawns_duplicates(self.opts, search_spec)
++                for search_spec in orm_lookups
++            )
++            reuse_joins = not lookup_may_have_duplicates
++            for i, bit in enumerate(bits):
+                 if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                     bit = unescape_string_literal(bit)
+                 or_queries = models.Q(
+                     *((orm_lookup, bit) for orm_lookup in orm_lookups),
+                     _connector=models.Q.OR,
+                 )
++                if reuse_joins and i != len(bits) - 1:
++                    queryset = queryset._next_is_sticky()
+                 queryset = queryset.filter(or_queries)
+-            may_have_duplicates |= any(
+-                lookup_spawns_duplicates(self.opts, search_spec)
+-                for search_spec in orm_lookups
+-            )
++            may_have_duplicates |= lookup_may_have_duplicates
+         return queryset, may_have_duplicates
+ 
+     def get_preserved_filters(self, request):

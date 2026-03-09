@@ -1,0 +1,207 @@
+THOUGHT: I need to inspect the repository structure to locate the Matplotlib source files involved (likely Axes/twinx/stackplot and dataLim handling). First I’ll list the contents of the working directory to see what’s available.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous command failed because the flags were corrupted/invalid. I’ll rerun a simple directory listing with standard `-la` to inspect the repository layout.
+
+```bash
+ls -la
+```
+
+THOUGHT: The symptom suggests some shared-axis/twinx logic is accidentally causing `ax1.dataLim` (a `Bbox`) to be reset to the “null” bbox (`[inf, -inf]`) when plotting on the twinned axes. To pinpoint where `dataLim` might be shared or reassigned during `twinx/sharex` or autoscaling, I’ll search the source for assignments or resets involving `dataLim`, especially in axes base code.
+
+```bash
+cd /testbed && rg -n "dataLim\s*=|set_datalim|Bbox\.null|intervaly" lib/matplotlib/axes lib/matplotlib/transforms.py
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate where `dataLim` is assigned/reset (e.g., `Bbox.null()` leading to `[inf, -inf]`) within the Axes implementation and transforms.
+
+```bash
+cd /testbed && grep -RInE "dataLim[[:space:]]*=|set_datalim|Bbox\.null|intervaly" lib/matplotlib/axes lib/matplotlib/transforms.py
+```
+
+THOUGHT: The grep results show a suspicious reset at `lib/matplotlib/axes/_base.py:2464` using `Bbox.null()`, which would produce `[inf, -inf]`. I need to inspect the surrounding code to understand when/why `dataLim` is being reset—likely during shared-axis/twinx operations or autoscale logic—and then adjust it so twinx plotting on ax2 doesn’t clobber ax1’s `dataLim`.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '2400,2520p'
+```
+
+THOUGHT: The `inf/-inf` values correspond to `Bbox.null()`, and `Axes.relim()` explicitly resets `self.dataLim` that way. The bug report indicates `ax1.dataLim` changes when plotting on `ax2` after `twinx()`, so I need to find where `twinx` or the shared-x machinery might be calling `relim()` (or otherwise resetting `dataLim`) on the wrong axes. Next step: inspect the implementation of `twinx()` and related shared-axis code paths in `_base.py`.
+
+```bash
+cd /testbed && grep -RIn "def twinx" -n lib/matplotlib/axes/_base.py lib/matplotlib/axes/_axes.py
+```
+
+THOUGHT: I need to read the `Axes.twinx()` implementation and any helper it calls, to see how the twin axes is created and whether it shares `dataLim` or triggers a relim/autoscale on the original axes. The goal is to identify why plotting on the twin is causing `ax1.dataLim` to become the null bbox.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '4350,4525p'
+```
+
+THOUGHT: `twinx()` delegates to `_make_twin_axes(sharex=self)`, so the behavior likely comes from the `sharex` machinery. I need to inspect the `sharex()` (and possibly `sharey()`) implementation to see if it shares or reinitializes `dataLim` (or other limit state) between axes, which could explain why `ax1.dataLim` becomes `Bbox.null()` after creating/using the twin.
+
+```bash
+cd /testbed && grep -RIn "def sharex|sharex\(" lib/matplotlib/axes/_base.py
+```
+
+THOUGHT: The grep pattern had an unescaped parenthesis issue. I’ll search more simply for `def sharex` and `sharex` occurrences in `_base.py` to locate the shared-axis implementation.
+
+```bash
+cd /testbed && grep -n "def sharex" -n lib/matplotlib/axes/_base.py && grep -n "sharex" lib/matplotlib/axes/_base.py | head -n 40
+```
+
+THOUGHT: Now that I have the location of `sharex` at around line 1221, I’ll inspect that section to see what it does regarding limits and `dataLim` (or callbacks that may run `relim()`), since `_make_twin_axes(sharex=self)` will trigger this logic when creating the twin.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '1180,1405p'
+```
+
+THOUGHT: Since `ax1.dataLim` ends up as the null bbox, something is calling `ax1.relim()` (or otherwise resetting `dataLim`) as a side-effect of plotting on the twinned axes. To find the responsible code path, I’ll search for where `relim()` is invoked within Matplotlib’s core (especially around shared-axis / autoscaling logic).
+
+```bash
+cd /testbed && grep -RIn "([.]relim\(|[^a-zA-Z]relim\()" lib/matplotlib | head -n 50
+```
+
+THOUGHT: My grep regex failed due to unescaped parentheses. I’ll use fixed-string searches for `.relim(` and `relim(` (without regex metacharacters) to locate where relim is called, focusing on possible shared-axis/twin autoscaling side effects.
+
+```bash
+cd /testbed && grep -RInF ".relim(" lib/matplotlib | head -n 80
+```
+
+THOUGHT: `relim()` isn’t widely called; the main explicit reset is in `Axes.relim()` itself. So the reset to `Bbox.null()` might happen via another code path that directly calls `dataLim.set_points(Bbox.null().get_points())` (or `Bbox.null()` usage) on the wrong axes during shared-x updates. I’ll search the codebase for other occurrences of `dataLim.set_points(` and `Bbox.null().get_points()` to find where `ax1.dataLim` could be cleared.
+
+```bash
+cd /testbed && grep -RIn "dataLim\.set_points\|Bbox\.null().get_points" lib/matplotlib | head -n 80
+```
+
+THOUGHT: The observed `dataLim` becoming `[inf, -inf]` matches `Axes.relim()` resetting `dataLim` to `Bbox.null()`. A plausible trigger is `_unit_change_handler`, which calls `relim()` when shared x-units change (strings trigger categorical units) even if the axes has only Collections (stackplot creates a PolyCollection). Since `relim()` currently *does not* consider Collections, the recomputation leaves `dataLim` as null. Next I’ll locate how collections’ limits are normally updated (e.g., `_update_collection_limits`) so I can extend `relim()` to include Collections and avoid clobbering limits on unit changes.
+
+```bash
+cd /testbed && grep -RIn "update_collection|_update_.*collection|add_collection" lib/matplotlib/axes/_base.py lib/matplotlib/axes/_axes.py | head -n 80
+```
+
+THOUGHT: The collection-limit update logic may live outside `_base.py`/`_axes.py` (e.g., in `collections.py` or other parts of axes). I need to find how Matplotlib updates data limits for Collections so I can reuse that in `Axes.relim()` to handle stackplot’s PolyCollections and prevent `dataLim` from remaining `Bbox.null()` after a unit-triggered relim. I’ll grep for `get_datalim` and `update_datalim` usage with collections.
+
+```bash
+cd /testbed && grep -RIn "get_datalim|update_datalim\(|Collection" lib/matplotlib/axes lib/matplotlib/collections.py | head -n 120
+```
+
+THOUGHT: I need to locate how Collections contribute to axes data limits (likely via `Collection.get_datalim` and axes helpers). My previous grep failed due to unescaped parentheses, so I’ll use fixed-string searches for `get_datalim` and `update_datalim(` across the axes and collections modules.
+
+```bash
+cd /testbed && (grep -RInF "get_datalim" lib/matplotlib/axes lib/matplotlib/collections.py; grep -RInF "update_datalim(" lib/matplotlib/axes lib/matplotlib/collections.py) | head -n 120
+```
+
+THOUGHT: There is code in `_base.py` around line ~2254 using `collection.get_datalim(self.transData)`—this is likely the helper I need. I’ll inspect around that region to see how axes update limits for collections when they’re added, and then incorporate similar logic into `Axes.relim()` so that relim will recompute limits for PolyCollections created by stackplot.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '2180,2325p'
+```
+
+THOUGHT: The likely root cause is: `ax1.stackplot()` adds PolyCollections (Collections), then later a unit-change on the shared x-axis (triggered when plotting on `ax2` with string x and shared units) calls `ax1._unit_change_handler`, which calls `ax1.relim()`. But `Axes.relim()` currently resets `dataLim` and *does not recompute limits for Collections*, leaving it as `Bbox.null()` => `[inf, -inf]`. To confirm this hypothesis, I’ll locate where `_unit_change_handler` is connected/triggered (unit-change callbacks), by searching for `_unit_change_handler` usage in the codebase.
+
+```bash
+cd /testbed && grep -RIn "_unit_change_handler" lib/matplotlib | head -n 80
+```
+
+THOUGHT: I should inspect the axes initialization section around line ~701 where the unit change handler is connected. That will tell me under what circumstances a unit-change event (e.g., categorical conversion) triggers `relim()` on each axes sharing the axis. Then I can implement the proper fix: update `Axes.relim()` to handle Collections (at least PolyCollection) similarly to `add_collection(autolim=True)`.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/axes/_base.py | sed -n '640,740p'
+```
+
+THOUGHT: To implement proper Collection support in `Axes.relim()`, I want to mirror the existing autolim logic used by `add_collection()` (which calls `collection.get_datalim(self.transData)` and then `update_datalim(points)` with minpos handling). First I’ll search for any existing helper like `_update_collection_limits` to reuse; if none exists, I’ll add one and call it from `relim()`.
+
+```bash
+cd /testbed && grep -RIn "_update_.*collection" lib/matplotlib/axes/_base.py
+```
+
+THOUGHT: The `inf/-inf` dataLim comes from `Axes.relim()` resetting `dataLim` to `Bbox.null()`. In this bug, a units-change event on the *shared x-axis* (triggered when plotting on the twinned axes with string/categorical x) calls `ax1._unit_change_handler()`, which calls `ax1.relim()`. But `relim()` currently recomputes limits only from Line2D/Patch/Image, and explicitly states Collections aren’t supported—stackplot creates PolyCollections, so the recomputation leaves `dataLim` empty (null bbox) and thus `[inf, -inf]`. The fix is to make `relim()` also account for `mcoll.Collection` using the same `get_datalim()` logic already used in `add_collection(autolim=True)`, so unit-change relim no longer clobbers limits for stackplots.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/axes/_base.py")
+text = path.read_text(encoding="utf-8")
+
+old = """        At present, `.Collection` instances are not supported.
+
+        Parameters
+"""
+new = """        Parameters
+"""
+if old in text:
+    text = text.replace(old, new, 1)
+
+old_block = """                if isinstance(artist, mlines.Line2D):
+                    self._update_line_limits(artist)
+                elif isinstance(artist, mpatches.Patch):
+                    self._update_patch_limits(artist)
+                elif isinstance(artist, mimage.AxesImage):
+                    self._update_image_limits(artist)
+"""
+new_block = """                if isinstance(artist, mlines.Line2D):
+                    self._update_line_limits(artist)
+                elif isinstance(artist, mpatches.Patch):
+                    self._update_patch_limits(artist)
+                elif isinstance(artist, mcoll.Collection):
+                    datalim = artist.get_datalim(self.transData)
+                    points = datalim.get_points()
+                    if not np.isinf(datalim.minpos).all():
+                        # See add_collection(): keep minpos in sync for log scales.
+                        points = np.concatenate([points, [datalim.minpos]])
+                    self.update_datalim(points)
+                elif isinstance(artist, mimage.AxesImage):
+                    self._update_image_limits(artist)
+"""
+if old_block not in text:
+    raise SystemExit("Expected relim() artist-dispatch block not found; aborting.")
+text = text.replace(old_block, new_block, 1)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve updated `Axes.relim()` to include Collections using the existing `Collection.get_datalim()` approach. Next, I should reproduce the reported behavior against this source tree to verify `ax1.dataLim` no longer becomes `[inf, -inf]` after plotting on the twinned axes. I’ll run a small script using the local `lib` via `PYTHONPATH` to ensure we import this checkout’s Matplotlib.
+
+```bash
+cd /testbed && PYTHONPATH=lib python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+def print_datalim(*ax):
+    for ax_ in ax:
+        print(ax_.dataLim.intervaly, end=' / ')
+    print()
+
+df1_index = ['16 May', '17 May']
+df1_values = [-22.717708333333402, 26.584999999999937]
+df2_values = [-0.08501399999999998, -2.9833019999999966]
+
+fig, ax1 = plt.subplots()
+ax1.stackplot(df1_index, df1_values)
+print_datalim(ax1)
+
+ax2 = ax1.twinx()
+print_datalim(ax1, ax2)
+
+ax2.plot(df1_index, df2_values)
+print_datalim(ax1, ax2)
+PY
+```
+
+THOUGHT: The reproduction now shows the desired behavior (after plotting on the twinned axes, `ax1.dataLim` stays finite). Before submitting, I should inspect the patch to ensure the edit is correct, minimal, and doesn’t introduce syntax/import issues. I’ll view the git diff.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The fix is in place and the reproduction script now shows `ax1.dataLim` staying finite after plotting on the twinned axes. I’ll stage all changes and output the cached diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

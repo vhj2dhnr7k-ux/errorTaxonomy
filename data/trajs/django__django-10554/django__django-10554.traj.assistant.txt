@@ -1,0 +1,179 @@
+THOUGHT: I need to inspect the repository structure under the working directory to locate the Django ORM source files that implement QuerySet.union() and ordering behavior, and to understand how to reproduce the issue locally.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The bug smells like QuerySet cloning is shallow for UNION/combined queries, so calling qs.order_by() mutates shared internal query state (e.g., combined_queries/order_by), breaking later evaluation of the original queryset. I’ll locate the ORM code paths for UNION/combinators and cloning (likely in django/db/models/sql/query.py and django/db/models/query.py) by grepping for "combined_queries" and "combinator" to see how cloning is implemented.
+
+```bash
+cd /testbed && rg -n "combined_queries|combinator|union\(" django/db/models | head -n 200
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use grep recursively to find where UNION/combinator and combined_queries are implemented in the ORM. This will point me to the clone logic that might be sharing mutable state between derived querysets.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' "combined_queries\|combinator\|union(" django/db/models | head -n 200
+```
+
+THOUGHT: The UNION is built in QuerySet._combinator_query() by setting query.combined_queries = (self.query,) + (...). If Query/QuerySet cloning is shallow, later qs.order_by() might mutate shared state and break original qs (matching the report). I need to inspect Query.clone() and QuerySet._clone() implementation, especially how combined_queries and ordering-related attributes are copied.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '150,320p'
+```
+
+THOUGHT: I’ve found Query.clone(), which does a shallow __dict__ copy and then selectively deep-copies some attributes. The bug likely comes from not cloning combined_queries (and perhaps select/order_by tuples in subqueries) properly, causing derived queryset operations (order_by()) to mutate shared Query objects inside combined_queries. I need to read the rest of Query.clone() to see whether combined_queries is handled; if not, we should ensure combined_queries contains cloned Query objects (or is otherwise immutable-safe) when cloning.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '320,460p'
+```
+
+Need follow dev instruction: one bash block with command; include THOUGHT; no more. We'll inspect file snippet.
+THOUGHT: To confirm the mutation/sharing hypothesis, I need to inspect QuerySet._combinator_query() and related cloning/chaining logic in django/db/models/query.py to see how the combined Query objects are stored and whether they’re reused across derived querysets.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '880,1020p'
+```
+
+THOUGHT: The observed failure suggests that evaluating a derived queryset (qs.order_by().values_list(...)) mutates shared Query state from the original UNION queryset, likely through Query.clear_ordering() or QuerySet.order_by() interacting with combined_queries. Next I need to inspect Query.clear_ordering() to see if it touches combined_queries or otherwise shares mutable structures that could be accidentally modified across clones.
+
+```bash
+cd /testbed && grep -RIn --line-number "def clear_ordering" -n django/db/models/sql/query.py
+```
+
+THOUGHT: I’ll read the implementation of Query.clear_ordering() and related ordering methods to see how ordering is handled for combinator queries, and whether it mutates combined_queries or relies on positional ORDER BY that can become invalid after clearing select/order. This should indicate where to fix cloning or ordering propagation.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1800,1925p'
+```
+
+THOUGHT: To pinpoint where derived operations like values_list() might be mutating the UNION operands, I need to find all places in the Query implementation that reference or modify `combined_queries`. That will show whether methods propagate select/order changes into the component queries (which would explain the shared-mutation crash).
+
+```bash
+cd /testbed && grep -RIn --line-number "combined_queries" django/db/models/sql/query.py
+```
+
+THOUGHT: The error implies something about set operations (UNION) and ordering/select list interaction. I need to see how the SQL compiler handles combinator queries, especially whether it rewrites ORDER BY using select-list positions and whether it mutates query state during compilation, which could explain why evaluating a derived queryset corrupts the original.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '360,540p'
+```
+
+THOUGHT: The failure looks like a UNION operand query’s SELECT list is being reduced (e.g., by values_list()) while its ORDER BY still references an old select-list position (ORDER BY 4), which then breaks later evaluation of the original UNION queryset. To confirm, I need to inspect Query.set_values() since values()/values_list() call into it and it might be mutating combined queries (UNION operands) in-place rather than safely cloning.
+
+```bash
+cd /testbed && grep -RIn --line-number "def set_values" django/db/models/sql/query.py
+```
+
+THOUGHT: I’ll read Query.set_values() and nearby logic to see if it modifies ordering (possibly rewriting ORDER BY to positional references) and whether it handles combinator queries specially. If it doesn’t clone combined_queries or if it mutates shared query objects, that would directly explain the described breakage.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '2030,2175p'
+```
+
+THOUGHT: The error suggests Django may be rewriting ORDER BY clauses for compound (UNION) queries into positional references (e.g., ORDER BY 4), and that rewrite might be mutating shared Query objects. I need to inspect SQLCompiler.get_order_by() to see if it alters query state in-place (especially for combinator queries) which could corrupt the original queryset after evaluating a derived one.
+
+```bash
+cd /testbed && grep -RIn --line-number "def get_order_by" -n django/db/models/sql/compiler.py
+```
+
+THOUGHT: I’ll read SQLCompiler.get_order_by(), focusing on any special-case behavior for combinator queries and whether it adds columns to SELECT or rewrites ordering to positional references. That will indicate what needs to be cloned or isolated to prevent side-effects across derived querysets.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '240,360p'
+```
+
+THOUGHT: I need to inspect QuerySet.order_by() implementation to see how `order_by()` with no arguments interacts with `Query.clear_ordering()` and `default_ordering`, and whether it could leave behind an ORDER BY expression (possibly mutated to positional RawSQL) that then causes the later UNION evaluation to error.
+
+```bash
+cd /testbed && grep -RIn --line-number "def order_by" django/db/models/query.py
+```
+
+THOUGHT: I’ll read QuerySet.order_by() and its helper methods to see whether it uses `_chain()` and whether it could inadvertently reuse/modify combined query objects for UNION queries. This will guide the fix: either ensure safe cloning for combined_queries, or ensure compilation-time rewrites don’t mutate cached expressions.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1040,1125p'
+```
+
+THOUGHT: The key suspicion is shared mutable state due to shallow cloning: for UNION queries, Query.clone() copies __dict__ but doesn’t deep-clone `combined_queries` (which holds Query objects). Then compilation of a derived queryset (e.g., values_list()) may clone/mutate operand queries and/or rewrite order_by expressions, and those mutations can leak back into the original queryset. Next I’ll inspect QuerySet._clone() / _chain() to confirm how queries are cloned and whether combined queries are supposed to be isolated.
+
+```bash
+cd /testbed && grep -RIn --line-number "def _clone\(|def _chain\(" django/db/models/query.py | head -n 80
+```
+
+THOUGHT: I need to locate QuerySet._clone() and QuerySet._chain() implementations to see how they copy the underlying Query object. This will confirm whether cloning is shallow and whether combined_queries can be shared between querysets, causing the observed mutation bug.
+
+```bash
+cd /testbed && grep -RIn --line-number "def _clone\|def _chain" django/db/models/query.py | head -n 120
+```
+
+THOUGHT: I’ll read QuerySet._chain() and _clone() (around the first occurrence) to understand how Query objects are cloned when creating derived querysets like order_by() and values_list(). This will help decide whether to fix Query.clone() to deep-clone combined_queries or adjust combinator construction to avoid referencing the original Query objects directly.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1200,1285p'
+```
+
+Need one bash command. We'll view pre_sql_setup code area.
+THOUGHT: The leak likely happens during SQL compilation, where ORDER BY processing for UNION queries rewrites expressions to positional references and may mutate shared expression/query objects. To see if compilation mutates the Query or select list in-place (and thus could affect the original queryset), I need to inspect SQLCompiler.pre_sql_setup(), which orchestrates select/order/group handling before SQL generation.
+
+```bash
+cd /testbed && grep -n "def pre_sql_setup" -n django/db/models/sql/compiler.py && nl -ba django/db/models/sql/compiler.py | sed -n '180,260p'
+```
+
+THOUGHT: There are two pre_sql_setup() definitions (base and subclass). I need to read the main one used by SQLCompiler (near the top) to see if it mutates the Query’s select/order structures during compilation, which could explain why evaluating one derived queryset corrupts the original UNION queryset.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '1,120p'
+```
+
+THOUGHT: The symptom (evaluating a derived queryset corrupts the original UNION queryset) strongly suggests shared mutable state between query clones. `QuerySet._clone()` calls `self.query.chain()` → `Query.clone()`, which currently shallow-copies `combined_queries` (a tuple of `Query` objects). If compilation of a derived combinator queryset mutates any operand query (e.g., to align select lists or ordering), those mutations leak back into the original queryset via the shared `Query` objects. The most robust fix is to ensure `Query.clone()` deep-clones `combined_queries` (and nested combinator queries) so each derived queryset operates on its own operand queries.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+text = path.read_text(encoding="utf-8")
+
+needle = """        obj.__dict__ = self.__dict__.copy()
+        # Clone attributes that can't use shallow copy.
+"""
+if needle not in text:
+    raise SystemExit("Expected context not found; aborting.")
+
+replacement = """        obj.__dict__ = self.__dict__.copy()
+        # Clone attributes that can't use shallow copy.
+        # combined_queries contains Query objects which are mutable. If they are
+        # shared between clones (e.g. by QuerySet._chain()), evaluation of a
+        # derived queryset may mutate the operand queries and corrupt the
+        # original queryset. Clone them to avoid side effects.
+        if self.combined_queries:
+            obj.combined_queries = tuple(q.clone() for q in self.combined_queries)
+"""
+path.write_text(text.replace(needle, replacement, 1), encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ve implemented deep cloning of combined_queries in Query.clone(). Next I need to validate this fix by creating a minimal reproduction using Django’s test suite environment. Since we can’t modify tests, I’ll run an existing relevant test module (likely tests for combinator queries) to ensure no regressions, and then write a small standalone script using Django’s testing settings if possible.
+
+```bash
+cd /testbed && python -m pytest -q tests/queries/test_qs_combinators.py -q
+```
+
+THOUGHT: pytest isn’t available in this environment. Django’s own test runner should be, so I’ll run the relevant test label(s) under `tests/queries` that exercise queryset combinators/unions to ensure the change doesn’t break existing behavior.
+
+```bash
+cd /testbed && python tests/runtests.py queries --verbosity 2
+```
+
+THOUGHT: I should review the exact code change to ensure it’s correctly placed, follows codebase style, and doesn’t introduce unintended side effects. I’ll display the diff for the modified file so we can verify the deep-clone of `combined_queries` is the only change.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The fix is confined to ORM source code (Query.clone()) and the queries test suite passed, so I’m ready to stage the change and output the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

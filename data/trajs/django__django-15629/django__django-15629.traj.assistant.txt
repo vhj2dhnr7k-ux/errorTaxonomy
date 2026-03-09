@@ -1,0 +1,145 @@
+THOUGHT: I need to locate where the schema/SQL generation for fields and foreign keys is implemented in this codebase. First I’ll inspect the repository structure to find relevant Django backend or migration-related modules.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like the Django core repository. The bug likely lives in the MySQL backend schema editor where ALTER TABLE ... MODIFY is generated for FK columns when a referenced PK changes type/collation. I’ll search the Django source for `db_collation` handling in the MySQL backend and schema alteration code paths.
+
+```bash
+cd /testbed && rg -n "db_collation|COLLATE|collation" django/db/backends/mysql django/db/backends/base django/db/backends -S
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to find where MySQL schema generation mentions db_collation/collation/COLLATE. This should point to the backend schema editor and field type SQL generation code that needs to be adjusted to propagate collation to FK columns.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "db_collation|COLLATE|collation" django/db/backends/mysql django/db/backends/base django/db/backends | head -n 200
+```
+
+THOUGHT: The error arises because MySQL requires the referenced column and FK column to have identical collation, but Django currently only applies `db_collation` to the PK column, not to the referencing FK column when altering types. To fix this generally, I need to find where schema column SQL is computed (`db_parameters()` / `db_type_parameters`) and how related fields (ForeignKey/OneToOne) derive their database parameters from the target field. I’ll locate the relevant implementation points for `db_parameters()` and any existing collation handling.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "def db_parameters|db_params|db_collation|collation.*db_params|get_db_prep|rel_db_type" django/db/models/fields django/db/models | head -n 200
+```
+
+THOUGHT: The grep output shows `ForeignKey`/related fields have their own `db_parameters()` methods in `django/db/models/fields/related.py`. The likely bug is that these related-field `db_parameters()` don’t propagate the target field’s `db_collation` (collation db param), so the schema editor won’t emit `COLLATE ...` for FK columns. I’ll inspect the implementation around those `db_parameters()` methods to confirm and plan a fix.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related.py | sed -n '1160,1210p'
+```
+
+THOUGHT: The `ForeignKey.db_parameters()` override currently returns only `type` and `check`, which drops any `collation` information. That explains why MySQL migrations don’t include `COLLATE` on FK columns when the referenced PK has `db_collation`. I need to inspect the other `db_parameters()` implementation in this file (around line ~1986) to ensure all related-field variants are handled consistently.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related.py | sed -n '1960,2015p'
+```
+
+THOUGHT: The root cause is clear: `ForeignKey.db_parameters()` overrides the base `Field.db_parameters()` and drops the `"collation"` key entirely, so the schema editor can’t emit `COLLATE` for FK columns. Next I need to inspect the base `Field.db_parameters()` implementation to see what it expects (and how `db_collation` is added), so I can mirror that behavior in `ForeignKey.db_parameters()`—likely by including `self.db_collation` and/or inheriting the target field’s collation when unset.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/__init__.py | sed -n '780,860p'
+```
+
+THOUGHT: Base `Field.db_parameters()` doesn’t include collation; instead, specific field subclasses (e.g., CharField/TextField) override `db_parameters()` to add `"collation": self.db_collation`. ForeignKey currently overrides `db_parameters()` but doesn’t include any collation, so even if the target PK has `db_collation`, the FK column won’t. I need to inspect the relevant field subclass override to mirror its pattern, then update `ForeignKey.db_parameters()` to include an appropriate collation—preferably inheriting from `target_field.db_collation` when the ForeignKey’s own `db_collation` isn’t explicitly set.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/__init__.py | sed -n '1100,1235p'
+```
+
+Need to follow instructions: one command each. We'll inspect around to see class header.
+THOUGHT: I need to confirm which class these `db_parameters()`/`db_type()` methods belong to (ForeignKey vs a base related-field class) so I can implement the fix in the correct place and ensure it applies to both ForeignKey and OneToOneField. I’ll view a slightly earlier section of `related.py` to see the class definition header and surrounding context.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related.py | sed -n '1080,1208p'
+```
+
+THOUGHT: To implement the fix correctly, I need to confirm where `ForeignKey` is defined and what it inherits from, plus whether it already supports `db_collation` as an init kwarg. I’ll inspect the start of the `ForeignKey` class in `related.py`.
+
+```bash
+cd /testbed && grep -n "class ForeignKey" -n django/db/models/fields/related.py | head
+```
+
+THOUGHT: Now I’ll view the `ForeignKey` class definition around where `__init__` is and any attributes that might relate to collation. This will tell me whether `db_collation` is currently accepted (it likely isn’t), and therefore whether the best approach is to inherit collation from `target_field` for schema purposes.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/related.py | sed -n '900,1010p'
+```
+
+THOUGHT: The bug is that `ForeignKey.db_parameters()` discards the `"collation"` db param, so schema generation (especially MySQL) doesn’t add `COLLATE ...` to FK columns even when the referenced PK has `db_collation`, causing FK constraint creation to fail. I’ll update `ForeignKey.db_parameters()` to propagate the target field’s collation (if any) into the FK’s db parameters, which will make MySQL (and any backend that uses the collation param) generate matching column definitions.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/fields/related.py")
+s = path.read_text(encoding="utf-8")
+
+old = '    def db_parameters(self, connection):\n        return {"type": self.db_type(connection), "check": self.db_check(connection)}\n'
+new = (
+    '    def db_parameters(self, connection):\n'
+    '        db_params = super().db_parameters(connection)\n'
+    '        # Ensure that the column used for the foreign key matches the\n'
+    '        # referenced column\'s collation (e.g. for MySQL, where mismatched\n'
+    '        # collations prevent foreign key constraints from being created).\n'
+    '        db_params["collation"] = self.target_field.db_parameters(connection).get(\n'
+    '            "collation"\n'
+    '        )\n'
+    '        return db_params\n'
+)
+
+if old not in s:
+    raise SystemExit("Expected ForeignKey.db_parameters() snippet not found; aborting.")
+path.write_text(s.replace(old, new, 1), encoding="utf-8")
+print(f"Patched {path}")
+PY
+```
+
+THOUGHT: I’ve applied a patch to `ForeignKey.db_parameters()` to include the target field’s collation. Next I should inspect the modified section to ensure indentation and logic are correct, and that it won’t cause recursion or unintended side effects.
+
+```bash
+cd /testbed && python - <<'PY'
+import itertools
+from pathlib import Path
+p = Path("django/db/models/fields/related.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+start, end = 1170, 1195
+for i, line in enumerate(lines[start-1:end], start):
+    print(f"{i:5d} {line}")
+PY
+```
+
+THOUGHT: Before finalizing, I want to confirm how schema generation uses the `"collation"` value from `field.db_parameters()` so that adding it for `ForeignKey` will indeed result in `... COLLATE ...` in MySQL `MODIFY` statements. I’ll inspect the relevant portion of `django/db/backends/base/schema.py` that builds column definitions.
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/schema.py | sed -n '240,320p'
+```
+
+THOUGHT: I should verify whether the environment can import Django’s MySQL backend (i.e., whether the MySQL driver is installed). If it is, I can write a small reproduction script to generate column SQL via the MySQL schema editor and confirm the FK column now includes a COLLATE clause. First I’ll check whether `MySQLdb` (mysqlclient) is importable.
+
+```bash
+cd /testbed && python -c "import MySQLdb; print('MySQLdb OK')"
+```
+
+THOUGHT: With the code change in place, I should at least ensure the modified module compiles cleanly and there are no syntax/import errors introduced. Running `compileall` on the touched file is a quick sanity check before producing the final diff.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/fields/related.py
+```
+
+THOUGHT: I should review the actual code change as a diff to ensure it’s minimal, correct, and only affects the intended behavior (propagating db_collation to FK columns). Then I can stage and prepare final submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The full `git diff` may be slow in this large repository. I’ll limit the diff to the single modified file and cap output to ensure it returns quickly, while still letting me verify the exact change.
+
+```bash
+cd /testbed && GIT_PAGER=cat git diff -- django/db/models/fields/related.py | head -n 120
+```
+
+THOUGHT: The fix is implemented and verified to compile. Next step is to stage all changes and output the cached diff for submission using the required final command.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

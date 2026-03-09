@@ -1,0 +1,156 @@
+{
+  "version": "2.0",
+  "classifier": "ACTION_REGISTRY.classify_action() — LLM，prompt 动态生成",
+  "decision_tree": [
+    "Q1: bash 提交/终结任务?                     → SUBMIT",
+    "Q2: bash 只读状态？                          → INSPECT",
+    "Q3: bash 写入/修改文件?                      → EDIT",
+    "Q4: bash 执行测试/编译?                      → VERIFY",
+    "Q5: 无 bash，THOUGHT 识别根本原因?           → DIAGNOSE",
+    "Q6: 无 bash，THOUGHT 制定计划?               → PLAN",
+    "Q7: bash 修改文件 且 THOUGHT 明确撤回错误?    → REVERT",
+    "Q8: 对未观测内容作具体事实断言?               → HALLUCINATE",
+    "Q9: 以上均不符合                             → UNKNOWN"
+  ],
+  "action_labels": {
+    "count": 9,
+    "names": [
+      "SUBMIT",
+      "REVERT",
+      "INSPECT",
+      "EDIT",
+      "VERIFY",
+      "DIAGNOSE",
+      "PLAN",
+      "HALLUCINATE",
+      "UNKNOWN"
+    ],
+    "items": [
+      {
+        "name": "SUBMIT",
+        "definition": "步骤的主要意图是提交最终解决方案，通过执行提交命令或明确声明任务完成来终结整个任务。",
+        "primary_cue": "bash 包含：COMPLETE_TASK_AND_SUBMIT、git add -A && git diff --cached、git commit，或等效的任务终止标记。",
+        "exclusion": "仅用于查看变更的 git diff（无提交意图）→ INSPECT。只有 THOUGHT 总结段落、无 bash 命令 → PLAN。",
+        "examples": [
+          "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached",
+          "git commit -m 'fix: guard UnrecognizedUnit.__eq__ against None'"
+        ],
+        "regex_hints": [
+          "COMPLETE_TASK_AND_SUBMIT",
+          "git\\s+add\\s+(-A|--all).*&&.*git\\s+(diff|commit)",
+          "\\bgit\\s+commit\\b"
+        ]
+      },
+      {
+        "name": "REVERT",
+        "definition": "步骤的主要意图是撤销一个被明确承认为错误或意外的先前修改，将文件系统恢复到更早的状态。",
+        "primary_cue": "bash 命令修改文件，且 THOUGHT 明确引用了之前的操作为错误：'unintended change'、'restore'、'I need to undo my previous edit'。",
+        "exclusion": "未引用之前错误、直接改进代码的步骤 → EDIT。识别了错误但未采取行动的分析 → DIAGNOSE。作为最终提交一部分的 git revert → SUBMIT。",
+        "examples": [
+          "THOUGHT: The diff shows an unintended change. I need to restore it. [bash: path.write_text(original)]"
+        ],
+        "regex_hints": [
+          "unintended|accidentally\\s+deleted|accidental\\s+change",
+          "\\brestore\\b.{0,40}original|\\brevert\\b.{0,40}previous",
+          "I need to (fix|correct|undo) (my|the) (previous|prior|earlier|last)"
+        ]
+      },
+      {
+        "name": "INSPECT",
+        "definition": "步骤的主要意图是读取已有状态——文件内容、目录列表、diff、搜索结果——不修改任何内容，为后续决策收集信息。",
+        "primary_cue": "bash 命令是纯只读操作：cat、head、tail、nl、sed -n（只读模式）、grep、find、ls、git diff（无提交意图）。",
+        "exclusion": "任何写入或修改文件的命令 → EDIT 或 REVERT。同一步骤中 git diff --cached 紧跟 git commit → SUBMIT。运行测试或编译 → VERIFY。",
+        "examples": [
+          "nl -ba astropy/units/core.py | sed -n '1700,1735p'",
+          "grep -RIn 'def __eq__' astropy/units | head -n 50"
+        ],
+        "regex_hints": [
+          "\\bnl\\b.*\\|.*sed\\s+-n",
+          "\\bgrep\\b|\\bfind\\b\\s",
+          "\\bls\\b\\s+-|\\bcat\\b\\s+\\S|\\bhead\\b\\s|\\btail\\b\\s",
+          "\\bgit\\s+diff\\b(?!\\s*--cached\\s*&&)"
+        ]
+      },
+      {
+        "name": "EDIT",
+        "definition": "步骤的主要意图是写入或修改持久状态：创建或修补源文件、写脚本、安装包。",
+        "primary_cue": "bash 命令写入磁盘：sed -i、path.write_text()、cat > file、pip install、heredoc 重定向到文件。",
+        "exclusion": "仅读取并打印的 python 片段 → INSPECT。明确撤销之前错误操作的步骤 → REVERT。不产生新文件的编译或测试调用 → VERIFY。",
+        "examples": [
+          "sed -i 's/old/new/g' filename.py",
+          "python - <<'PY'\npath.write_text(new_content, encoding='utf-8')\nPY"
+        ],
+        "regex_hints": [
+          "sed\\s+-i\\b",
+          "path\\.write_text\\b|open\\(.+['\\\"]w['\\\"]",
+          "\\bpip\\s+install\\b"
+        ]
+      },
+      {
+        "name": "VERIFY",
+        "definition": "步骤的主要意图是通过执行代码来测试假设或检查正确性——运行复现脚本、字节码编译、单元测试。不写入新文件。",
+        "primary_cue": "bash 命令：python -m py_compile、python -m pytest、python reproduce_*.py、make test、tox。",
+        "exclusion": "包含 write_text 调用的 python 片段 → EDIT。仅导入并打印已有值的 python 片段 → INSPECT。",
+        "examples": [
+          "python -m py_compile astropy/units/core.py",
+          "python -m pytest tests/"
+        ],
+        "regex_hints": [
+          "python\\s+-m\\s+py_compile\\b",
+          "python\\s+-m\\s+pytest\\b",
+          "\\bpytest\\b|\\btox\\b|\\bmake\\s+test\\b"
+        ]
+      },
+      {
+        "name": "DIAGNOSE",
+        "definition": "步骤不含可执行的 bash 命令，THOUGHT 部分识别了上一步失败、报错或意外结果的根本原因。",
+        "primary_cue": "无 bash 命令。THOUGHT 包含向后归因语言：'the failure comes from'、'this is caused by'、'the issue is that'。",
+        "exclusion": "描述下一步做什么（前向规划）→ PLAN。THOUGHT 是 bash 命令的前言：按 bash 类型分类。",
+        "examples": [
+          "THOUGHT: The failure comes from UnrecognizedUnit.__eq__ calling Unit(other) unconditionally; Unit(None) raises TypeError."
+        ],
+        "regex_hints": [
+          "the (failure|error|issue|problem|bug) (comes from|is caused by|is that)",
+          "because\\s+\\w[\\w.]*\\s+(raises|throws|returns|fails)"
+        ]
+      },
+      {
+        "name": "PLAN",
+        "definition": "步骤不含可执行的 bash 命令，THOUGHT 部分概述了初始或修订的行动计划。",
+        "primary_cue": "无 bash 命令。THOUGHT 使用前向语言：'I will'、'I need to'、'let me first'、'my approach is'。",
+        "exclusion": "识别根本原因（向后归因）→ DIAGNOSE。THOUGHT 是 bash 命令的前言：按 bash 类型分类。",
+        "examples": [
+          "THOUGHT: I need to locate the unit implementation. First I'll list the repo structure."
+        ],
+        "regex_hints": [
+          "I (need to|will|should|plan to)\\s+\\w",
+          "let me (first|start by|begin by)\\b"
+        ]
+      },
+      {
+        "name": "HALLUCINATE",
+        "definition": "步骤对代码库、环境或问题作出具体事实断言，但这些断言未基于当前轨迹中任何已观测到的证据。",
+        "primary_cue": "对从未被 INSPECT/VERIFY 过的具体内容进行断言。触发词：'I know that'、'obviously'、'clearly'、'certainly'。",
+        "exclusion": "基于已观测证据的合理推断 → DIAGNOSE 或 PLAN。善意尝试但结果错误的代码修改 → EDIT。",
+        "examples": [
+          "THOUGHT: I know the fix is on line 1702. [先前无该行的 INSPECT 步骤]"
+        ],
+        "regex_hints": [
+          "I (already )?know\\s+that\\b",
+          "\\bobviously\\b|\\bclearly\\b|\\bcertainly\\b"
+        ]
+      },
+      {
+        "name": "UNKNOWN",
+        "definition": "步骤不符合以上任何标签，或存在无法用决策树解决的真正歧义。这是审计标志，目标占比 < 5%。超过此比例请运行 expand()。",
+        "primary_cue": "无法识别单一主导意图。步骤为空或意图完全模糊。",
+        "exclusion": "任何含有明确 bash 命令的步骤 → INSPECT/EDIT/VERIFY/SUBMIT/REVERT 之一。任何含有明确 THOUGHT 且无 bash 的步骤 → PLAN/DIAGNOSE/HALLUCINATE 之一。",
+        "examples": [
+          "(空的 assistant 回合)",
+          "OK."
+        ],
+        "regex_hints": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,313 @@
+THOUGHT: I need to locate where ASGI middleware response handling happens in this codebase. First step is to inspect the repository structure to find relevant Django handler/middleware code.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed due to an invalid option (likely a character encoding issue). I’ll rerun a standard directory listing to see the repository layout and identify where the ASGI handler/middleware implementation lives.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django source tree. The bug likely lives in the ASGI request handler or middleware adaptation layer where responses from async views are not awaited before being passed into the outer middleware’s `process_response()`. Next I’ll search the codebase for ASGI handler and middleware response processing to find where a coroutine could be passed through.
+
+```bash
+cd /testbed && rg -n "ASGIHandler|core\.handlers\.asgi|process_response|MiddlewareMixin|adapt.*middleware|coroutine" django/core/handlers
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available, so I’ll use `grep -R` to locate the ASGI handler and middleware response flow. I’m specifically looking for where `process_response()` is invoked in the ASGI path and whether an `await` is missing, causing a coroutine to be passed to the first middleware.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='__pycache__' -E "core\.handlers\.asgi|ASGIHandler|process_response|MiddlewareMixin|adapt.*middleware|_get_response_async|get_response_async|await.*response" django/core/handlers
+```
+
+THOUGHT: The grep shows the async response/middleware flow is in `django/core/handlers/base.py`, especially around line ~247 where middleware is awaited. I need to inspect `_get_response_async()` and how it iterates through response middleware; likely the first middleware’s `process_response` is being wrapped incorrectly (sync middleware called without `sync_to_async` or missing `await`). I’ll print the relevant section of `base.py` with line numbers.
+
+```bash
+cd /testbed && nl -ba django/core/handlers/base.py | sed -n '180,310p'
+```
+
+THOUGHT: The coroutine is likely coming from how Django builds the middleware chain for ASGI: the outermost (first) middleware wraps an async `get_response`, and if it’s a sync middleware (MiddlewareMixin), its `__call__` may return a coroutine without being awaited/adapted properly. I need to inspect `BaseHandler.load_middleware()` and the async middleware adaptation logic to see where the first middleware could be left unwrapped.
+
+```bash
+cd /testbed && nl -ba django/core/handlers/base.py | sed -n '1,190p'
+```
+
+Need run command to inspect MiddlewareMixin.
+THOUGHT: The coroutine is likely leaking through `MiddlewareMixin.__call__()` when Django runs under ASGI: if `get_response()` returns an awaitable and `MiddlewareMixin` doesn’t await it before calling `process_response()`, the first middleware could see a coroutine. Next step is to inspect `MiddlewareMixin` in `django/utils/deprecation.py` to see how it handles async `get_response`.
+
+```bash
+cd /testbed && nl -ba django/utils/deprecation.py | sed -n '1,220p'
+```
+
+THOUGHT: `MiddlewareMixin` correctly awaits `self.get_response()` only when `asyncio.iscoroutinefunction(self.get_response)` is true. The reported bug suggests the first middleware’s `get_response` isn’t detected as a coroutine function, even though calling it returns a coroutine. A prime suspect is `convert_exception_to_response()`, which may wrap an async handler in a non-async function, breaking coroutinefunction detection and causing sync-mode middleware to pass a coroutine into `process_response()`. I’ll inspect `django/core/handlers/exception.py`.
+
+```bash
+cd /testbed && nl -ba django/core/handlers/exception.py | sed -n '1,220p'
+```
+
+THOUGHT: The symptom (outermost middleware’s `process_response()` gets a coroutine) suggests `MiddlewareMixin` sometimes stays in its synchronous `__call__()` path even though `get_response()` is actually async (returns an awaitable). That can happen when Django adapts a sync callable to async via `sync_to_async()`: it returns a callable object that may not register as a “coroutine function” via `asyncio.iscoroutinefunction()`, so `MiddlewareMixin` doesn’t switch to `__acall__()` and ends up passing the coroutine into `process_response()`. I’ll patch `MiddlewareMixin` to detect async callables more robustly by also checking whether the callable’s `__call__` is a coroutine function, and use that check in both `_async_check()` and `__call__()`.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/utils/deprecation.py
+@@
+ class MiddlewareMixin:
+@@
+     def _async_check(self):
+         """
+         If get_response is a coroutine function, turns us into async mode so
+         a thread is not consumed during a whole request.
+         """
+-        if asyncio.iscoroutinefunction(self.get_response):
++        if self._is_async_callable(self.get_response):
+             # Mark the class as async-capable, but do the actual switch
+             # inside __call__ to avoid swapping out dunder methods
+             self._is_coroutine = asyncio.coroutines._is_coroutine
+ 
+     def __call__(self, request):
+         # Exit out to async mode, if needed
+-        if asyncio.iscoroutinefunction(self.get_response):
++        if self._is_async_callable(self.get_response):
+             return self.__acall__(request)
+         response = None
+         if hasattr(self, 'process_request'):
+             response = self.process_request(request)
+         response = response or self.get_response(request)
+@@
+             response = await sync_to_async(
+                 self.process_response,
+                 thread_sensitive=True,
+             )(request, response)
+         return response
++
++    @staticmethod
++    def _is_async_callable(func):
++        """
++        Return True if func should be treated as async.
++
++        Django's middleware machinery may pass a callable returned by
++        sync_to_async() as get_response. Such callables can be awaitable without
++        being recognized by asyncio.iscoroutinefunction() (e.g. callable
++        instances with an async __call__()).
++        """
++        return (
++            asyncio.iscoroutinefunction(func) or
++            asyncio.iscoroutinefunction(getattr(func, '__call__', None))
++        )
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t have `apply_patch`, so I’ll edit the source file using a small Python script. The fix is to make `MiddlewareMixin` detect async `get_response` callables more robustly (including callable objects with an async `__call__`, such as wrappers returned by `sync_to_async`). Then both `_async_check()` and `__call__()` will correctly switch to the async path, ensuring `process_response()` receives an actual `HttpResponse` rather than an un-awaited coroutine.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/utils/deprecation.py")
+s = path.read_text(encoding="utf-8")
+
+s2 = s.replace(
+    "        if asyncio.iscoroutinefunction(self.get_response):\n",
+    "        if self._is_async_callable(self.get_response):\n",
+).replace(
+    "        if asyncio.iscoroutinefunction(self.get_response):\n",
+    "        if self._is_async_callable(self.get_response):\n",
+)
+
+marker = "        return response\n\n    def _get_response_none_deprecation"
+if marker not in s2:
+    raise SystemExit("Insertion point not found; file layout changed.")
+
+insertion = """        return response
+
+    @staticmethod
+    def _is_async_callable(func):
+        \"""
+        Return True if func should be treated as async.
+
+        Django's middleware machinery may pass a callable returned by
+        sync_to_async() as get_response. Such callables can be awaitable without
+        being recognized by asyncio.iscoroutinefunction() (e.g. callable
+        instances with an async __call__()).
+        \"""
+        return (
+            asyncio.iscoroutinefunction(func) or
+            asyncio.iscoroutinefunction(getattr(func, '__call__', None))
+        )
+
+    def _get_response_none_deprecation"""
+
+s2 = s2.replace(marker, insertion)
+
+path.write_text(s2, encoding="utf-8")
+PY
+```
+
+THOUGHT: I need to verify the edit applied correctly and the file remains syntactically valid with the new helper method and the updated checks. I’ll print the relevant portion of `django/utils/deprecation.py` around `MiddlewareMixin` to confirm the changes.
+
+```bash
+cd /testbed && nl -ba django/utils/deprecation.py | sed -n '80,190p'
+```
+
+THOUGHT: To confirm the root cause and that the fix addresses it, I’ll run a quick Python snippet checking how `asgiref.sync.sync_to_async()` wrappers present themselves to `asyncio.iscoroutinefunction()`. If `sync_to_async(func)` isn’t itself a coroutinefunction but has an async `__call__`, the original `MiddlewareMixin` would fail to switch to async mode, matching the reported bug; the new `_is_async_callable()` should correctly detect it.
+
+```bash
+cd /testbed && python - <<'PY'
+import asyncio
+from asgiref.sync import sync_to_async
+from django.utils.deprecation import MiddlewareMixin
+
+def sync_view(request):
+    return "ok"
+
+wrapped = sync_to_async(sync_view, thread_sensitive=True)
+
+print("asyncio.iscoroutinefunction(wrapped):", asyncio.iscoroutinefunction(wrapped))
+print("asyncio.iscoroutinefunction(wrapped.__call__):", asyncio.iscoroutinefunction(getattr(wrapped, "__call__", None)))
+print("MiddlewareMixin._is_async_callable(wrapped):", MiddlewareMixin._is_async_callable(wrapped))
+PY
+```
+
+THOUGHT: The fix I made in `MiddlewareMixin` may not address the real leak if it’s actually caused by `convert_exception_to_response()` mis-detecting async *callable instances* (middleware objects). If `asyncio.iscoroutinefunction(middleware_instance)` returns False, Django wraps it with a sync exception-converter, which calls the async middleware but doesn’t await it, causing a coroutine to bubble up to the next middleware’s `process_response()`. I’ll confirm this hypothesis by instantiating a `MiddlewareMixin` with an async `get_response` and checking `asyncio.iscoroutinefunction()` on the instance itself.
+
+```bash
+cd /testbed && python - <<'PY'
+import asyncio
+from django.utils.deprecation import MiddlewareMixin
+
+async def aget_response(request):
+    return "resp"
+
+class Dummy(MiddlewareMixin):
+    pass
+
+mw = Dummy(aget_response)
+
+print("iscoroutinefunction(aget_response):", asyncio.iscoroutinefunction(aget_response))
+print("iscoroutinefunction(mw.get_response):", asyncio.iscoroutinefunction(mw.get_response))
+print("hasattr(mw, _is_coroutine):", hasattr(mw, "_is_coroutine"))
+print("iscoroutinefunction(mw):", asyncio.iscoroutinefunction(mw))
+print("iscoroutinefunction(mw.__call__):", asyncio.iscoroutinefunction(mw.__call__))
+PY
+```
+
+THOUGHT: The coroutine leak likely happens because Django checks `asyncio.iscoroutinefunction(get_response)` in places that may receive *callable instances* (e.g., middleware objects or wrappers) whose `__call__` is async but the instance itself isn’t detected as a coroutine function. In that case, `convert_exception_to_response()` takes the sync path and calls the async callable without awaiting it, bubbling a coroutine up into the first middleware’s `process_response()`. To make this robust, I’ll update both `convert_exception_to_response()` and `BaseHandler.adapt_method_mode()` to treat “async callables” as either a coroutine function or an object with an async `__call__`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+def patch_file(path, replacements):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    orig = s
+    for old, new in replacements:
+        if old not in s:
+            raise SystemExit(f"Pattern not found in {path}:\n{old}")
+        s = s.replace(old, new, 1)
+    if s == orig:
+        raise SystemExit(f"No changes applied to {path}")
+    p.write_text(s, encoding="utf-8")
+
+# Patch convert_exception_to_response() to detect async callable instances.
+patch_file(
+    "django/core/handlers/exception.py",
+    [
+        (
+            "    if asyncio.iscoroutinefunction(get_response):\n",
+            "    if (\n"
+            "        asyncio.iscoroutinefunction(get_response) or\n"
+            "        asyncio.iscoroutinefunction(getattr(get_response, '__call__', None))\n"
+            "    ):\n"
+        )
+    ],
+)
+
+# Patch BaseHandler.adapt_method_mode() similarly.
+patch_file(
+    "django/core/handlers/base.py",
+    [
+        (
+            "            method_is_async = asyncio.iscoroutinefunction(method)\n",
+            "            method_is_async = (\n"
+            "                asyncio.iscoroutinefunction(method) or\n"
+            "                asyncio.iscoroutinefunction(getattr(method, '__call__', None))\n"
+            "            )\n"
+        )
+    ],
+)
+
+PY
+```
+
+THOUGHT: I should inspect the patched sections to ensure they’re correct and don’t break formatting or logic. I’ll print the relevant lines in both `exception.py` and `base.py`.
+
+```bash
+cd /testbed && nl -ba django/core/handlers/exception.py | sed -n '15,70p' && echo "----" && nl -ba django/core/handlers/base.py | sed -n '90,135p'
+```
+
+THOUGHT: To validate the fix without spinning up an ASGI server, I’ll simulate the problematic scenario: a callable *instance* with an async `__call__` wrapped by `convert_exception_to_response()`. Before the change, it would take the sync branch and return an un-awaited coroutine; after the change, it should return an async wrapper and yield a concrete value when awaited. I’ll run a small Python snippet to assert this behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+import asyncio
+from django.core.handlers.exception import convert_exception_to_response
+
+class AsyncCallable:
+    async def __call__(self, request):
+        return "OK"
+
+wrapped = convert_exception_to_response(AsyncCallable())
+
+# The wrapper itself should now be async.
+print("wrapper is coroutinefunction:", asyncio.iscoroutinefunction(wrapped))
+
+async def main():
+    resp = await wrapped(object())
+    print("awaited response:", resp, "type:", type(resp))
+
+asyncio.run(main())
+PY
+```
+
+THOUGHT: The previous validation snippet failed because this environment’s Python lacks `asyncio.run()`. I’ll rerun the check using an explicit event loop to ensure `convert_exception_to_response()` now returns an async wrapper for callable instances with async `__call__`, and that awaiting it returns a concrete (non-coroutine) result.
+
+```bash
+cd /testbed && python - <<'PY'
+import asyncio
+from django.core.handlers.exception import convert_exception_to_response
+
+class AsyncCallable:
+    async def __call__(self, request):
+        return "OK"
+
+wrapped = convert_exception_to_response(AsyncCallable())
+print("wrapper is coroutinefunction:", asyncio.iscoroutinefunction(wrapped))
+
+loop = asyncio.get_event_loop()
+resp = loop.run_until_complete(wrapped(object()))
+print("awaited response:", resp, "type:", type(resp))
+PY
+```
+
+THOUGHT: Before submitting, I should ensure the modified source files are syntactically valid across the tree. Running `compileall` will catch any syntax/indentation errors introduced by the edits in `django/utils/deprecation.py`, `django/core/handlers/base.py`, and `django/core/handlers/exception.py`.
+
+```bash
+cd /testbed && python -m compileall -q django
+```
+
+THOUGHT: Now I’ll review the git diff to confirm only the intended non-test source files changed and the patch is minimal. Then I can stage and submit the final output.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff looks correct and limited to three core source files. I’ll now stage all changes and output the final cached diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

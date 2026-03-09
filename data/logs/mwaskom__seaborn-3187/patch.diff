@@ -1,0 +1,140 @@
+diff --git a/seaborn/_core/plot.py b/seaborn/_core/plot.py
+index 8915616b..b7a2ade5 100644
+--- a/seaborn/_core/plot.py
++++ b/seaborn/_core/plot.py
+@@ -1561,7 +1561,11 @@ class Plotter:
+         for var in legend_vars:
+             var_legend = scales[var]._legend
+             if var_legend is not None:
+-                values, labels = var_legend
++                if len(var_legend) == 3:
++                    values, labels, offset = var_legend
++                else:
++                    values, labels = var_legend
++                    offset = ""
+                 for (_, part_id), part_vars, _ in schema:
+                     if data.ids[var] == part_id:
+                         # Allow multiple plot semantics to represent same data variable
+@@ -1569,6 +1573,8 @@ class Plotter:
+                         break
+                 else:
+                     title = self._resolve_label(p, var, data.names[var])
++                    if offset:
++                        title = f"{title}\n{offset}"
+                     entry = (title, data.ids[var]), [var], (values, labels)
+                     schema.append(entry)
+ 
+diff --git a/seaborn/_core/scales.py b/seaborn/_core/scales.py
+index 55874bf2..ebf92b79 100644
+--- a/seaborn/_core/scales.py
++++ b/seaborn/_core/scales.py
+@@ -60,7 +60,7 @@ class Scale:
+     _pipeline: Pipeline
+     _matplotlib_scale: ScaleBase
+     _spacer: staticmethod
+-    _legend: tuple[list[str], list[Any]] | None
++    _legend: tuple[list[Any], list[str]] | tuple[list[Any], list[str], str] | None
+ 
+     def __post_init__(self):
+ 
+@@ -378,8 +378,13 @@ class ContinuousBase(Scale):
+             axis.set_view_interval(vmin, vmax)
+             locs = axis.major.locator()
+             locs = locs[(vmin <= locs) & (locs <= vmax)]
+-            labels = axis.major.formatter.format_ticks(locs)
+-            new._legend = list(locs), list(labels)
++            formatter = axis.major.formatter
++            labels = formatter.format_ticks(locs)
++            offset = (getattr(formatter, "get_offset", lambda: "")() or "").strip()
++            if offset:
++                new._legend = list(locs), list(labels), offset
++            else:
++                new._legend = list(locs), list(labels)
+ 
+         return new
+ 
+diff --git a/seaborn/relational.py b/seaborn/relational.py
+index 18e18bb6..a0ce154a 100644
+--- a/seaborn/relational.py
++++ b/seaborn/relational.py
+@@ -243,18 +243,26 @@ class _RelationalPlotter(VectorPlotter):
+             else:
+                 locator = mpl.ticker.MaxNLocator(nbins=brief_ticks)
+             limits = min(self._hue_map.levels), max(self._hue_map.levels)
+-            hue_levels, hue_formatted_levels = locator_to_legend_entries(
++            hue_levels, hue_formatted_levels, hue_offset = locator_to_legend_entries(
+                 locator, limits, self.plot_data["hue"].infer_objects().dtype
+             )
+         elif self._hue_map.levels is None:
+             hue_levels = hue_formatted_levels = []
++            hue_offset = ""
+         else:
+             hue_levels = hue_formatted_levels = self._hue_map.levels
++            hue_offset = ""
++
++        if legend_title and legend_title == self.variables.get("hue", None) and hue_offset:
++            legend_title = f"{legend_title}\n{hue_offset}"
+ 
+         # Add the hue semantic subtitle
+         if not legend_title and self.variables.get("hue", None) is not None:
++            subtitle = self.variables["hue"]
++            if hue_offset:
++                subtitle = f"{subtitle}\n{hue_offset}"
+             update((self.variables["hue"], "title"),
+-                   self.variables["hue"], **title_kws)
++                   subtitle, **title_kws)
+ 
+         # Add the hue semantic labels
+         for level, formatted_level in zip(hue_levels, hue_formatted_levels):
+@@ -275,18 +283,26 @@ class _RelationalPlotter(VectorPlotter):
+                 locator = mpl.ticker.MaxNLocator(nbins=brief_ticks)
+             # Define the min/max data values
+             limits = min(self._size_map.levels), max(self._size_map.levels)
+-            size_levels, size_formatted_levels = locator_to_legend_entries(
++            size_levels, size_formatted_levels, size_offset = locator_to_legend_entries(
+                 locator, limits, self.plot_data["size"].infer_objects().dtype
+             )
+         elif self._size_map.levels is None:
+             size_levels = size_formatted_levels = []
++            size_offset = ""
+         else:
+             size_levels = size_formatted_levels = self._size_map.levels
++            size_offset = ""
++
++        if legend_title and legend_title == self.variables.get("size", None) and size_offset:
++            legend_title = f"{legend_title}\n{size_offset}"
+ 
+         # Add the size semantic subtitle
+         if not legend_title and self.variables.get("size", None) is not None:
++            subtitle = self.variables["size"]
++            if size_offset:
++                subtitle = f"{subtitle}\n{size_offset}"
+             update((self.variables["size"], "title"),
+-                   self.variables["size"], **title_kws)
++                   subtitle, **title_kws)
+ 
+         # Add the size semantic labels
+         for level, formatted_level in zip(size_levels, size_formatted_levels):
+diff --git a/seaborn/utils.py b/seaborn/utils.py
+index 2407853c..a2b06b4a 100644
+--- a/seaborn/utils.py
++++ b/seaborn/utils.py
+@@ -685,7 +685,7 @@ def axes_ticklabels_overlap(ax):
+ 
+ 
+ def locator_to_legend_entries(locator, limits, dtype):
+-    """Return levels and formatted levels for brief numeric legends."""
++    """Return levels, formatted levels, and an offset string for brief numeric legends."""
+     raw_levels = locator.tick_values(*limits).astype(dtype)
+ 
+     # The locator can return ticks outside the limits, clip them here
+@@ -707,7 +707,8 @@ def locator_to_legend_entries(locator, limits, dtype):
+     formatter.set_locs(raw_levels)
+     formatted_levels = [formatter(x) for x in raw_levels]
+ 
+-    return raw_levels, formatted_levels
++    offset = (getattr(formatter, "get_offset", lambda: "")() or "").strip()
++    return raw_levels, formatted_levels, offset
+ 
+ 
+ def relative_luminance(color):

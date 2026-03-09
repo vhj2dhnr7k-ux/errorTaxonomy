@@ -1,0 +1,797 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/pylint/__init__.py b/pylint/__init__.py\nindex 9f3dd74e6..26ce49a22 100644\n--- a/pylint/__init__.py\n+++ b/pylint/__init__.py\n@@ -86,7 +86,8 @@ def modify_sys_path() -> None:\n     stdlib or pylint's own modules.\n     CPython issue: https://bugs.python.org/issue33053\n \n-    - Remove the first entry. This will always be either \"\" or the working directory\n+    - Remove the first entry if it is the current working directory (or an alias for it).\n+      When executed with ``-m``, this is usually ``\"\"``.\n     - Remove the working directory from the second and third entries\n       if PYTHONPATH includes a \":\" at the beginning or the end.\n       https://github.com/PyCQA/pylint/issues/3636\n@@ -96,13 +97,37 @@ def modify_sys_path() -> None:\n       if pylint is installed in an editable configuration (as the last item).\n       https://github.com/PyCQA/pylint/issues/4161\n     \"\"\"\n-    sys.path.pop(0)\n     env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n     cwd = os.getcwd()\n+\n+    def _is_cwd_path(entry: str) -> bool:\n+        if entry in (\"\", \".\"):\n+            return True\n+        # Compare normalized absolute paths. We avoid os.path.samefile here\n+        # since sys.path entries might not exist on disk (e.g. zipimport).\n+        try:\n+            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n+        except OSError:\n+            return False\n+\n+    def _pop_if_cwd(indices: tuple[int, ...]) -> None:\n+        \"\"\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\"\"\"\n+        for idx in indices:\n+            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n+                sys.path.pop(idx)\n+                return\n+\n+    # Usual case is sys.path[0] (\"\" or cwd). If something prepends sys.path[0],\n+    # try sys.path[1] as well to still remove the CWD entry without removing\n+    # the prepended path.\n+    _pop_if_cwd((0, 1))\n+\n     if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n-        sys.path.pop(0)\n+        # PYTHONPATH starting with \":\" inserts an empty (CWD) entry near the front.\n+        _pop_if_cwd((0, 1))\n     elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n-        sys.path.pop(1)\n+        # PYTHONPATH ending with \":\" inserts an empty (CWD) entry near the front.\n+        _pop_if_cwd((1, 2))\n \n \n version = __version__\n",
+    "model_stats": {
+      "instance_cost": 0.26158264999999997,
+      "api_calls": 14
+    },
+    "mini_version": "1.17.2",
+    "config": {
+      "agent": {
+        "system_template": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n",
+        "instance_template": "<pr_description>\nConsider the following PR description:\n{{task}}\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>\n",
+        "timeout_template": "The last command <command>{{action['action']}}</command> timed out and has been killed.\nThe output of the command was:\n <output>\n{{output}}\n</output>\nPlease try another command and make sure to avoid those requiring interactive input.",
+        "format_error_template": "Please always provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions.\n\nPlease format your action in triple backticks as shown in <response_example>.\n\n<response_example>\nHere are some thoughts about why you want to perform the action.\n\n```bash\n<action>\n```\n</response_example>\n\nIf you have completed your assignment, please consult the first message about how to\nsubmit your solution (you will not be able to continue working on this task after that).\n",
+        "action_observation_template": "<returncode>{{output.returncode}}</returncode>\n{% if output.output | length < 10000 -%}\n<output>\n{{ output.output -}}\n</output>\n{%- else -%}\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning>\n{%- set elided_chars = output.output | length - 10000 -%}\n<output_head>\n{{ output.output[:5000] }}\n</output_head>\n<elided_chars>\n{{ elided_chars }} characters elided\n</elided_chars>\n<output_tail>\n{{ output.output[-5000:] }}\n</output_tail>\n{%- endif -%}\n",
+        "action_regex": "```bash\\s*\\n(.*?)\\n```",
+        "step_limit": 250,
+        "cost_limit": 3.0
+      },
+      "model": {
+        "model_name": "@openai/gpt-5.2-2025-12-11",
+        "model_kwargs": {
+          "reasoning_effort": "medium"
+        },
+        "litellm_model_registry": "/home/klieret/litellm_model_registry.json",
+        "litellm_model_name_override": "",
+        "set_cache_control": null,
+        "cost_tracking": "default"
+      },
+      "environment": {
+        "image": "docker.io/swebench/sweb.eval.x86_64.pylint-dev_1776_pylint-7277:latest",
+        "cwd": "/testbed",
+        "env": {
+          "PAGER": "cat",
+          "MANPAGER": "cat",
+          "LESS": "-R",
+          "PIP_PROGRESS_BAR": "off",
+          "TQDM_DISABLE": "1"
+        },
+        "forward_env": [],
+        "timeout": 60,
+        "executable": "docker",
+        "run_args": [
+          "--rm"
+        ],
+        "container_timeout": "2h",
+        "pull_timeout": 120
+      },
+      "agent_type": "minisweagent.run.extra.swebench.ProgressTrackingAgent",
+      "model_type": "minisweagent.models.portkey_model.PortkeyModel",
+      "environment_type": "minisweagent.environments.docker.DockerEnvironment"
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.",
+      "timestamp": 1765479938.3596694
+    },
+    {
+      "role": "user",
+      "content": "<pr_description>\nConsider the following PR description:\n`pylint` removes first item from `sys.path` when running from `runpy`.\n### Bug description\n\nThis is the line where the first item from sys.path is removed.\r\nhttps://github.com/PyCQA/pylint/blob/ce7cccf96454fb6e286e4a8f38919733a0f28f44/pylint/__init__.py#L99\r\n\r\nI think there should be a check to ensure that the first item is `\"\"`, `\".\"` or `os.getcwd()` before removing.\n\n### Configuration\n\n_No response_\n\n### Command used\n\n```shell\nRun programmatically to repro this, using this code:\r\n\r\nimport sys\r\nimport runpy\r\n\r\nsys.path.insert(0, \"something\")\r\n\r\nrunpy.run_module('pylint', run_name=\"__main__\", alter_sys=True)\n```\n\n\n### Pylint output\n\n```shell\nWhen using pylint extension which bundles the libraries, the extension add them to sys.path depending on user settings. Pylint removes the first entry from sys path causing it to fail to load.\n```\n\n\n### Expected behavior\n\nCheck if  `\"\"`, `\".\"` or `os.getcwd()` before removing the first item from sys.path\n\n### Pylint version\n\n```shell\npylint 2.14.5\n```\n\n\n### OS / Environment\n\n_No response_\n\n### Additional dependencies\n\n_No response_\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>",
+      "timestamp": 1765479938.3608503
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to locate the exact code in this checkout that manipulates `sys.path` (referenced as `pylint/__init__.py` around line ~99 in the PR). First I\u2019ll inspect the repository structure to find the relevant files and confirm where the change should be made.\n\n```bash\ncd /testbed && ls -\u10da\u10d0\n```",
+      "timestamp": 1765479940.5749323,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgGoLlWQrmcIamm7wk4o0UkMQxFT",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to locate the exact code in this checkout that manipulates `sys.path` (referenced as `pylint/__init__.py` around line ~99 in the PR). First I\u2019ll inspect the repository structure to find the relevant files and confirm where the change should be made.\n\n```bash\ncd /testbed && ls -\u10da\u10d0\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479938,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1482,
+            "completion_tokens": 102,
+            "total_tokens": 1584,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 17,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0028315
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>2</returncode>\n<output>\nls: invalid option -- '\ufffd'\nTry 'ls --help' for more information.\n</output>",
+      "timestamp": 1765479940.7890437
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The previous command failed because the `-la` flags were garbled (likely due to a non-ASCII dash). I\u2019ll rerun the directory listing with standard ASCII flags to inspect the repo structure and locate the `pylint` package.\n\n```bash\ncd /testbed && ls -la\n```",
+      "timestamp": 1765479942.4993217,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgGqyNbOIVUpjUiZjOK8CkE5Yz3o",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The previous command failed because the `-la` flags were garbled (likely due to a non-ASCII dash). I\u2019ll rerun the directory listing with standard ASCII flags to inspect the repo structure and locate the `pylint` package.\n\n```bash\ncd /testbed && ls -la\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479940,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1601,
+            "completion_tokens": 91,
+            "total_tokens": 1692,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 15,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00301175
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ntotal 196\ndrwxrwxrwx  1 root root  4096 Oct 24  2024 .\ndrwxr-xr-x  1 root root  4096 Dec 11 19:05 ..\n-rw-r--r--  1 root root   626 Oct 24  2024 .coveragerc\ndrwxrwxrwx  8 root root  4096 Oct 24  2024 .git\ndrwxrwxrwx  4 root root  4096 Oct 24  2024 .github\n-rw-r--r--  1 root root   685 Oct 24  2024 .gitignore\n-rw-r--r--  1 root root  4359 Oct 24  2024 .pre-commit-config.yaml\n-rw-r--r--  1 root root   104 Oct 24  2024 .pre-commit-hooks.yaml\n-rw-r--r--  1 root root  3095 Oct 24  2024 .pyenchant_pylint_custom_dict.txt\n-rw-r--r--  1 root root   329 Oct 24  2024 .readthedocs.yaml\n-rw-r--r--  1 root root  5228 Oct 24  2024 CODE_OF_CONDUCT.md\n-rw-r--r--  1 root root 27203 Oct 24  2024 CONTRIBUTORS.txt\n-rw-r--r--  1 root root   141 Oct 24  2024 Dockerfile\n-rw-r--r--  1 root root 17984 Oct 24  2024 LICENSE\n-rw-r--r--  1 root root    19 Oct 24  2024 MANIFEST.in\n-rw-r--r--  1 root root  7506 Oct 24  2024 README.rst\ndrwxrwxrwx  8 root root  4096 Oct 24  2024 doc\ndrwxr-xr-x  2 root root  4096 Oct 24  2024 elisp\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 examples\ndrwxrwxrwx 11 root root  4096 Oct 24  2024 pylint\ndrwxr-xr-x  2 root root  4096 Oct 24  2024 pylint.egg-info\n-rw-r--r--  1 root root 18177 Oct 24  2024 pylintrc\n-rw-r--r--  1 root root  2889 Oct 24  2024 pyproject.toml\n-rw-r--r--  1 root root   263 Oct 24  2024 requirements_test.txt\n-rw-r--r--  1 root root   240 Oct 24  2024 requirements_test_min.txt\n-rw-r--r--  1 root root   183 Oct 24  2024 requirements_test_pre_commit.txt\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 script\n-rw-r--r--  1 root root  2284 Oct 24  2024 setup.cfg\n-rw-r--r--  1 root root  1779 Oct 24  2024 tbump.toml\ndrwxrwxrwx 20 root root  4096 Oct 24  2024 tests\n-rw-r--r--  1 root root  1191 Oct 24  2024 towncrier.toml\n-rw-r--r--  1 root root  2251 Oct 24  2024 tox.ini\n</output>",
+      "timestamp": 1765479942.7725258
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Next I need to inspect the code in `pylint/__init__.py` where it adjusts `sys.path`, to understand the current behavior and how it decides to remove the first entry. I\u2019ll print the relevant section with line numbers for context.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '1,180p'\n```",
+      "timestamp": 1765479944.7372088,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgGsSLrrHZaPA1ad8s8GYMAoE5T2",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Next I need to inspect the code in `pylint/__init__.py` where it adjusts `sys.path`, to understand the current behavior and how it decides to remove the first entry. I\u2019ll print the relevant section with line numbers for context.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '1,180p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479942,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2517,
+            "completion_tokens": 110,
+            "total_tokens": 2627,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 19,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0046707499999999996
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n     1\t# Licensed under the GPL: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html\n     2\t# For details: https://github.com/PyCQA/pylint/blob/main/LICENSE\n     3\t# Copyright (c) https://github.com/PyCQA/pylint/blob/main/CONTRIBUTORS.txt\n     4\t\n     5\tfrom __future__ import annotations\n     6\t\n     7\t__all__ = [\n     8\t    \"__version__\",\n     9\t    \"version\",\n    10\t    \"modify_sys_path\",\n    11\t    \"run_pylint\",\n    12\t    \"run_epylint\",\n    13\t    \"run_symilar\",\n    14\t    \"run_pyreverse\",\n    15\t]\n    16\t\n    17\timport os\n    18\timport sys\n    19\tfrom collections.abc import Sequence\n    20\tfrom typing import NoReturn\n    21\t\n    22\tfrom pylint.__pkginfo__ import __version__\n    23\t\n    24\t# pylint: disable=import-outside-toplevel\n    25\t\n    26\t\n    27\tdef run_pylint(argv: Sequence[str] | None = None) -> None:\n    28\t    \"\"\"Run pylint.\n    29\t\n    30\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    31\t    \"\"\"\n    32\t    from pylint.lint import Run as PylintRun\n    33\t\n    34\t    try:\n    35\t        PylintRun(argv or sys.argv[1:])\n    36\t    except KeyboardInterrupt:\n    37\t        sys.exit(1)\n    38\t\n    39\t\n    40\tdef _run_pylint_config(argv: Sequence[str] | None = None) -> None:\n    41\t    \"\"\"Run pylint-config.\n    42\t\n    43\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    44\t    \"\"\"\n    45\t    from pylint.lint.run import _PylintConfigRun\n    46\t\n    47\t    _PylintConfigRun(argv or sys.argv[1:])\n    48\t\n    49\t\n    50\tdef run_epylint(argv: Sequence[str] | None = None) -> NoReturn:\n    51\t    \"\"\"Run epylint.\n    52\t\n    53\t    argv can be a list of strings normally supplied as arguments on the command line\n    54\t    \"\"\"\n    55\t    from pylint.epylint import Run as EpylintRun\n    56\t\n    57\t    EpylintRun(argv)\n    58\t\n    59\t\n    60\tdef run_pyreverse(argv: Sequence[str] | None = None) -> NoReturn:  # type: ignore[misc]\n    61\t    \"\"\"Run pyreverse.\n    62\t\n    63\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    64\t    \"\"\"\n    65\t    from pylint.pyreverse.main import Run as PyreverseRun\n    66\t\n    67\t    PyreverseRun(argv or sys.argv[1:])\n    68\t\n    69\t\n    70\tdef run_symilar(argv: Sequence[str] | None = None) -> NoReturn:\n    71\t    \"\"\"Run symilar.\n    72\t\n    73\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    74\t    \"\"\"\n    75\t    from pylint.checkers.similar import Run as SimilarRun\n    76\t\n    77\t    SimilarRun(argv or sys.argv[1:])\n    78\t\n    79\t\n    80\tdef modify_sys_path() -> None:\n    81\t    \"\"\"Modify sys path for execution as Python module.\n    82\t\n    83\t    Strip out the current working directory from sys.path.\n    84\t    Having the working directory in `sys.path` means that `pylint` might\n    85\t    inadvertently import user code from modules having the same name as\n    86\t    stdlib or pylint's own modules.\n    87\t    CPython issue: https://bugs.python.org/issue33053\n    88\t\n    89\t    - Remove the first entry. This will always be either \"\" or the working directory\n    90\t    - Remove the working directory from the second and third entries\n    91\t      if PYTHONPATH includes a \":\" at the beginning or the end.\n    92\t      https://github.com/PyCQA/pylint/issues/3636\n    93\t      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n    94\t      only be added once.\n    95\t    - Don't remove the working directory from the rest. It will be included\n    96\t      if pylint is installed in an editable configuration (as the last item).\n    97\t      https://github.com/PyCQA/pylint/issues/4161\n    98\t    \"\"\"\n    99\t    sys.path.pop(0)\n   100\t    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n   101\t    cwd = os.getcwd()\n   102\t    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n   103\t        sys.path.pop(0)\n   104\t    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n   105\t        sys.path.pop(1)\n   106\t\n   107\t\n   108\tversion = __version__\n</output>",
+      "timestamp": 1765479944.8938756
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The bug is that `modify_sys_path()` blindly does `sys.path.pop(0)`, which can remove a non-CWD entry (e.g., an extension prepends its bundled libs). I\u2019ll update `modify_sys_path()` to only remove `sys.path[0]` when it actually represents the CWD (i.e., `\"\"`, `\".\"`, or `os.getcwd()`), and I\u2019ll also guard the later `pop()` calls so they only remove entries when the targeted element is CWD-like. This keeps the original intent while preventing accidental removal of arbitrary paths.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport re\nfrom pathlib import Path\n\npath = Path(\"pylint/__init__.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\npattern = re.compile(r\"^def modify_sys_path\\(\\) -> None:\\n(?:^[ \\t].*\\n)+\", re.M)\nm = pattern.search(text)\nif not m:\n    raise SystemExit(\"Could not find modify_sys_path() block to replace\")\n\nnew_block = \"\"\"def modify_sys_path() -> None:\n    \\\"\\\"\\\"Modify sys path for execution as Python module.\n\n    Strip out the current working directory from sys.path.\n    Having the working directory in `sys.path` means that `pylint` might\n    inadvertently import user code from modules having the same name as\n    stdlib or pylint's own modules.\n    CPython issue: https://bugs.python.org/issue33053\n\n    - Remove the first entry *if* it is the working directory (or an alias for it).\n      When executed with ``-m``, this is usually ``\"\"``.\n    - Remove the working directory from the second and third entries\n      if PYTHONPATH includes a \":\" at the beginning or the end.\n      https://github.com/PyCQA/pylint/issues/3636\n      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n      only be added once.\n    - Don't remove the working directory from the rest. It will be included\n      if pylint is installed in an editable configuration (as the last item).\n      https://github.com/PyCQA/pylint/issues/4161\n    \\\"\\\"\\\"\n    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n    cwd = os.getcwd()\n\n    def _is_cwd_path(entry: str) -> bool:\n        if entry in (\"\", \".\"):\n            return True\n        # Compare normalized absolute paths. We avoid os.path.samefile here\n        # since sys.path entries might not exist on disk (e.g. zipimport).\n        try:\n            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n        except OSError:\n            return False\n\n    removed_first = False\n    if sys.path and _is_cwd_path(sys.path[0]):\n        sys.path.pop(0)\n        removed_first = True\n\n    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n        # When PYTHONPATH starts with \":\" an empty entry is inserted near the front.\n        idx = 0 if removed_first else 1\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n        # When PYTHONPATH ends with \":\" an empty entry is inserted near the front.\n        idx = 1 if removed_first else 2\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n\"\"\"\n\ntext2 = text[: m.start()] + new_block + text[m.end() :]\npath.write_text(text2, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765480034.360932,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgGv0O6DQ2t7HApSbs93uolb4jqK",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The bug is that `modify_sys_path()` blindly does `sys.path.pop(0)`, which can remove a non-CWD entry (e.g., an extension prepends its bundled libs). I\u2019ll update `modify_sys_path()` to only remove `sys.path[0]` when it actually represents the CWD (i.e., `\"\"`, `\".\"`, or `os.getcwd()`), and I\u2019ll also guard the later `pop()` calls so they only remove entries when the targeted element is CWD-like. This keeps the original intent while preventing accidental removal of arbitrary paths.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport re\nfrom pathlib import Path\n\npath = Path(\"pylint/__init__.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\npattern = re.compile(r\"^def modify_sys_path\\(\\) -> None:\\n(?:^[ \\t].*\\n)+\", re.M)\nm = pattern.search(text)\nif not m:\n    raise SystemExit(\"Could not find modify_sys_path() block to replace\")\n\nnew_block = \"\"\"def modify_sys_path() -> None:\n    \\\"\\\"\\\"Modify sys path for execution as Python module.\n\n    Strip out the current working directory from sys.path.\n    Having the working directory in `sys.path` means that `pylint` might\n    inadvertently import user code from modules having the same name as\n    stdlib or pylint's own modules.\n    CPython issue: https://bugs.python.org/issue33053\n\n    - Remove the first entry *if* it is the working directory (or an alias for it).\n      When executed with ``-m``, this is usually ``\"\"``.\n    - Remove the working directory from the second and third entries\n      if PYTHONPATH includes a \":\" at the beginning or the end.\n      https://github.com/PyCQA/pylint/issues/3636\n      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n      only be added once.\n    - Don't remove the working directory from the rest. It will be included\n      if pylint is installed in an editable configuration (as the last item).\n      https://github.com/PyCQA/pylint/issues/4161\n    \\\"\\\"\\\"\n    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n    cwd = os.getcwd()\n\n    def _is_cwd_path(entry: str) -> bool:\n        if entry in (\"\", \".\"):\n            return True\n        # Compare normalized absolute paths. We avoid os.path.samefile here\n        # since sys.path entries might not exist on disk (e.g. zipimport).\n        try:\n            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n        except OSError:\n            return False\n\n    removed_first = False\n    if sys.path and _is_cwd_path(sys.path[0]):\n        sys.path.pop(0)\n        removed_first = True\n\n    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n        # When PYTHONPATH starts with \":\" an empty entry is inserted near the front.\n        idx = 0 if removed_first else 1\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n        # When PYTHONPATH ends with \":\" an empty entry is inserted near the front.\n        idx = 1 if removed_first else 2\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n\"\"\"\n\ntext2 = text[: m.start()] + new_block + text[m.end() :]\npath.write_text(text2, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479945,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 3822,
+            "completion_tokens": 5204,
+            "total_tokens": 9026,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 4383,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0680505
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765480034.9242496
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I should re-open the modified portion to ensure the edit is correct, consistent with style, and didn\u2019t accidentally alter surrounding code. I\u2019ll print the updated section with line numbers.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '70,170p'\n```",
+      "timestamp": 1765480036.6156542,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgINfxSZC2rEuW1oNBYFo6jIsfG5",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now I should re-open the modified portion to ensure the edit is correct, consistent with style, and didn\u2019t accidentally alter surrounding code. I\u2019ll print the updated section with line numbers.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '70,170p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480035,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 4659,
+            "completion_tokens": 71,
+            "total_tokens": 4730,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 3712
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00330085
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n    70\tdef run_symilar(argv: Sequence[str] | None = None) -> NoReturn:\n    71\t    \"\"\"Run symilar.\n    72\t\n    73\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    74\t    \"\"\"\n    75\t    from pylint.checkers.similar import Run as SimilarRun\n    76\t\n    77\t    SimilarRun(argv or sys.argv[1:])\n    78\t\n    79\t\n    80\tdef modify_sys_path() -> None:\n    81\t    \"\"\"Modify sys path for execution as Python module.\n    82\t\n    83\t    Strip out the current working directory from sys.path.\n    84\t    Having the working directory in `sys.path` means that `pylint` might\n    85\t    inadvertently import user code from modules having the same name as\n    86\t    stdlib or pylint's own modules.\n    87\t    CPython issue: https://bugs.python.org/issue33053\n    88\t\n    89\t    - Remove the first entry *if* it is the working directory (or an alias for it).\n    90\t      When executed with ``-m``, this is usually ``\"\"``.\n    91\t    - Remove the working directory from the second and third entries\n    92\t      if PYTHONPATH includes a \":\" at the beginning or the end.\n    93\t      https://github.com/PyCQA/pylint/issues/3636\n    94\t      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n    95\t      only be added once.\n    96\t    - Don't remove the working directory from the rest. It will be included\n    97\t      if pylint is installed in an editable configuration (as the last item).\n    98\t      https://github.com/PyCQA/pylint/issues/4161\n    99\t    \"\"\"\n   100\t    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n   101\t    cwd = os.getcwd()\n   102\t\n   103\t    def _is_cwd_path(entry: str) -> bool:\n   104\t        if entry in (\"\", \".\"):\n   105\t            return True\n   106\t        # Compare normalized absolute paths. We avoid os.path.samefile here\n   107\t        # since sys.path entries might not exist on disk (e.g. zipimport).\n   108\t        try:\n   109\t            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n   110\t        except OSError:\n   111\t            return False\n   112\t\n   113\t    removed_first = False\n   114\t    if sys.path and _is_cwd_path(sys.path[0]):\n   115\t        sys.path.pop(0)\n   116\t        removed_first = True\n   117\t\n   118\t    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n   119\t        # When PYTHONPATH starts with \":\" an empty entry is inserted near the front.\n   120\t        idx = 0 if removed_first else 1\n   121\t        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n   122\t            sys.path.pop(idx)\n   123\t    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n   124\t        # When PYTHONPATH ends with \":\" an empty entry is inserted near the front.\n   125\t        idx = 1 if removed_first else 2\n   126\t        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n   127\t            sys.path.pop(idx)\n   128\t\n   129\t    Strip out the current working directory from sys.path.\n   130\t    Having the working directory in `sys.path` means that `pylint` might\n   131\t    inadvertently import user code from modules having the same name as\n   132\t    stdlib or pylint's own modules.\n   133\t    CPython issue: https://bugs.python.org/issue33053\n   134\t\n   135\t    - Remove the first entry. This will always be either \"\" or the working directory\n   136\t    - Remove the working directory from the second and third entries\n   137\t      if PYTHONPATH includes a \":\" at the beginning or the end.\n   138\t      https://github.com/PyCQA/pylint/issues/3636\n   139\t      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n   140\t      only be added once.\n   141\t    - Don't remove the working directory from the rest. It will be included\n   142\t      if pylint is installed in an editable configuration (as the last item).\n   143\t      https://github.com/PyCQA/pylint/issues/4161\n   144\t    \"\"\"\n   145\t    sys.path.pop(0)\n   146\t    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n   147\t    cwd = os.getcwd()\n   148\t    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n   149\t        sys.path.pop(0)\n   150\t    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n   151\t        sys.path.pop(1)\n   152\t\n   153\t\n   154\tversion = __version__\n</output>",
+      "timestamp": 1765480036.780194
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The file is now syntactically broken because my earlier replacement failed to fully remove the old `modify_sys_path()` body, leaving duplicated text/code after the new function. I need to replace the entire `modify_sys_path()` function block cleanly (from its `def` line up to just before `version = __version__`) with the corrected implementation, ensuring no stray leftover lines remain.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nfrom pathlib import Path\n\npath = Path(\"pylint/__init__.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\nstart = text.find(\"def modify_sys_path() -> None:\")\nif start == -1:\n    raise SystemExit(\"modify_sys_path() not found\")\n\nmarker = \"\\n\\nversion = __version__\"\nend = text.find(marker, start)\nif end == -1:\n    raise SystemExit(\"Could not find 'version = __version__' marker after modify_sys_path()\")\n\nnew_func = \"\"\"def modify_sys_path() -> None:\n    \\\"\\\"\\\"Modify sys path for execution as Python module.\n\n    Strip out the current working directory from sys.path.\n    Having the working directory in `sys.path` means that `pylint` might\n    inadvertently import user code from modules having the same name as\n    stdlib or pylint's own modules.\n    CPython issue: https://bugs.python.org/issue33053\n\n    - Remove the first entry *if* it is the working directory (or an alias for it).\n      When executed with ``-m``, this is usually ``\"\"``.\n    - Remove the working directory from the second and third entries\n      if PYTHONPATH includes a \":\" at the beginning or the end.\n      https://github.com/PyCQA/pylint/issues/3636\n      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n      only be added once.\n    - Don't remove the working directory from the rest. It will be included\n      if pylint is installed in an editable configuration (as the last item).\n      https://github.com/PyCQA/pylint/issues/4161\n    \\\"\\\"\\\"\n    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n    cwd = os.getcwd()\n\n    def _is_cwd_path(entry: str) -> bool:\n        if entry in (\"\", \".\"):\n            return True\n        # Compare normalized absolute paths. We avoid os.path.samefile here\n        # since sys.path entries might not exist on disk (e.g. zipimport).\n        try:\n            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n        except OSError:\n            return False\n\n    removed_first = False\n    if sys.path and _is_cwd_path(sys.path[0]):\n        sys.path.pop(0)\n        removed_first = True\n\n    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n        # When PYTHONPATH starts with \":\" an empty entry is inserted near the front.\n        idx = 0 if removed_first else 1\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n        # When PYTHONPATH ends with \":\" an empty entry is inserted near the front.\n        idx = 1 if removed_first else 2\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n\"\"\"\n\ntext2 = text[:start] + new_func + text[end:]\npath.write_text(text2, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765480044.052852,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgIOx8mmAB1O7OKoQUbHyGzNaITH",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The file is now syntactically broken because my earlier replacement failed to fully remove the old `modify_sys_path()` body, leaving duplicated text/code after the new function. I need to replace the entire `modify_sys_path()` function block cleanly (from its `def` line up to just before `version = __version__`) with the corrected implementation, ensuring no stray leftover lines remain.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nfrom pathlib import Path\n\npath = Path(\"pylint/__init__.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\nstart = text.find(\"def modify_sys_path() -> None:\")\nif start == -1:\n    raise SystemExit(\"modify_sys_path() not found\")\n\nmarker = \"\\n\\nversion = __version__\"\nend = text.find(marker, start)\nif end == -1:\n    raise SystemExit(\"Could not find 'version = __version__' marker after modify_sys_path()\")\n\nnew_func = \"\"\"def modify_sys_path() -> None:\n    \\\"\\\"\\\"Modify sys path for execution as Python module.\n\n    Strip out the current working directory from sys.path.\n    Having the working directory in `sys.path` means that `pylint` might\n    inadvertently import user code from modules having the same name as\n    stdlib or pylint's own modules.\n    CPython issue: https://bugs.python.org/issue33053\n\n    - Remove the first entry *if* it is the working directory (or an alias for it).\n      When executed with ``-m``, this is usually ``\"\"``.\n    - Remove the working directory from the second and third entries\n      if PYTHONPATH includes a \":\" at the beginning or the end.\n      https://github.com/PyCQA/pylint/issues/3636\n      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n      only be added once.\n    - Don't remove the working directory from the rest. It will be included\n      if pylint is installed in an editable configuration (as the last item).\n      https://github.com/PyCQA/pylint/issues/4161\n    \\\"\\\"\\\"\n    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n    cwd = os.getcwd()\n\n    def _is_cwd_path(entry: str) -> bool:\n        if entry in (\"\", \".\"):\n            return True\n        # Compare normalized absolute paths. We avoid os.path.samefile here\n        # since sys.path entries might not exist on disk (e.g. zipimport).\n        try:\n            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n        except OSError:\n            return False\n\n    removed_first = False\n    if sys.path and _is_cwd_path(sys.path[0]):\n        sys.path.pop(0)\n        removed_first = True\n\n    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n        # When PYTHONPATH starts with \":\" an empty entry is inserted near the front.\n        idx = 0 if removed_first else 1\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n        # When PYTHONPATH ends with \":\" an empty entry is inserted near the front.\n        idx = 1 if removed_first else 2\n        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n            sys.path.pop(idx)\n\"\"\"\n\ntext2 = text[:start] + new_func + text[end:]\npath.write_text(text2, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480036,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 5922,
+            "completion_tokens": 978,
+            "total_tokens": 6900,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 180,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.012883499999999999
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765480044.2930992
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to confirm the function is now correct and there are no leftover duplicated lines. I\u2019ll print around the function end and the `version` assignment to ensure the file is clean.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '70,165p'\n```",
+      "timestamp": 1765480045.6027882,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgIWwp77aVbiNyGGDGNE2YaqJXBz",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to confirm the function is now correct and there are no leftover duplicated lines. I\u2019ll print around the function end and the `version` assignment to ensure the file is clean.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '70,165p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480044,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 6736,
+            "completion_tokens": 71,
+            "total_tokens": 6807,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.012782
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n    70\tdef run_symilar(argv: Sequence[str] | None = None) -> NoReturn:\n    71\t    \"\"\"Run symilar.\n    72\t\n    73\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    74\t    \"\"\"\n    75\t    from pylint.checkers.similar import Run as SimilarRun\n    76\t\n    77\t    SimilarRun(argv or sys.argv[1:])\n    78\t\n    79\t\n    80\tdef modify_sys_path() -> None:\n    81\t    \"\"\"Modify sys path for execution as Python module.\n    82\t\n    83\t    Strip out the current working directory from sys.path.\n    84\t    Having the working directory in `sys.path` means that `pylint` might\n    85\t    inadvertently import user code from modules having the same name as\n    86\t    stdlib or pylint's own modules.\n    87\t    CPython issue: https://bugs.python.org/issue33053\n    88\t\n    89\t    - Remove the first entry *if* it is the working directory (or an alias for it).\n    90\t      When executed with ``-m``, this is usually ``\"\"``.\n    91\t    - Remove the working directory from the second and third entries\n    92\t      if PYTHONPATH includes a \":\" at the beginning or the end.\n    93\t      https://github.com/PyCQA/pylint/issues/3636\n    94\t      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n    95\t      only be added once.\n    96\t    - Don't remove the working directory from the rest. It will be included\n    97\t      if pylint is installed in an editable configuration (as the last item).\n    98\t      https://github.com/PyCQA/pylint/issues/4161\n    99\t    \"\"\"\n   100\t    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n   101\t    cwd = os.getcwd()\n   102\t\n   103\t    def _is_cwd_path(entry: str) -> bool:\n   104\t        if entry in (\"\", \".\"):\n   105\t            return True\n   106\t        # Compare normalized absolute paths. We avoid os.path.samefile here\n   107\t        # since sys.path entries might not exist on disk (e.g. zipimport).\n   108\t        try:\n   109\t            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n   110\t        except OSError:\n   111\t            return False\n   112\t\n   113\t    removed_first = False\n   114\t    if sys.path and _is_cwd_path(sys.path[0]):\n   115\t        sys.path.pop(0)\n   116\t        removed_first = True\n   117\t\n   118\t    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n   119\t        # When PYTHONPATH starts with \":\" an empty entry is inserted near the front.\n   120\t        idx = 0 if removed_first else 1\n   121\t        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n   122\t            sys.path.pop(idx)\n   123\t    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n   124\t        # When PYTHONPATH ends with \":\" an empty entry is inserted near the front.\n   125\t        idx = 1 if removed_first else 2\n   126\t        if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n   127\t            sys.path.pop(idx)\n   128\t\n   129\t\n   130\tversion = __version__\n</output>",
+      "timestamp": 1765480045.8409524
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: To ensure the fix actually addresses the reported `runpy.run_module('pylint', run_name=\"__main__\", alter_sys=True)` scenario, I need to inspect how pylint runs as a module and where `modify_sys_path()` is called (likely in `pylint/__main__.py`). I\u2019ll open that file to confirm the execution flow.\n\n```bash\ncd /testbed && nl -ba pylint/__main__.py | sed -n '1,200p'\n```",
+      "timestamp": 1765480053.2649648,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgIX4LsKHsORYilSN3asVljG8MEf",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: To ensure the fix actually addresses the reported `runpy.run_module('pylint', run_name=\"__main__\", alter_sys=True)` scenario, I need to inspect how pylint runs as a module and where `modify_sys_path()` is called (likely in `pylint/__main__.py`). I\u2019ll open that file to confirm the execution flow.\n\n```bash\ncd /testbed && nl -ba pylint/__main__.py | sed -n '1,200p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480045,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7634,
+            "completion_tokens": 526,
+            "total_tokens": 8160,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 414,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0191555
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n     1\t#!/usr/bin/env python\n     2\t\n     3\t# Licensed under the GPL: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html\n     4\t# For details: https://github.com/PyCQA/pylint/blob/main/LICENSE\n     5\t# Copyright (c) https://github.com/PyCQA/pylint/blob/main/CONTRIBUTORS.txt\n     6\t\n     7\timport pylint\n     8\t\n     9\tpylint.modify_sys_path()\n    10\tpylint.run_pylint()\n</output>",
+      "timestamp": 1765480053.4629579
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I should now reproduce the reported failure mode: a non-CWD entry at the front of `sys.path` gets removed when running pylint via `runpy.run_module(..., alter_sys=True)`. I\u2019ll run a small Python snippet that inserts `\"something\"` into `sys.path`, runs pylint as `__main__` via `runpy`, catches `SystemExit`, and then prints whether `\"something\"` is still present at the front (or at least still in `sys.path`) after execution.\n\n```bash\ncd /testbed && python - <<'PY'\nimport sys\nimport runpy\n\nsys.path.insert(0, \"something\")\nbefore = list(sys.path)\n\ntry:\n    runpy.run_module(\"pylint\", run_name=\"__main__\", alter_sys=True)\nexcept SystemExit as e:\n    # Expected: pylint usually exits after running/printing usage depending on argv.\n    exit_code = e.code\nelse:\n    exit_code = None\n\nafter = list(sys.path)\n\nprint(\"exit_code:\", exit_code)\nprint(\"before_head:\", before[:5])\nprint(\"after_head :\", after[:5])\nprint('something_in_sys_path:', \"something\" in after)\nprint('something_is_first   :', after and after[0] == \"something\")\nPY\n```",
+      "timestamp": 1765480074.923592,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgIfiGlulHZJX1lRSHqPrrNF09Qs",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I should now reproduce the reported failure mode: a non-CWD entry at the front of `sys.path` gets removed when running pylint via `runpy.run_module(..., alter_sys=True)`. I\u2019ll run a small Python snippet that inserts `\"something\"` into `sys.path`, runs pylint as `__main__` via `runpy`, catches `SystemExit`, and then prints whether `\"something\"` is still present at the front (or at least still in `sys.path`) after execution.\n\n```bash\ncd /testbed && python - <<'PY'\nimport sys\nimport runpy\n\nsys.path.insert(0, \"something\")\nbefore = list(sys.path)\n\ntry:\n    runpy.run_module(\"pylint\", run_name=\"__main__\", alter_sys=True)\nexcept SystemExit as e:\n    # Expected: pylint usually exits after running/printing usage depending on argv.\n    exit_code = e.code\nelse:\n    exit_code = None\n\nafter = list(sys.path)\n\nprint(\"exit_code:\", exit_code)\nprint(\"before_head:\", before[:5])\nprint(\"after_head :\", after[:5])\nprint('something_in_sys_path:', \"something\" in after)\nprint('something_is_first   :', after and after[0] == \"something\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480053,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7890,
+            "completion_tokens": 1142,
+            "total_tokens": 9032,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 867,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 4608
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0186879
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning><output_head>\nusage: pylint [options]\n\noptional arguments:\n  -h, --help            show this help message and exit\n\nCommands:\n  Options which are actually commands. Options in this group are mutually exclusive.\n\n  --rcfile RCFILE       Specify a configuration file to load.\n  --output OUTPUT       Specify an output file.\n  --help-msg HELP_MSG [HELP_MSG ...]\n                        Display a help message for the given message id and\n                        exit. The value may be a comma separated list of\n                        message ids.\n  --list-msgs           Display a list of all pylint's messages divided by\n                        whether they are emittable with the given interpreter.\n  --list-msgs-enabled   Display a list of what messages are enabled, disabled\n                        and non-emittable with the given configuration.\n  --list-groups         List pylint's message groups.\n  --list-conf-levels    Generate pylint's confidence levels.\n  --list-extensions     List available extensions.\n  --full-documentation  Generate pylint's full documentation.\n  --generate-rcfile     Generate a sample configuration file according to the\n                        current configuration. You can put other options\n                        before this one to get them in the generated\n                        configuration.\n  --generate-toml-config\n                        Generate a sample configuration file according to the\n                        current configuration. You can put other options\n                        before this one to get them in the generated\n                        configuration. The config is in the .toml format.\n  --long-help           Show more verbose help.\n\nMain:\n  --init-hook INIT_HOOK\n                        Python code to execute, usually for sys.path\n                        manipulation such as pygtk.require().\n  --errors-only, -E     In error mode, messages with a category besides ERROR\n                        or FATAL are suppressed, and no reports are done by\n                        default. Error mode is compatible with disabling\n                        specific errors.\n  --verbose , -v        In verbose mode, extra non-checker-related info will\n                        be displayed.\n  --enable-all-extensions \n                        Load and enable all available extensions. Use --list-\n                        extensions to see a list all available extensions.\n  --ignore <file>[,<file>...]\n                        Files or directories to be skipped. They should be\n                        base names, not paths. (default: ('CVS',))\n  --ignore-patterns <pattern>[,<pattern>...]\n                        Files or directories matching the regular expression\n                        patterns are skipped. The regex matches against base\n                        names, not paths. The default value ignores Emacs file\n                        locks (default: (re.compile('^\\\\.#'),))\n  --ignore-paths <pattern>[,<pattern>...]\n                        Add files or directories matching the regular\n                        expressions patterns to the ignore-list. The regex\n                        matches against paths and can be in Posix or Windows\n                        format. Because '\\' represents the directory delimiter\n                        on Windows systems, it can't be used as an escape\n                        character. (default: [])\n  --persistent <y or n>\n                        Pickle collected data for later comparisons. (default:\n                        True)\n  --load-plugins <modules>\n                        List of plugins (as comma separated values of python\n                        module names) to load, usually to register additional\n                        checkers. (default: ())\n  --fail-under <score>  Specify a score threshold under which the program will\n                        exit with error. (default: 10)\n  --fail-on <msg ids>   Return non-zero exit code if any of these\n                        messages/categories are detected, even if score is\n                        above --fail-under value. Syntax same as enable.\n                        Messages specified are enabled, while categories only\n                        check already-enabled messages. (default: )\n  --jobs <n-processes>, -j <n-processes>\n                        Use multiple processes to speed up Pylint. Specifying\n                        0 will auto-detect the number of processors available\n                        to use, and will cap the count on Windows to avoid\n                        hangs. (default: 1)\n  --limit-inference-results <number-of-results>\n                        Control the amount of potential inferred values when\n                        inferring a single object. This can help the\n                        performance when dealing with large functions or\n                        complex, nested conditions. (default: 100)\n  --extension-pkg-allow-list <pkg[,pkg]>\n                        A comma-separated list of package \n</output_head>\n<elided_chars>\n28139 characters elided\n</elided_chars>\n<output_tail>\nt module names.\n                        Overrides module-naming-style. If left empty, module\n                        names will be checked with the set naming style.\n                        (default: None)\n  --typevar-rgx <regexp>\n                        Regular expression matching correct type variable\n                        names. If left empty, type variable names will be\n                        checked with the set naming style. (default: None)\n  --variable-naming-style <style>\n                        Naming style matching correct variable names.\n                        (default: snake_case)\n  --variable-rgx <regexp>\n                        Regular expression matching correct variable names.\n                        Overrides variable-naming-style. If left empty,\n                        variable names will be checked with the set naming\n                        style. (default: None)\n  --no-docstring-rgx <regexp>\n                        Regular expression which should only match function or\n                        class names that do not require a docstring. (default:\n                        re.compile('^_'))\n  --docstring-min-length <int>\n                        Minimum line length for functions/classes that require\n                        docstrings, shorter ones are exempt. (default: -1)\n\nSimilarities:\n  Checks for similarities and duplicated code.\n\n  --min-similarity-lines <int>\n                        Minimum lines number of a similarity. (default: 4)\n  --ignore-comments <y or n>\n                        Comments are removed from the similarity computation\n                        (default: True)\n  --ignore-docstrings <y or n>\n                        Docstrings are removed from the similarity computation\n                        (default: True)\n  --ignore-imports <y or n>\n                        Imports are removed from the similarity computation\n                        (default: True)\n  --ignore-signatures <y or n>\n                        Signatures are removed from the similarity computation\n                        (default: True)\n\nDeprecated_builtins:\n  --bad-functions <builtin function names>\n                        List of builtins function names that should not be\n                        used, separated by a comma (default: ['map',\n                        'filter'])\n\nParameter_documentation:\n  Checker for Sphinx, Google, or Numpy style docstrings.\n\n  --accept-no-param-doc <y or n>\n                        Whether to accept totally missing parameter\n                        documentation in the docstring of a function that has\n                        parameters. (default: True)\n  --accept-no-raise-doc <y or n>\n                        Whether to accept totally missing raises documentation\n                        in the docstring of a function that raises an\n                        exception. (default: True)\n  --accept-no-return-doc <y or n>\n                        Whether to accept totally missing return documentation\n                        in the docstring of a function that returns a\n                        statement. (default: True)\n  --accept-no-yields-doc <y or n>\n                        Whether to accept totally missing yields documentation\n                        in the docstring of a generator. (default: True)\n  --default-docstring-type <docstring type>\n                        If the docstring type cannot be guessed the specified\n                        docstring type will be used. (default: default)\n\nCode_style:\n  Checkers that can improve code consistency.\n\n  --max-line-length-suggestions <int>\n                        Max line length for which to sill emit suggestions.\n                        Used to prevent optional suggestions which would get\n                        split by a code formatter (e.g., black). Will default\n                        to the setting for ``max-line-length``. (default: 0)\n\nTyping:\n  Find issue specifically related to type annotations.\n\n  --runtime-typing <y or n>\n                        Set to ``no`` if the app / library does **NOT** need\n                        to support runtime introspection of type annotations.\n                        If you use type annotations **exclusively** for type\n                        checking of an application, you're probably fine. For\n                        libraries, evaluate if some users want to access the\n                        type hints at runtime first, e.g., through\n                        ``typing.get_type_hints``. Applies to Python versions\n                        3.7 - 3.9 (default: True)\n\nexit_code: 32\nbefore_head: ['something', '', '/opt/miniconda3/envs/testbed/lib/python39.zip', '/opt/miniconda3/envs/testbed/lib/python3.9', '/opt/miniconda3/envs/testbed/lib/python3.9/lib-dynload']\nafter_head : ['something', '', '/opt/miniconda3/envs/testbed/lib/python39.zip', '/opt/miniconda3/envs/testbed/lib/python3.9', '/opt/miniconda3/envs/testbed/lib/python3.9/lib-dynload']\nsomething_in_sys_path: True\nsomething_is_first   : True\n\n</output_tail>",
+      "timestamp": 1765480078.8307114
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: My current fix prevents popping a non-CWD entry at `sys.path[0]`, but it also stops stripping the actual CWD if it\u2019s shifted to `sys.path[1]` (e.g., when a tool prepends its own path). To stay consistent with the docstring (\u201cstrip out the current working directory\u201d) while preserving prepended paths, I\u2019ll adjust the logic to: (1) remove a CWD-like entry from index 0, otherwise index 1; then (2) apply the PYTHONPATH leading/trailing \u201c:\u201d logic by removing CWD-like entries from the expected nearby indices (0/1 for leading \u201c:\u201d, and 1/2 for trailing \u201c:\u201d), always guarded by a CWD check.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nfrom pathlib import Path\n\npath = Path(\"pylint/__init__.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\nstart = text.find(\"def modify_sys_path() -> None:\")\nmarker = \"\\n\\nversion = __version__\"\nend = text.find(marker, start)\nif start == -1 or end == -1:\n    raise SystemExit(\"Could not locate modify_sys_path() block\")\n\nnew_func = \"\"\"def modify_sys_path() -> None:\n    \\\"\\\"\\\"Modify sys path for execution as Python module.\n\n    Strip out the current working directory from sys.path.\n    Having the working directory in `sys.path` means that `pylint` might\n    inadvertently import user code from modules having the same name as\n    stdlib or pylint's own modules.\n    CPython issue: https://bugs.python.org/issue33053\n\n    - Remove the first entry if it is the current working directory (or an alias for it).\n      When executed with ``-m``, this is usually ``\"\"``.\n    - Remove the working directory from the second and third entries\n      if PYTHONPATH includes a \":\" at the beginning or the end.\n      https://github.com/PyCQA/pylint/issues/3636\n      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n      only be added once.\n    - Don't remove the working directory from the rest. It will be included\n      if pylint is installed in an editable configuration (as the last item).\n      https://github.com/PyCQA/pylint/issues/4161\n    \\\"\\\"\\\"\n    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n    cwd = os.getcwd()\n\n    def _is_cwd_path(entry: str) -> bool:\n        if entry in (\"\", \".\"):\n            return True\n        # Compare normalized absolute paths. We avoid os.path.samefile here\n        # since sys.path entries might not exist on disk (e.g. zipimport).\n        try:\n            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n        except OSError:\n            return False\n\n    def _pop_if_cwd(indices: tuple[int, ...]) -> None:\n        \\\"\\\"\\\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\\\"\\\"\\\"\n        for idx in indices:\n            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n                sys.path.pop(idx)\n                return\n\n    # Usual case is sys.path[0] (\"\" or cwd). If something prepends sys.path[0],\n    # try sys.path[1] as well to still remove the CWD entry without removing\n    # the prepended path.\n    _pop_if_cwd((0, 1))\n\n    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n        # PYTHONPATH starting with \":\" inserts an empty (CWD) entry near the front.\n        _pop_if_cwd((0, 1))\n    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n        # PYTHONPATH ending with \":\" inserts an empty (CWD) entry near the front.\n        _pop_if_cwd((1, 2))\n\"\"\"\n\ntext2 = text[:start] + new_func + text[end:]\npath.write_text(text2, encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765480169.8783078,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgJ52HPUymTTCDV7SgUwVQZ89L3T",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: My current fix prevents popping a non-CWD entry at `sys.path[0]`, but it also stops stripping the actual CWD if it\u2019s shifted to `sys.path[1]` (e.g., when a tool prepends its own path). To stay consistent with the docstring (\u201cstrip out the current working directory\u201d) while preserving prepended paths, I\u2019ll adjust the logic to: (1) remove a CWD-like entry from index 0, otherwise index 1; then (2) apply the PYTHONPATH leading/trailing \u201c:\u201d logic by removing CWD-like entries from the expected nearby indices (0/1 for leading \u201c:\u201d, and 1/2 for trailing \u201c:\u201d), always guarded by a CWD check.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nfrom pathlib import Path\n\npath = Path(\"pylint/__init__.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\nstart = text.find(\"def modify_sys_path() -> None:\")\nmarker = \"\\n\\nversion = __version__\"\nend = text.find(marker, start)\nif start == -1 or end == -1:\n    raise SystemExit(\"Could not locate modify_sys_path() block\")\n\nnew_func = \"\"\"def modify_sys_path() -> None:\n    \\\"\\\"\\\"Modify sys path for execution as Python module.\n\n    Strip out the current working directory from sys.path.\n    Having the working directory in `sys.path` means that `pylint` might\n    inadvertently import user code from modules having the same name as\n    stdlib or pylint's own modules.\n    CPython issue: https://bugs.python.org/issue33053\n\n    - Remove the first entry if it is the current working directory (or an alias for it).\n      When executed with ``-m``, this is usually ``\"\"``.\n    - Remove the working directory from the second and third entries\n      if PYTHONPATH includes a \":\" at the beginning or the end.\n      https://github.com/PyCQA/pylint/issues/3636\n      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n      only be added once.\n    - Don't remove the working directory from the rest. It will be included\n      if pylint is installed in an editable configuration (as the last item).\n      https://github.com/PyCQA/pylint/issues/4161\n    \\\"\\\"\\\"\n    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n    cwd = os.getcwd()\n\n    def _is_cwd_path(entry: str) -> bool:\n        if entry in (\"\", \".\"):\n            return True\n        # Compare normalized absolute paths. We avoid os.path.samefile here\n        # since sys.path entries might not exist on disk (e.g. zipimport).\n        try:\n            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n        except OSError:\n            return False\n\n    def _pop_if_cwd(indices: tuple[int, ...]) -> None:\n        \\\"\\\"\\\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\\\"\\\"\\\"\n        for idx in indices:\n            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n                sys.path.pop(idx)\n                return\n\n    # Usual case is sys.path[0] (\"\" or cwd). If something prepends sys.path[0],\n    # try sys.path[1] as well to still remove the CWD entry without removing\n    # the prepended path.\n    _pop_if_cwd((0, 1))\n\n    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n        # PYTHONPATH starting with \":\" inserts an empty (CWD) entry near the front.\n        _pop_if_cwd((0, 1))\n    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n        # PYTHONPATH ending with \":\" inserts an empty (CWD) entry near the front.\n        _pop_if_cwd((1, 2))\n\"\"\"\n\ntext2 = text[:start] + new_func + text[end:]\npath.write_text(text2, encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480079,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 10163,
+            "completion_tokens": 5075,
+            "total_tokens": 15238,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 4165,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 6784
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.06541045
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765480170.330725
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I\u2019ll re-check the updated function to ensure it\u2019s clean, no duplicates, and the logic reads correctly.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '70,165p'\n```",
+      "timestamp": 1765480171.8085115,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgKYN3MjNnuPohNQaNQIZa5qeh1j",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I\u2019ll re-check the updated function to ensure it\u2019s clean, no duplicates, and the logic reads correctly.\n\n```bash\ncd /testbed && nl -ba pylint/__init__.py | sed -n '70,165p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480170,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11089,
+            "completion_tokens": 56,
+            "total_tokens": 11145,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 9856
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00466655
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n    70\tdef run_symilar(argv: Sequence[str] | None = None) -> NoReturn:\n    71\t    \"\"\"Run symilar.\n    72\t\n    73\t    argv can be a sequence of strings normally supplied as arguments on the command line\n    74\t    \"\"\"\n    75\t    from pylint.checkers.similar import Run as SimilarRun\n    76\t\n    77\t    SimilarRun(argv or sys.argv[1:])\n    78\t\n    79\t\n    80\tdef modify_sys_path() -> None:\n    81\t    \"\"\"Modify sys path for execution as Python module.\n    82\t\n    83\t    Strip out the current working directory from sys.path.\n    84\t    Having the working directory in `sys.path` means that `pylint` might\n    85\t    inadvertently import user code from modules having the same name as\n    86\t    stdlib or pylint's own modules.\n    87\t    CPython issue: https://bugs.python.org/issue33053\n    88\t\n    89\t    - Remove the first entry if it is the current working directory (or an alias for it).\n    90\t      When executed with ``-m``, this is usually ``\"\"``.\n    91\t    - Remove the working directory from the second and third entries\n    92\t      if PYTHONPATH includes a \":\" at the beginning or the end.\n    93\t      https://github.com/PyCQA/pylint/issues/3636\n    94\t      Don't remove it if PYTHONPATH contains the cwd or '.' as the entry will\n    95\t      only be added once.\n    96\t    - Don't remove the working directory from the rest. It will be included\n    97\t      if pylint is installed in an editable configuration (as the last item).\n    98\t      https://github.com/PyCQA/pylint/issues/4161\n    99\t    \"\"\"\n   100\t    env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n   101\t    cwd = os.getcwd()\n   102\t\n   103\t    def _is_cwd_path(entry: str) -> bool:\n   104\t        if entry in (\"\", \".\"):\n   105\t            return True\n   106\t        # Compare normalized absolute paths. We avoid os.path.samefile here\n   107\t        # since sys.path entries might not exist on disk (e.g. zipimport).\n   108\t        try:\n   109\t            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n   110\t        except OSError:\n   111\t            return False\n   112\t\n   113\t    def _pop_if_cwd(indices: tuple[int, ...]) -> None:\n   114\t        \"\"\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\"\"\"\n   115\t        for idx in indices:\n   116\t            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n   117\t                sys.path.pop(idx)\n   118\t                return\n   119\t\n   120\t    # Usual case is sys.path[0] (\"\" or cwd). If something prepends sys.path[0],\n   121\t    # try sys.path[1] as well to still remove the CWD entry without removing\n   122\t    # the prepended path.\n   123\t    _pop_if_cwd((0, 1))\n   124\t\n   125\t    if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n   126\t        # PYTHONPATH starting with \":\" inserts an empty (CWD) entry near the front.\n   127\t        _pop_if_cwd((0, 1))\n   128\t    elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n   129\t        # PYTHONPATH ending with \":\" inserts an empty (CWD) entry near the front.\n   130\t        _pop_if_cwd((1, 2))\n   131\t\n   132\t\n   133\tversion = __version__\n</output>",
+      "timestamp": 1765480172.060035
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to rerun the reported reproduction while suppressing pylint\u2019s large help output, so I can see the key sys.path assertions. I\u2019ll run the same `runpy.run_module` snippet but redirect stdout/stderr to in-memory buffers and then print just whether the inserted `\"something\"` stayed first and whether the CWD-like entry was removed from the front portion.\n\n```bash\ncd /testbed && python - <<'PY'\nimport io\nimport os\nimport sys\nimport runpy\nimport contextlib\n\nsys.path.insert(0, \"something\")\nbefore = list(sys.path)\n\nbuf_out, buf_err = io.StringIO(), io.StringIO()\nwith contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):\n    try:\n        runpy.run_module(\"pylint\", run_name=\"__main__\", alter_sys=True)\n    except SystemExit as e:\n        exit_code = e.code\n    else:\n        exit_code = None\n\nafter = list(sys.path)\n\ncwd = os.getcwd()\ndef is_cwd_like(p: str) -> bool:\n    if p in (\"\", \".\"):\n        return True\n    try:\n        return os.path.normcase(os.path.abspath(p)) == os.path.normcase(cwd)\n    except OSError:\n        return False\n\nprint(\"exit_code:\", exit_code)\nprint(\"before_head:\", before[:6])\nprint(\"after_head :\", after[:6])\nprint(\"something_is_first:\", bool(after) and after[0] == \"something\")\nprint(\"cwd_like_in_first3_after:\", [p for p in after[:3] if is_cwd_like(p)])\nPY\n```",
+      "timestamp": 1765480178.410465,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgKadd1PtzSi1yvkQGV01XyVa9JE",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to rerun the reported reproduction while suppressing pylint\u2019s large help output, so I can see the key sys.path assertions. I\u2019ll run the same `runpy.run_module` snippet but redirect stdout/stderr to in-memory buffers and then print just whether the inserted `\"something\"` stayed first and whether the CWD-like entry was removed from the front portion.\n\n```bash\ncd /testbed && python - <<'PY'\nimport io\nimport os\nimport sys\nimport runpy\nimport contextlib\n\nsys.path.insert(0, \"something\")\nbefore = list(sys.path)\n\nbuf_out, buf_err = io.StringIO(), io.StringIO()\nwith contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):\n    try:\n        runpy.run_module(\"pylint\", run_name=\"__main__\", alter_sys=True)\n    except SystemExit as e:\n        exit_code = e.code\n    else:\n        exit_code = None\n\nafter = list(sys.path)\n\ncwd = os.getcwd()\ndef is_cwd_like(p: str) -> bool:\n    if p in (\"\", \".\"):\n        return True\n    try:\n        return os.path.normcase(os.path.abspath(p)) == os.path.normcase(cwd)\n    except OSError:\n        return False\n\nprint(\"exit_code:\", exit_code)\nprint(\"before_head:\", before[:6])\nprint(\"after_head :\", after[:6])\nprint(\"something_is_first:\", bool(after) and after[0] == \"something\")\nprint(\"cwd_like_in_first3_after:\", [p for p in after[:3] if is_cwd_like(p)])\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480172,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 12038,
+            "completion_tokens": 418,
+            "total_tokens": 12456,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 71,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.022060499999999997
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nexit_code: 32\nbefore_head: ['something', '', '/opt/miniconda3/envs/testbed/lib/python39.zip', '/opt/miniconda3/envs/testbed/lib/python3.9', '/opt/miniconda3/envs/testbed/lib/python3.9/lib-dynload', '/opt/miniconda3/envs/testbed/lib/python3.9/site-packages']\nafter_head : ['something', '/opt/miniconda3/envs/testbed/lib/python39.zip', '/opt/miniconda3/envs/testbed/lib/python3.9', '/opt/miniconda3/envs/testbed/lib/python3.9/lib-dynload', '/opt/miniconda3/envs/testbed/lib/python3.9/site-packages', '/testbed']\nsomething_is_first: True\ncwd_like_in_first3_after: []\n</output>",
+      "timestamp": 1765480179.4378555
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Before submitting, I should sanity-check that `pylint` still imports and `modify_sys_path()` runs without exceptions in a normal import context (no huge output). Then I\u2019ll stage changes and show the diff for review in the final submission step.\n\n```bash\ncd /testbed && python -c \"import pylint; pylint.modify_sys_path(); print('ok')\" && git diff\n```",
+      "timestamp": 1765480186.2187939,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgKhZfxPO8vlTZbxfjAtVALhi7ZU",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Before submitting, I should sanity-check that `pylint` still imports and `modify_sys_path()` runs without exceptions in a normal import context (no huge output). Then I\u2019ll stage changes and show the diff for review in the final submission step.\n\n```bash\ncd /testbed && python -c \"import pylint; pylint.modify_sys_path(); print('ok')\" && git diff\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480179,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 12578,
+            "completion_tokens": 392,
+            "total_tokens": 12970,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 299,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 5760
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0171255
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nok\ndiff --git a/pylint/__init__.py b/pylint/__init__.py\nindex 9f3dd74e6..26ce49a22 100644\n--- a/pylint/__init__.py\n+++ b/pylint/__init__.py\n@@ -86,7 +86,8 @@ def modify_sys_path() -> None:\n     stdlib or pylint's own modules.\n     CPython issue: https://bugs.python.org/issue33053\n \n-    - Remove the first entry. This will always be either \"\" or the working directory\n+    - Remove the first entry if it is the current working directory (or an alias for it).\n+      When executed with ``-m``, this is usually ``\"\"``.\n     - Remove the working directory from the second and third entries\n       if PYTHONPATH includes a \":\" at the beginning or the end.\n       https://github.com/PyCQA/pylint/issues/3636\n@@ -96,13 +97,37 @@ def modify_sys_path() -> None:\n       if pylint is installed in an editable configuration (as the last item).\n       https://github.com/PyCQA/pylint/issues/4161\n     \"\"\"\n-    sys.path.pop(0)\n     env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n     cwd = os.getcwd()\n+\n+    def _is_cwd_path(entry: str) -> bool:\n+        if entry in (\"\", \".\"):\n+            return True\n+        # Compare normalized absolute paths. We avoid os.path.samefile here\n+        # since sys.path entries might not exist on disk (e.g. zipimport).\n+        try:\n+            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n+        except OSError:\n+            return False\n+\n+    def _pop_if_cwd(indices: tuple[int, ...]) -> None:\n+        \"\"\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\"\"\"\n+        for idx in indices:\n+            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n+                sys.path.pop(idx)\n+                return\n+\n+    # Usual case is sys.path[0] (\"\" or cwd). If something prepends sys.path[0],\n+    # try sys.path[1] as well to still remove the CWD entry without removing\n+    # the prepended path.\n+    _pop_if_cwd((0, 1))\n+\n     if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n-        sys.path.pop(0)\n+        # PYTHONPATH starting with \":\" inserts an empty (CWD) entry near the front.\n+        _pop_if_cwd((0, 1))\n     elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n-        sys.path.pop(1)\n+        # PYTHONPATH ending with \":\" inserts an empty (CWD) entry near the front.\n+        _pop_if_cwd((1, 2))\n \n \n version = __version__\n</output>",
+      "timestamp": 1765480219.767479
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The diff looks good and only touches the intended source file. Per instructions, I should now submit by staging all changes and outputting the cached diff.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+      "timestamp": 1765480221.600424,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgLLwyYqCORIPq2clZjOXyU3oQ09",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The diff looks good and only touches the intended source file. Per instructions, I should now submit by staging all changes and outputting the cached diff.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765480219,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 13356,
+            "completion_tokens": 65,
+            "total_tokens": 13421,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11008
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0069454
+      }
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/pylint/__init__.py b/pylint/__init__.py\nindex 9f3dd74e6..26ce49a22 100644\n--- a/pylint/__init__.py\n+++ b/pylint/__init__.py\n@@ -86,7 +86,8 @@ def modify_sys_path() -> None:\n     stdlib or pylint's own modules.\n     CPython issue: https://bugs.python.org/issue33053\n \n-    - Remove the first entry. This will always be either \"\" or the working directory\n+    - Remove the first entry if it is the current working directory (or an alias for it).\n+      When executed with ``-m``, this is usually ``\"\"``.\n     - Remove the working directory from the second and third entries\n       if PYTHONPATH includes a \":\" at the beginning or the end.\n       https://github.com/PyCQA/pylint/issues/3636\n@@ -96,13 +97,37 @@ def modify_sys_path() -> None:\n       if pylint is installed in an editable configuration (as the last item).\n       https://github.com/PyCQA/pylint/issues/4161\n     \"\"\"\n-    sys.path.pop(0)\n     env_pythonpath = os.environ.get(\"PYTHONPATH\", \"\")\n     cwd = os.getcwd()\n+\n+    def _is_cwd_path(entry: str) -> bool:\n+        if entry in (\"\", \".\"):\n+            return True\n+        # Compare normalized absolute paths. We avoid os.path.samefile here\n+        # since sys.path entries might not exist on disk (e.g. zipimport).\n+        try:\n+            return os.path.normcase(os.path.abspath(entry)) == os.path.normcase(cwd)\n+        except OSError:\n+            return False\n+\n+    def _pop_if_cwd(indices: tuple[int, ...]) -> None:\n+        \"\"\"Pop the first sys.path entry at one of `indices` if it is CWD-like.\"\"\"\n+        for idx in indices:\n+            if len(sys.path) > idx and _is_cwd_path(sys.path[idx]):\n+                sys.path.pop(idx)\n+                return\n+\n+    # Usual case is sys.path[0] (\"\" or cwd). If something prepends sys.path[0],\n+    # try sys.path[1] as well to still remove the CWD entry without removing\n+    # the prepended path.\n+    _pop_if_cwd((0, 1))\n+\n     if env_pythonpath.startswith(\":\") and env_pythonpath not in (f\":{cwd}\", \":.\"):\n-        sys.path.pop(0)\n+        # PYTHONPATH starting with \":\" inserts an empty (CWD) entry near the front.\n+        _pop_if_cwd((0, 1))\n     elif env_pythonpath.endswith(\":\") and env_pythonpath not in (f\"{cwd}:\", \".:\"):\n-        sys.path.pop(1)\n+        # PYTHONPATH ending with \":\" inserts an empty (CWD) entry near the front.\n+        _pop_if_cwd((1, 2))\n \n \n version = __version__\n",
+      "timestamp": 1765480223.9175367
+    }
+  ],
+  "trajectory_format": "mini-swe-agent-1",
+  "instance_id": "pylint-dev__pylint-7277"
+}

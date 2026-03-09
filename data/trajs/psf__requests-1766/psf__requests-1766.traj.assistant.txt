@@ -1,0 +1,191 @@
+THOUGHT: I need to locate where Digest authentication headers are generated in this codebase. First, I’ll inspect the repository structure to find relevant source files (likely HTTP/auth-related modules) before making any changes.
+
+```bash
+ls -la
+```
+
+THOUGHT: The PR talks about quoting the qop-options directive in Digest auth. In this repo (looks like Python Requests), digest auth logic should be in `requests/auth.py` or similar. I’ll search the source tree for where `qop`/Digest auth parsing or header building occurs so we can update quoting behavior in the right place.
+
+```bash
+grep -RIn --exclude-dir=.git --exclude='*.pyc' -E 'DigestAuth|digest-auth|qop-options|qop=' requests
+```
+
+THOUGHT: The grep result shows Digest auth header construction in `requests/auth.py`, specifically `qop=auth` without quotes. To confirm context and ensure we change the correct directive formatting, I’ll open the surrounding lines in that file.
+
+```bash
+nl -ba requests/auth.py | sed -n '1,220p'
+```
+
+THOUGHT: The Digest `Authorization` header currently emits `qop=auth` without quotes and also (more importantly) uses the server’s *qop-options* string (e.g. `auth,auth-int`) when computing the response hash. Per RFC2617, we should select a single qop token (we only support `auth` here), use that token in the noncebit/hash, and serialize it as a quoted string: `qop="auth"`. I’ll patch `requests/auth.py` accordingly.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: requests/auth.py
+@@
+     def build_digest_header(self, method, url):
+ 
+         realm = self.chal['realm']
+         nonce = self.chal['nonce']
+-        qop = self.chal.get('qop')
++        qop = self.chal.get('qop')
+         algorithm = self.chal.get('algorithm')
+         opaque = self.chal.get('opaque')
+@@
+         cnonce = (hashlib.sha1(s).hexdigest()[:16])
+-        noncebit = "%s:%s:%s:%s:%s" % (nonce, ncvalue, cnonce, qop, HA2)
++        qop_value = None
++        if qop:
++            qops = [x.strip() for x in qop.split(',')]
++            if 'auth' in qops:
++                qop_value = 'auth'
++            else:
++                # XXX handle auth-int.
++                return None
++
++        noncebit = "%s:%s:%s:%s:%s" % (nonce, ncvalue, cnonce, qop_value, HA2)
+         if _algorithm == 'MD5-SESS':
+             HA1 = hash_utf8('%s:%s:%s' % (HA1, nonce, cnonce))
+ 
+-        if qop is None:
++        if qop_value is None:
+             respdig = KD(HA1, "%s:%s" % (nonce, HA2))
+-        elif qop == 'auth' or 'auth' in qop.split(','):
++        elif qop_value == 'auth':
+             respdig = KD(HA1, noncebit)
+         else:
+             # XXX handle auth-int.
+             return None
+@@
+-        if qop:
+-            base += ', qop=auth, nc=%s, cnonce="%s"' % (ncvalue, cnonce)
++        if qop_value:
++            # Per RFC2617, qop is a quoted-string in the Authorization header.
++            base += ', qop="%s", nc=%s, cnonce="%s"' % (qop_value, ncvalue, cnonce)
+ 
+         return 'Digest %s' % (base)
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t have `apply_patch`, so I’ll update `requests/auth.py` using a small Python rewrite script. The fix must (1) select a single qop token (we support only `auth`), (2) compute the digest using that selected token rather than the raw server qop-options string, and (3) serialize `qop` in the Authorization header as a quoted string (`qop="auth"`), matching RFC2617/curl behavior. The script will do exact block replacements and fail if the expected patterns aren’t found.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("requests/auth.py")
+s = path.read_text(encoding="utf-8")
+
+old1 = """        cnonce = (hashlib.sha1(s).hexdigest()[:16])
+        noncebit = "%s:%s:%s:%s:%s" % (nonce, ncvalue, cnonce, qop, HA2)
+"""
+new1 = """        cnonce = (hashlib.sha1(s).hexdigest()[:16])
+        qop_value = None
+        if qop:
+            qops = [x.strip() for x in qop.split(',')]
+            if 'auth' in qops:
+                qop_value = 'auth'
+            else:
+                # XXX handle auth-int.
+                return None
+
+        noncebit = "%s:%s:%s:%s:%s" % (nonce, ncvalue, cnonce, qop_value, HA2)
+"""
+if old1 not in s:
+    raise SystemExit("Expected noncebit block not found; aborting.")
+s = s.replace(old1, new1, 1)
+
+old2 = "        if qop is None:\n"
+new2 = "        if qop_value is None:\n"
+if old2 not in s:
+    raise SystemExit("Expected 'if qop is None' not found; aborting.")
+s = s.replace(old2, new2, 1)
+
+old3 = "        elif qop == 'auth' or 'auth' in qop.split(','):\n"
+new3 = "        elif qop_value == 'auth':\n"
+if old3 not in s:
+    raise SystemExit("Expected qop auth conditional not found; aborting.")
+s = s.replace(old3, new3, 1)
+
+old4 = """        if qop:
+            base += ', qop=auth, nc=%s, cnonce="%s"' % (ncvalue, cnonce)
+"""
+new4 = """        if qop_value:
+            # Per RFC2617, qop is a quoted-string in the Authorization header.
+            base += ', qop="%s", nc=%s, cnonce="%s"' % (qop_value, ncvalue, cnonce)
+"""
+if old4 not in s:
+    raise SystemExit("Expected qop header assembly block not found; aborting.")
+s = s.replace(old4, new4, 1)
+
+path.write_text(s, encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now I should inspect the modified portion of `requests/auth.py` to ensure the changes are correct (selected qop token, correct digest input, and quoted qop in the header) and that indentation/syntax are valid.
+
+```bash
+nl -ba requests/auth.py | sed -n '105,175p'
+```
+
+THOUGHT: The current qop parsing assumes `parse_dict_header` returns an unquoted string like `auth,auth-int`. Some servers may send `qop="auth,auth-int"` and if any quotes survive parsing, our token match could fail. I’ll harden token parsing by stripping surrounding double quotes from each token while keeping behavior unchanged otherwise.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("requests/auth.py")
+s = path.read_text(encoding="utf-8")
+
+old = "            qops = [x.strip() for x in qop.split(',')]\n"
+new = "            qops = [x.strip().strip('\"') for x in qop.split(',')]\n"
+
+if old not in s:
+    raise SystemExit("Expected qops parsing line not found; aborting.")
+s = s.replace(old, new, 1)
+
+path.write_text(s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I should run a quick sanity check by importing requests and exercising `HTTPDigestAuth.build_digest_header` with a representative challenge to confirm the resulting Authorization header includes `qop="auth"` and doesn’t error. I’ll run a small Python snippet to set `chal` and call the method.
+
+```bash
+python - <<'PY'
+from requests.auth import HTTPDigestAuth
+
+a = HTTPDigestAuth("user", "pass")
+a.chal = {
+    "realm": "testrealm",
+    "nonce": "abcdef0123456789",
+    "qop": 'auth,auth-int',
+    "algorithm": "MD5",
+    "opaque": "xyz",
+}
+h = a.build_digest_header("GET", "http://example.com/path?x=1")
+print(h)
+assert ' qop="auth"' in h, h
+assert ' qop=auth' not in h, h
+PY
+```
+
+THOUGHT: To ensure the change doesn’t break existing behavior, I’ll run the repository’s existing test suite (`test_requests.py`). This validates the Digest auth header formatting change integrates cleanly with the rest of the code.
+
+```bash
+python -m pytest -q
+```
+
+THOUGHT: The test suite failures are unrelated to the Digest qop change (they’re all HTTP 503 from httpbin/network dependency). Now I’ll review the actual source diff to confirm only the intended Digest auth behavior changed and it matches the PR requirement (quoted qop and correct qop token selection).
+
+```bash
+git diff
+```
+
+THOUGHT: The diff looks correct and limited to Digest auth. Next, I’ll stage the changes and prepare the final submission diff as required by the workflow.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

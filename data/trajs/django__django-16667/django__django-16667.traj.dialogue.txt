@@ -1,0 +1,610 @@
+user: <pr_description>
+Consider the following PR description:
+SelectDateWidget can crash with OverflowError.
+Description
+	
+Given a relatively common view like this:
+from django import forms
+from django.forms import SelectDateWidget
+from django.http import HttpResponse
+class ReproForm(forms.Form):
+	 my_date = forms.DateField(widget=SelectDateWidget())
+def repro_view(request):
+	 form = ReproForm(request.GET) # for ease of reproducibility
+	 if form.is_valid():
+		 return HttpResponse("ok")
+	 else:
+		 return HttpResponse("not ok")
+# urls.py
+urlpatterns = [path('repro/', views.repro_view, name='repro')]
+A user can trigger a server crash, reproducible by running locally and visiting ​http://127.0.0.1:8000/repro/?my_date_day=1&my_date_month=1&my_date_year=1234567821345678, which results in
+[...] - ERROR - django.request: Internal Server Error: /repro/
+Traceback (most recent call last):
+[...]
+ File "[...]/site-packages/django/forms/widgets.py", line 1160, in value_from_datadict
+	date_value = datetime.date(int(y), int(m), int(d))
+OverflowError: signed integer is greater than maximum
+This can be triggered similarly for a post request.
+The issue happens as part of the validation logic run in form.is_valid, specifically, when calling the SelectDateWidget.value_from_datadict, where the user-controlled value is converted into a date without guarding against a possible OverflowError.
+Specifically, y, m and d are user controlled, and the code does this:
+ date_value = datetime.date(int(y), int(m), int(d)) 
+When large integers (larger than sys.maxsize) are supplied to date's constructor it will throw an OverflowError:
+>>> import datetime, sys
+>>> datetime.date(sys.maxsize+1, 3, 4)
+Traceback (most recent call last):
+ File "<stdin>", line 1, in <module>
+OverflowError: Python int too large to convert to C long
+
+</pr_description>
+
+<instructions>
+# Task Instructions
+
+## Overview
+You're a software engineer interacting continuously with a computer by submitting commands.
+You'll be helping implement necessary changes to meet requirements in the PR description.
+Your task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.
+
+IMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.
+
+For each response:
+1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish
+2. Provide exactly ONE bash command to execute
+
+## Important Boundaries
+- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)
+- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)
+
+## Recommended Workflow
+1. Analyze the codebase by finding and reading relevant files
+2. Create a script to reproduce the issue
+3. Edit the source code to resolve the issue
+4. Verify your fix works by running your script again
+5. Test edge cases to ensure your fix is robust
+
+## Command Execution Rules
+You are operating in an environment where
+1. You write a single command
+2. The system executes that command in a subshell
+3. You see the result
+4. You write your next command
+
+Each response should include:
+1. A **THOUGHT** section where you explain your reasoning and plan
+2. A single bash code block with your command
+
+Format your responses like this:
+
+<format_example>
+THOUGHT: Here I explain my reasoning process, analysis of the current situation,
+and what I'm trying to accomplish with the command below.
+
+```bash
+your_command_here
+```
+</format_example>
+
+Commands must be specified in a single bash code block:
+
+```bash
+your_command_here
+```
+
+**CRITICAL REQUIREMENTS:**
+- Your response SHOULD include a THOUGHT section explaining your reasoning
+- Your response MUST include EXACTLY ONE bash code block
+- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)
+- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL
+- Do NOT try to run multiple independent commands in separate blocks in one response
+- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.
+- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files
+
+Example of a CORRECT response:
+<example_response>
+THOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.
+
+```bash
+ls -la
+```
+</example_response>
+
+Example of an INCORRECT response:
+<example_response>
+THOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.
+
+```bash
+ls -la
+```
+
+Now I'll read the file:
+
+```bash
+cat file.txt
+```
+</example_response>
+
+If you need to run multiple commands, either:
+1. Combine them in one block using && or ||
+```bash
+command1 && command2 || echo "Error occurred"
+```
+
+2. Wait for the first command to complete, see its output, then issue the next command in your following response.
+
+## Environment Details
+- You have a full Linux shell environment
+- Always use non-interactive flags (-y, -f) for commands
+- Avoid interactive tools like vi, nano, or any that require user input
+- If a command isn't available, you can install it
+
+## Useful Command Examples
+
+### Create a new file:
+```bash
+cat <<'EOF' > newfile.py
+import numpy as np
+hello = "world"
+print(hello)
+EOF
+```
+
+### Edit files with sed:
+```bash
+# Replace all occurrences
+sed -i 's/old_string/new_string/g' filename.py
+
+# Replace only first occurrence
+sed -i 's/old_string/new_string/' filename.py
+
+# Replace first occurrence on line 1
+sed -i '1s/old_string/new_string/' filename.py
+
+# Replace all occurrences in lines 1-10
+sed -i '1,10s/old_string/new_string/g' filename.py
+```
+
+### View file content:
+```bash
+# View specific lines with numbers
+nl -ba filename.py | sed -n '10,20p'
+```
+
+### Any other command you want to run
+```bash
+anything
+```
+
+## Submission
+When you've completed your work (reading, editing, testing), and cannot make further progress
+issue exactly the following command:
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```
+
+This command will submit your work.
+You cannot continue working (reading, editing, testing) in any way on this task after submitting.
+</instructions>
+
+assistant: THOUGHT: I need to locate the implementation of `SelectDateWidget.value_from_datadict()` in this codebase (likely under `django/forms/widgets.py`) to understand where the `datetime.date(int(y), int(m), int(d))` call happens and how best to guard against `OverflowError`. First I’ll inspect the repository structure.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+user: <returncode>2</returncode>
+<output>
+ls: invalid option -- '�'
+Try 'ls --help' for more information.
+</output>
+
+assistant: THOUGHT: The previous `ls` command included a non-ASCII flag sequence, causing an invalid option error. I’ll rerun the directory listing with the standard `-la` flags to see the repository layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+user: <returncode>0</returncode>
+<output>
+total 192
+drwxrwxrwx   1 root root  4096 Oct 24  2024 .
+drwxr-xr-x   1 root root  4096 Dec 11 18:59 ..
+-rw-r--r--   1 root root   806 Oct 24  2024 .editorconfig
+-rw-r--r--   1 root root   148 Oct 24  2024 .eslintignore
+-rw-r--r--   1 root root  1407 Oct 24  2024 .eslintrc
+drwxrwxrwx   8 root root  4096 Oct 24  2024 .git
+-rw-r--r--   1 root root   369 Oct 24  2024 .git-blame-ignore-revs
+-rw-r--r--   1 root root   297 Oct 24  2024 .gitattributes
+drwxrwxrwx   3 root root  4096 Oct 24  2024 .github
+-rw-r--r--   1 root root   353 Oct 24  2024 .gitignore
+-rw-r--r--   1 root root   551 Oct 24  2024 .pre-commit-config.yaml
+-rw-r--r--   1 root root   385 Oct 24  2024 .readthedocs.yml
+drwxrwxrwx   2 root root  4096 Oct 24  2024 .tx
+-rw-r--r--   1 root root 41332 Oct 24  2024 AUTHORS
+-rw-r--r--   1 root root  1115 Oct 24  2024 CONTRIBUTING.rst
+drwxr-xr-x   2 root root  4096 Oct 24  2024 Django.egg-info
+-rw-r--r--   1 root root   369 Oct 24  2024 Gruntfile.js
+-rw-r--r--   1 root root   237 Oct 24  2024 INSTALL
+-rw-r--r--   1 root root  1552 Oct 24  2024 LICENSE
+-rw-r--r--   1 root root 14383 Oct 24  2024 LICENSE.python
+-rw-r--r--   1 root root   292 Oct 24  2024 MANIFEST.in
+-rw-r--r--   1 root root  2122 Oct 24  2024 README.rst
+drwxrwxrwx  18 root root  4096 Oct 24  2024 django
+drwxrwxrwx  13 root root  4096 Oct 24  2024 docs
+drwxrwxrwx   2 root root  4096 Oct 24  2024 extras
+drwxrwxrwx   4 root root  4096 Oct 24  2024 js_tests
+-rw-r--r--   1 root root   356 Oct 24  2024 package.json
+-rw-r--r--   1 root root   199 Oct 24  2024 pyproject.toml
+drwxrwxrwx   2 root root  4096 Oct 24  2024 scripts
+-rw-r--r--   1 root root  2191 Oct 24  2024 setup.cfg
+-rw-r--r--   1 root root  1633 Oct 24  2024 setup.py
+drwxrwxrwx 214 root root 12288 Oct 24  2024 tests
+-rw-r--r--   1 root root  1875 Oct 24  2024 tox.ini
+</output>
+
+assistant: THOUGHT: Next I need to find where `SelectDateWidget` and specifically its `value_from_datadict()` method is defined so I can adjust it to safely handle `OverflowError` from `datetime.date(...)`. I'll search the Django source tree for that class and method.
+
+```bash
+cd /testbed && rg -n "class SelectDateWidget|def value_from_datadict" django/forms/widgets.py django/forms -S
+```
+
+user: <returncode>127</returncode>
+<output>
+bash: line 1: rg: command not found
+</output>
+
+assistant: THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate the `SelectDateWidget` class and its `value_from_datadict()` implementation within the `django/forms` package.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class SelectDateWidget|def value_from_datadict" django/forms | head -n 50
+```
+
+user: <returncode>0</returncode>
+<output>
+django/forms/widgets.py:285:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:397:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:417:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:480:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:567:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:700:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:783:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:801:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:913:    def value_from_datadict(self, data, files, name):
+django/forms/widgets.py:1010:class SelectDateWidget(Widget):
+django/forms/widgets.py:1149:    def value_from_datadict(self, data, files, name):
+</output>
+
+assistant: THOUGHT: The class and method are in `django/forms/widgets.py` around lines ~1010 and ~1149. I’ll inspect that section to see the exact logic that constructs the date and where to catch/handle `OverflowError` (likely by returning the raw input so form validation can raise a normal `ValidationError` instead of crashing).
+
+```bash
+cd /testbed && nl -ba django/forms/widgets.py | sed -n '1000,1210p'
+```
+
+user: <returncode>0</returncode>
+<output>
+  1000	        date_format=None,
+  1001	        time_format=None,
+  1002	        date_attrs=None,
+  1003	        time_attrs=None,
+  1004	    ):
+  1005	        super().__init__(attrs, date_format, time_format, date_attrs, time_attrs)
+  1006	        for widget in self.widgets:
+  1007	            widget.input_type = "hidden"
+  1008	
+  1009	
+  1010	class SelectDateWidget(Widget):
+  1011	    """
+  1012	    A widget that splits date input into three <select> boxes.
+  1013	
+  1014	    This also serves as an example of a Widget that has more than one HTML
+  1015	    element and hence implements value_from_datadict.
+  1016	    """
+  1017	
+  1018	    none_value = ("", "---")
+  1019	    month_field = "%s_month"
+  1020	    day_field = "%s_day"
+  1021	    year_field = "%s_year"
+  1022	    template_name = "django/forms/widgets/select_date.html"
+  1023	    input_type = "select"
+  1024	    select_widget = Select
+  1025	    date_re = _lazy_re_compile(r"(\d{4}|0)-(\d\d?)-(\d\d?)$")
+  1026	    use_fieldset = True
+  1027	
+  1028	    def __init__(self, attrs=None, years=None, months=None, empty_label=None):
+  1029	        self.attrs = attrs or {}
+  1030	
+  1031	        # Optional list or tuple of years to use in the "year" select box.
+  1032	        if years:
+  1033	            self.years = years
+  1034	        else:
+  1035	            this_year = datetime.date.today().year
+  1036	            self.years = range(this_year, this_year + 10)
+  1037	
+  1038	        # Optional dict of months to use in the "month" select box.
+  1039	        if months:
+  1040	            self.months = months
+  1041	        else:
+  1042	            self.months = MONTHS
+  1043	
+  1044	        # Optional string, list, or tuple to use as empty_label.
+  1045	        if isinstance(empty_label, (list, tuple)):
+  1046	            if not len(empty_label) == 3:
+  1047	                raise ValueError("empty_label list/tuple must have 3 elements.")
+  1048	
+  1049	            self.year_none_value = ("", empty_label[0])
+  1050	            self.month_none_value = ("", empty_label[1])
+  1051	            self.day_none_value = ("", empty_label[2])
+  1052	        else:
+  1053	            if empty_label is not None:
+  1054	                self.none_value = ("", empty_label)
+  1055	
+  1056	            self.year_none_value = self.none_value
+  1057	            self.month_none_value = self.none_value
+  1058	            self.day_none_value = self.none_value
+  1059	
+  1060	    def get_context(self, name, value, attrs):
+  1061	        context = super().get_context(name, value, attrs)
+  1062	        date_context = {}
+  1063	        year_choices = [(i, str(i)) for i in self.years]
+  1064	        if not self.is_required:
+  1065	            year_choices.insert(0, self.year_none_value)
+  1066	        year_name = self.year_field % name
+  1067	        date_context["year"] = self.select_widget(
+  1068	            attrs, choices=year_choices
+  1069	        ).get_context(
+  1070	            name=year_name,
+  1071	            value=context["widget"]["value"]["year"],
+  1072	            attrs={**context["widget"]["attrs"], "id": "id_%s" % year_name},
+  1073	        )
+  1074	        month_choices = list(self.months.items())
+  1075	        if not self.is_required:
+  1076	            month_choices.insert(0, self.month_none_value)
+  1077	        month_name = self.month_field % name
+  1078	        date_context["month"] = self.select_widget(
+  1079	            attrs, choices=month_choices
+  1080	        ).get_context(
+  1081	            name=month_name,
+  1082	            value=context["widget"]["value"]["month"],
+  1083	            attrs={**context["widget"]["attrs"], "id": "id_%s" % month_name},
+  1084	        )
+  1085	        day_choices = [(i, i) for i in range(1, 32)]
+  1086	        if not self.is_required:
+  1087	            day_choices.insert(0, self.day_none_value)
+  1088	        day_name = self.day_field % name
+  1089	        date_context["day"] = self.select_widget(
+  1090	            attrs,
+  1091	            choices=day_choices,
+  1092	        ).get_context(
+  1093	            name=day_name,
+  1094	            value=context["widget"]["value"]["day"],
+  1095	            attrs={**context["widget"]["attrs"], "id": "id_%s" % day_name},
+  1096	        )
+  1097	        subwidgets = []
+  1098	        for field in self._parse_date_fmt():
+  1099	            subwidgets.append(date_context[field]["widget"])
+  1100	        context["widget"]["subwidgets"] = subwidgets
+  1101	        return context
+  1102	
+  1103	    def format_value(self, value):
+  1104	        """
+  1105	        Return a dict containing the year, month, and day of the current value.
+  1106	        Use dict instead of a datetime to allow invalid dates such as February
+  1107	        31 to display correctly.
+  1108	        """
+  1109	        year, month, day = None, None, None
+  1110	        if isinstance(value, (datetime.date, datetime.datetime)):
+  1111	            year, month, day = value.year, value.month, value.day
+  1112	        elif isinstance(value, str):
+  1113	            match = self.date_re.match(value)
+  1114	            if match:
+  1115	                # Convert any zeros in the date to empty strings to match the
+  1116	                # empty option value.
+  1117	                year, month, day = [int(val) or "" for val in match.groups()]
+  1118	            else:
+  1119	                input_format = get_format("DATE_INPUT_FORMATS")[0]
+  1120	                try:
+  1121	                    d = datetime.datetime.strptime(value, input_format)
+  1122	                except ValueError:
+  1123	                    pass
+  1124	                else:
+  1125	                    year, month, day = d.year, d.month, d.day
+  1126	        return {"year": year, "month": month, "day": day}
+  1127	
+  1128	    @staticmethod
+  1129	    def _parse_date_fmt():
+  1130	        fmt = get_format("DATE_FORMAT")
+  1131	        escaped = False
+  1132	        for char in fmt:
+  1133	            if escaped:
+  1134	                escaped = False
+  1135	            elif char == "\\":
+  1136	                escaped = True
+  1137	            elif char in "Yy":
+  1138	                yield "year"
+  1139	            elif char in "bEFMmNn":
+  1140	                yield "month"
+  1141	            elif char in "dj":
+  1142	                yield "day"
+  1143	
+  1144	    def id_for_label(self, id_):
+  1145	        for first_select in self._parse_date_fmt():
+  1146	            return "%s_%s" % (id_, first_select)
+  1147	        return "%s_month" % id_
+  1148	
+  1149	    def value_from_datadict(self, data, files, name):
+  1150	        y = data.get(self.year_field % name)
+  1151	        m = data.get(self.month_field % name)
+  1152	        d = data.get(self.day_field % name)
+  1153	        if y == m == d == "":
+  1154	            return None
+  1155	        if y is not None and m is not None and d is not None:
+  1156	            input_format = get_format("DATE_INPUT_FORMATS")[0]
+  1157	            input_format = formats.sanitize_strftime_format(input_format)
+  1158	            try:
+  1159	                date_value = datetime.date(int(y), int(m), int(d))
+  1160	            except ValueError:
+  1161	                # Return pseudo-ISO dates with zeros for any unselected values,
+  1162	                # e.g. '2017-0-23'.
+  1163	                return "%s-%s-%s" % (y or 0, m or 0, d or 0)
+  1164	            return date_value.strftime(input_format)
+  1165	        return data.get(name)
+  1166	
+  1167	    def value_omitted_from_data(self, data, files, name):
+  1168	        return not any(
+  1169	            ("{}_{}".format(name, interval) in data)
+  1170	            for interval in ("year", "month", "day")
+  1171	        )
+</output>
+
+assistant: THOUGHT: The crash happens because `datetime.date(int(y), int(m), int(d))` can raise `OverflowError` for extremely large user-supplied years, but the widget only catches `ValueError`. The fix is to also catch `OverflowError` and follow the existing behavior for invalid dates (return a pseudo-ISO string) so form validation fails normally instead of crashing the server.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/widgets.py")
+text = path.read_text(encoding="utf-8")
+
+old = """            try:
+                date_value = datetime.date(int(y), int(m), int(d))
+            except ValueError:
+                # Return pseudo-ISO dates with zeros for any unselected values,
+                # e.g. '2017-0-23'.
+                return "%s-%s-%s" % (y or 0, m or 0, d or 0)
+"""
+new = """            try:
+                date_value = datetime.date(int(y), int(m), int(d))
+            except (ValueError, OverflowError):
+                # Return pseudo-ISO dates with zeros for any unselected values,
+                # e.g. '2017-0-23'.
+                return "%s-%s-%s" % (y or 0, m or 0, d or 0)
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting to avoid unintended edits.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched SelectDateWidget.value_from_datadict() to handle OverflowError.")
+PY
+```
+
+user: <returncode>0</returncode>
+<output>
+Patched SelectDateWidget.value_from_datadict() to handle OverflowError.
+</output>
+
+assistant: THOUGHT: Now I should quickly verify the change is present and syntactically correct by showing the modified lines around the exception handling.
+
+```bash
+cd /testbed && nl -ba django/forms/widgets.py | sed -n '1150,1166p'
+```
+
+user: <returncode>0</returncode>
+<output>
+  1150	        y = data.get(self.year_field % name)
+  1151	        m = data.get(self.month_field % name)
+  1152	        d = data.get(self.day_field % name)
+  1153	        if y == m == d == "":
+  1154	            return None
+  1155	        if y is not None and m is not None and d is not None:
+  1156	            input_format = get_format("DATE_INPUT_FORMATS")[0]
+  1157	            input_format = formats.sanitize_strftime_format(input_format)
+  1158	            try:
+  1159	                date_value = datetime.date(int(y), int(m), int(d))
+  1160	            except (ValueError, OverflowError):
+  1161	                # Return pseudo-ISO dates with zeros for any unselected values,
+  1162	                # e.g. '2017-0-23'.
+  1163	                return "%s-%s-%s" % (y or 0, m or 0, d or 0)
+  1164	            return date_value.strftime(input_format)
+  1165	        return data.get(name)
+  1166	
+</output>
+
+assistant: THOUGHT: I should reproduce the prior crash path in a minimal script by calling `SelectDateWidget.value_from_datadict()` with an oversized year value and ensure it no longer raises `OverflowError` and instead returns the pseudo-ISO string. I’ll run a quick Python snippet against the modified code.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.forms.widgets import SelectDateWidget
+
+w = SelectDateWidget()
+data = {
+    "my_date_year": "1234567821345678",
+    "my_date_month": "1",
+    "my_date_day": "1",
+}
+print(w.value_from_datadict(data, {}, "my_date"))
+PY
+```
+
+user: <returncode>1</returncode>
+<output>
+Traceback (most recent call last):
+  File "<stdin>", line 9, in <module>
+  File "/testbed/django/forms/widgets.py", line 1156, in value_from_datadict
+    input_format = get_format("DATE_INPUT_FORMATS")[0]
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/testbed/django/utils/formats.py", line 112, in get_format
+    lang = get_language()
+           ^^^^^^^^^^^^^^
+  File "/testbed/django/utils/translation/__init__.py", line 210, in get_language
+    return _trans.get_language()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/testbed/django/utils/translation/__init__.py", line 65, in __getattr__
+    if settings.USE_I18N:
+       ^^^^^^^^^^^^^^^^^
+  File "/testbed/django/conf/__init__.py", line 84, in __getattr__
+    self._setup(name)
+  File "/testbed/django/conf/__init__.py", line 64, in _setup
+    raise ImproperlyConfigured(
+django.core.exceptions.ImproperlyConfigured: Requested setting USE_I18N, but settings are not configured. You must either define the environment variable DJANGO_SETTINGS_MODULE or call settings.configure() before accessing settings.
+</output>
+
+assistant: THOUGHT: The widget code calls `get_format()`, which requires Django settings to be configured. To reproduce the overflow path without running a full Django project, I’ll configure minimal settings in a small script, then call `value_from_datadict()` with an oversized year to confirm it no longer raises `OverflowError` and instead returns the fallback pseudo-ISO string.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        USE_I18N=False,
+        USE_TZ=False,
+        INSTALLED_APPS=[],
+    )
+
+from django.forms.widgets import SelectDateWidget
+
+w = SelectDateWidget()
+data = {
+    "my_date_year": "1234567821345678",
+    "my_date_month": "1",
+    "my_date_day": "1",
+}
+print(w.value_from_datadict(data, {}, "my_date"))
+PY
+```
+
+user: <returncode>0</returncode>
+<output>
+1234567821345678-1-1
+</output>
+
+assistant: THOUGHT: The fix is implemented by catching `OverflowError` alongside `ValueError` in `SelectDateWidget.value_from_datadict()`, preventing user-supplied oversized years from crashing the server. I’ll now stage and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+user: diff --git a/django/forms/widgets.py b/django/forms/widgets.py
+index 842b73e95c..f4bc74b7cd 100644
+--- a/django/forms/widgets.py
++++ b/django/forms/widgets.py
+@@ -1157,7 +1157,7 @@ class SelectDateWidget(Widget):
+             input_format = formats.sanitize_strftime_format(input_format)
+             try:
+                 date_value = datetime.date(int(y), int(m), int(d))
+-            except ValueError:
++            except (ValueError, OverflowError):
+                 # Return pseudo-ISO dates with zeros for any unselected values,
+                 # e.g. '2017-0-23'.
+                 return "%s-%s-%s" % (y or 0, m or 0, d or 0)

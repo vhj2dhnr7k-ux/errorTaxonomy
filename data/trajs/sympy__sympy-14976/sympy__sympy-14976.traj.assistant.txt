@@ -1,0 +1,113 @@
+THOUGHT: I first need to locate where SymPy’s `lambdify(..., modules='mpmath')` code generation happens, and specifically how `Rational` values are printed for the mpmath backend. I’ll search the source tree for the mpmath lambdify printer and any `_print_Rational` implementation to understand the current behavior before changing it.
+
+```bash
+cd /testbed && rg -n "MpmathPrinter|mpmath.*Printer|_print_Rational|modules=['\"]mpmath['\"]|lambdify.*mpmath" sympy
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate the mpmath lambdify/printer code and any rational-printing logic. This will point to the file(s) that need changes so rationals are wrapped/evaluated at full mpmath precision.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "MpmathPrinter|mpmath.*Printer|_print_Rational|modules=['\"]mpmath['\"]|lambdify.*mpmath" sympy
+```
+
+THOUGHT: The issue likely comes from the mpmath code printer (`MpmathPrinter`) not overriding how `Rational` is emitted, so it ends up as a Python `a/b` literal (float division) rather than an exact mpmath `mpf` expression. I’ll inspect `sympy/printing/pycode.py` where `MpmathPrinter` is defined to see how rationals are currently printed and where to patch.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '250,430p'
+```
+
+Need to inspect _print_Rational in PythonCodePrinter maybe inherited from StrPrinter? Let's grep. Use grep in file.
+THOUGHT: To fix rationals for the mpmath backend, I need to see how the base `PythonCodePrinter` prints `Rational` today. If it outputs `p/q` as a Python literal, that would explain the precision loss. I’ll search within `pycode.py` for `_print_Rational` (and related numeric printers) to understand what to override in `MpmathPrinter`.
+
+```bash
+cd /testbed && grep -n "def _print_Rational\|_print_Integer\|def _print_Number\|def _print_Float" -n sympy/printing/pycode.py
+```
+
+THOUGHT: Since `pycode.py` doesn’t define `_print_Rational`, the behavior is inherited from a base printer class. I need to inspect the `PythonCodePrinter` definition and its inheritance to find where `_print_Rational` is implemented, so I can either adjust it generally or override it specifically in `MpmathPrinter`.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '1,250p'
+```
+
+THOUGHT: `MpmathPrinter` inherits `PythonCodePrinter`, which inherits `CodePrinter`. Since neither `PythonCodePrinter` nor `MpmathPrinter` defines `_print_Rational`, rationals must be handled in a parent class (likely `CodePrinter` or its base `Printer`). I need to find that implementation to understand why it emits `232/3` and then decide the most appropriate override for the mpmath backend (probably printing `mpmath.mpf(p)/q` or `mpmath.mpf(p)/mpmath.mpf(q)`).
+
+```bash
+cd /testbed && grep -RIn --exclude-dir=.git -E "class CodePrinter|def _print_Rational|_print_Rational\(" sympy/printing
+```
+
+THOUGHT: I’ve confirmed `_print_Rational` isn’t implemented in `pycode.py`, so it must be inherited from `StrPrinter` via `CodePrinter`, likely emitting `p/q` as plain Python division. For the mpmath backend this becomes a double-precision float and loses accuracy. Next I’ll inspect `CodePrinter` (and inherited rational printing) to decide how best to override it in `MpmathPrinter` without impacting other printers.
+
+```bash
+cd /testbed && nl -ba sympy/printing/codeprinter.py | sed -n '1,220p'
+```
+
+THOUGHT: The rational printing that leads to `232/3` is likely inherited from `StrPrinter._print_Rational`, which emits plain Python `p/q`. For the mpmath backend we need to override this so rationals become mpmath mpf operations (e.g., `mpmath.mpf(232)/3`) and therefore respect `mpmath.mp.dps` during `nsolve`. I’ll inspect the existing `_print_Rational` implementation in `sympy/printing/str.py` to mirror its sign/precedence handling when adding an override in `MpmathPrinter`.
+
+```bash
+cd /testbed && nl -ba sympy/printing/str.py | sed -n '560,640p'
+```
+
+THOUGHT: The mpmath lambdify printer (`MpmathPrinter`) inherits `_print_Rational` from `StrPrinter`, which outputs plain `p/q`. In generated Python code that becomes a native float division before mpmath sees it, losing precision. The right fix is to override `_print_Rational` in `MpmathPrinter` so rationals are constructed using `mpmath.mpf(p)/q` (or similar), ensuring full-precision division under the current `mpmath.mp.dps`. I’ll patch `sympy/printing/pycode.py` to add this method just before `_print_uppergamma`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/printing/pycode.py")
+s = path.read_text(encoding="utf-8")
+
+needle = "\n\n\n    def _print_uppergamma"
+if needle not in s:
+    # fallback if spacing differs
+    needle = "\n\n    def _print_uppergamma"
+    if needle not in s:
+        raise SystemExit("Could not find insertion point before _print_uppergamma")
+
+insert = """\n\n    def _print_Rational(self, e):\n        # Ensure rationals are evaluated at mpmath precision (avoid Python float division).\n        if e.q == 1:\n            return str(e.p)\n        return '{mpf}({p})/{q}'.format(\n            mpf=self._module_format('mpmath.mpf'), p=e.p, q=e.q)\n"""
+
+# Only insert if not already present
+if "def _print_Rational(self, e):" not in s[s.find("class MpmathPrinter"):s.find("class NumPyPrinter")]:
+    s = s.replace(needle, insert + needle)
+    path.write_text(s, encoding="utf-8")
+else:
+    print("MpmathPrinter already has _print_Rational; no change made.")
+PY
+```
+
+THOUGHT: Now that `_print_Rational` is added, I need to verify the change is in the right place and syntactically correct. I’ll display the relevant section of `pycode.py` around the `MpmathPrinter` class to confirm the new method is present and properly indented.
+
+```bash
+cd /testbed && nl -ba sympy/printing/pycode.py | sed -n '300,380p'
+```
+
+THOUGHT: With the override in place, I should reproduce the original failure mode: inspect the lambdified function source to confirm rationals are wrapped with `mpmath.mpf`, and then run `nsolve` at 64-bit precision to see whether the evaluated result for `rf(18, x0)` matches `77 + 1/3` to the requested precision (i.e., no loss from premature float division).
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+from sympy import Eq, S, Float, nsolve
+from sympy.functions.combinatorial.factorials import rf
+from sympy.utilities.lambdify import lambdify
+from sympy.abc import x
+
+eqn = Eq(rf(18, x), 77 + S(1)/3)
+f = lambdify(x, eqn.lhs - eqn.rhs, 'mpmath')
+print(inspect.getsource(f))
+
+x0 = nsolve(eqn, Float('1.5', 64), prec=64)
+print("x0:", x0)
+print("rf(18, x0).evalf(64):", rf(18, x0).evalf(64))
+PY
+```
+
+THOUGHT: The fix appears to work in the reproduction: the generated function now uses `mpf(-232)/3`, and `nsolve(..., prec=64)` yields the correct 64-digit result. Next I should review the actual source diff to ensure only the intended change was made and it’s clean/minimal before submitting.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is minimal and targets only `MpmathPrinter`. Before submitting, I’ll quickly ensure this doesn’t introduce style issues (extra blank lines are okay) and that the change is staged properly. I’m ready to submit the patch.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,190 @@
+THOUGHT: I need to locate the Matplotlib source in this workspace and find the implementation of `SpanSelector` to understand where interactive mode might be modifying axis limits (likely via `set_xdata`/`set_ydata` on artists that triggers autoscaling). First I’ll inspect the repository structure.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command appears to have included a non-ASCII flag due to a character encoding issue, causing an invalid option. I’ll rerun the directory listing using the standard ASCII `-la` flags to inspect the repo structure.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I’ll locate the `SpanSelector` implementation in the source tree (likely under `lib/matplotlib/widgets.py`) so I can identify where interactive mode might be changing artist data in a way that triggers autoscaling and expands limits to include 0.
+
+```bash
+cd /testbed && rg -n "class\s+SpanSelector\b|SpanSelector\(" -S lib/matplotlib
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to find where `SpanSelector` is defined/used inside Matplotlib’s source under `lib/matplotlib`, then inspect that file next.
+
+```bash
+cd /testbed && grep -RIn --line-number --binary-files=without-match "class[[:space:]]\+SpanSelector\|SpanSelector(" lib/matplotlib | head -n 50
+```
+
+THOUGHT: Now that I’ve found `SpanSelector` in `lib/matplotlib/widgets.py`, I need to inspect its implementation—especially the interactive path—to see where it may be setting artist data to include 0 and triggering autoscaling (thus expanding axis limits). I’ll print the relevant section around the class definition.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/widgets.py | sed -n '1900,2200p'
+```
+
+THOUGHT: The bug likely comes from the interactive “edge handles” being added as Line2D artists with initial data at 0, which then updates the Axes data limits (autoscaling expands xlim to include 0). To confirm, I need to inspect the `ToolLineHandles` implementation and the `SpanSelector.extents` setter logic. I’ll search within `widgets.py` for `ToolLineHandles` and show that section.
+
+```bash
+cd /testbed && python - <<'PY'
+import itertools, re
+from pathlib import Path
+p = Path("lib/matplotlib/widgets.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+# Find ToolLineHandles definition and print a focused window.
+for i,l in enumerate(lines, start=1):
+    if re.search(r"\bclass\s+ToolLineHandles\b", l):
+        start=max(1,i-40); end=i+220
+        for j in range(start,end+1):
+            print(f"{j:6d} {lines[j-1]}")
+        break
+PY
+```
+
+THOUGHT: To fix the autoscaling issue cleanly, I need to know whether `Axes.axvline/axhline` support `scalex`/`scaley` (or similar) flags to prevent updating view limits when creating the handle lines. I’ll inspect the function signatures from the local Matplotlib source/runtime.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+import matplotlib
+from matplotlib.axes import Axes
+print("matplotlib:", matplotlib.__version__)
+print("axvline:", inspect.signature(Axes.axvline))
+print("axhline:", inspect.signature(Axes.axhline))
+PY
+```
+
+THOUGHT: The x-limits expand to include 0 because `SpanSelector(interactive=True)` creates edge-handle lines at initial positions `(0, 0)` using `ax.axvline/ax.axhline`, which updates the Axes data limits (autoscaling). The fix is to create these handle artists in a way that does *not* update data limits. A robust approach is to build `Line2D` handles and add them via `ax.add_artist` (not `add_line/axvline`), with appropriate blended transforms and clipping. I’ll patch `ToolLineHandles` (and similarly `ToolHandles`, to keep behavior consistent across widgets) in `lib/matplotlib/widgets.py`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/widgets.py")
+text = path.read_text(encoding="utf-8")
+
+old_toolline = """        line_fun = ax.axvline if self.direction == 'horizontal' else ax.axhline
+        self._line_props = line_props
+
+        self.artists = [line_fun(p, **line_props) for p in positions]
+"""
+
+new_toolline = """        # Tool handles must not affect the Axes data limits (and thus autoscale),
+        # so we create the artists manually and add them via add_artist rather
+        # than using axvline/axhline (which update data limits).
+        line_props.setdefault('label', '_nolegend_')
+        self._line_props = line_props
+
+        if self.direction == 'horizontal':
+            trans = ax.get_xaxis_transform()
+            def _xy(p):
+                return [p, p], [0, 1]
+        else:
+            trans = ax.get_yaxis_transform()
+            def _xy(p):
+                return [0, 1], [p, p]
+
+        self.artists = []
+        for p in positions:
+            x, y = _xy(p)
+            line = Line2D(x, y, transform=trans, **line_props)
+            line.set_clip_path(ax.patch)
+            ax.add_artist(line)
+            self.artists.append(line)
+"""
+
+if old_toolline not in text:
+    raise SystemExit("Expected ToolLineHandles block not found; aborting edit.")
+text = text.replace(old_toolline, new_toolline)
+
+old_toolhandles = """        self._markers = Line2D(x, y, animated=useblit, **props)
+        self.ax.add_line(self._markers)
+        self.artist = self._markers
+"""
+new_toolhandles = """        # Tool handles must not affect the Axes data limits (and thus autoscale),
+        # so add them as generic artists rather than as data lines.
+        self._markers = Line2D(x, y, transform=ax.transData, animated=useblit, **props)
+        self._markers.set_clip_path(ax.patch)
+        self.ax.add_artist(self._markers)
+        self.artist = self._markers
+"""
+
+if old_toolhandles not in text:
+    raise SystemExit("Expected ToolHandles block not found; aborting edit.")
+text = text.replace(old_toolhandles, new_toolhandles)
+
+path.write_text(text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to verify the fix by reproducing the reported behavior non-interactively: create an Axes with data from 10 to 20, create an interactive SpanSelector, and check that xlim does not expand to include 0 immediately after construction/draw. I’ll write and run a small script that uses the Agg backend and forces a draw.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+from matplotlib import pyplot as plt
+from matplotlib.widgets import SpanSelector
+
+fig, ax = plt.subplots()
+ax.plot([10, 20], [10, 20])
+before = ax.get_xlim()
+ss = SpanSelector(ax, print, "horizontal", interactive=True)
+# Force artist creation/draw
+fig.canvas.draw()
+after = ax.get_xlim()
+print("before:", before)
+print("after: ", after)
+print("contains 0?", after[0] <= 0 <= after[1])
+PY
+```
+
+THOUGHT: The immediate xlim regression is fixed. I should also ensure I didn’t break `ToolLineHandles.set_data` logic (it uses set_xdata/set_ydata, which should work with our transform-based lines), and that creating handles doesn’t throw or change limits for vertical direction. I’ll run a quick sanity check for vertical span selector and for calling `extents` updates.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+from matplotlib import pyplot as plt
+from matplotlib.widgets import SpanSelector
+
+def check(direction):
+    fig, ax = plt.subplots()
+    ax.plot([10, 20], [10, 20])
+    lim_before = ax.get_xlim(), ax.get_ylim()
+    ss = SpanSelector(ax, lambda *a: None, direction, interactive=True)
+    fig.canvas.draw()
+    # simulate setting extents (this updates handles)
+    ss.extents = (12, 18)
+    fig.canvas.draw()
+    lim_after = ax.get_xlim(), ax.get_ylim()
+    print(direction, "before", lim_before, "after", lim_after)
+
+check("horizontal")
+check("vertical")
+PY
+```
+
+THOUGHT: I’ve implemented the fix and validated the regression scenario. Next I’ll quickly ensure the modified source still compiles cleanly by running `compileall` over the updated file.
+
+```bash
+cd /testbed && python -m compileall -q lib/matplotlib/widgets.py
+```
+
+THOUGHT: With the fix verified, I’ll review the diff to ensure only non-test files were changed and the patch is minimal and consistent. Then I’ll stage and present the diff for submission.
+
+```bash
+cd /testbed && git diff -- lib/matplotlib/widgets.py
+```
+
+THOUGHT: The diff looks good and only touches `widgets.py`. Now I will stage all changes and output the final cached diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

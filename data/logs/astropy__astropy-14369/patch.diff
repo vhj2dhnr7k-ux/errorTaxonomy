@@ -1,0 +1,126 @@
+diff --git a/astropy/units/format/cds.py b/astropy/units/format/cds.py
+index 307e987ed6..5e671dff54 100644
+--- a/astropy/units/format/cds.py
++++ b/astropy/units/format/cds.py
+@@ -287,6 +287,78 @@ class CDS(Base):
+ 
+         return cls._units[unit]
+ 
++
++    @staticmethod
++    def _rewrite_multidivision(s):
++        """
++        Rewrite CDS unit strings containing chained '/' at the same nesting level.
++
++        The CDS SAC unit strings do not allow whitespace and use '.' for products
++        and '/' for division. Chained division is intended to be evaluated
++        left-to-right, i.e. ``a/b/c`` means ``(a/b)/c`` which is equivalent to
++        ``a/(b.c)``.
++
++        Historically, the CDS parser grammar treated chained division as
++        right-associative (``a/(b/c)``), which leads to incorrect results.
++        To preserve backwards compatibility of the grammar and its generated
++        parse tables, we rewrite strings with multiple top-level divisions into
++        an explicitly parenthesized form before parsing.
++
++        This only rewrites divisions at the outermost level (not within
++        parentheses or square brackets).
++        """
++
++        def find_first_top_level_division(expr):
++            paren = 0
++            brack = 0
++            for i, ch in enumerate(expr):
++                if ch == "(":
++                    paren += 1
++                elif ch == ")":
++                    paren -= 1
++                elif ch == "[":
++                    brack += 1
++                elif ch == "]":
++                    brack -= 1
++                elif ch == "/" and paren == 0 and brack == 0:
++                    return i
++            return None
++
++        first = find_first_top_level_division(s)
++        if first is None:
++            return s
++
++        # Only rewrite if there is at least one *additional* top-level division
++        # after the first.
++        rem = s[first + 1 :]
++
++        paren = 0
++        brack = 0
++        has_more = False
++        out = []
++        for ch in rem:
++            if ch == "(":
++                paren += 1
++            elif ch == ")":
++                paren -= 1
++            elif ch == "[":
++                brack += 1
++            elif ch == "]":
++                brack -= 1
++
++            if ch == "/" and paren == 0 and brack == 0:
++                has_more = True
++                out.append(".")
++            else:
++                out.append(ch)
++
++        if not has_more:
++            return s
++
++        rem2 = "".join(out)
++        return f"{s[:first]}/({rem2})"
++
++
+     @classmethod
+     def parse(cls, s, debug=False):
+         if " " in s:
+@@ -295,6 +367,8 @@ class CDS(Base):
+         if not isinstance(s, str):
+             s = s.decode("ascii")
+ 
++        s = cls._rewrite_multidivision(s)
++
+         # This is a short circuit for the case where the string
+         # is just a single unit name
+         try:
+diff --git a/pyproject.toml b/pyproject.toml
+index 5b691556b8..f24abc3b05 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,5 +1,5 @@
+ [build-system]
+-requires = ["setuptools",
++requires = ["setuptools==68.0.0",
+             "setuptools_scm>=6.2",
+             "wheel",
+             "cython==0.29.30",
+diff --git a/tab.txt b/tab.txt
+new file mode 100644
+index 0000000000..5f0b77fb5e
+--- /dev/null
++++ b/tab.txt
+@@ -0,0 +1,17 @@
++Title:
++Authors:
++Table:
++================================================================================
++Byte-by-byte Description of file: tab.txt
++--------------------------------------------------------------------------------
++   Bytes Format Units              Label      Explanations
++--------------------------------------------------------------------------------
++   1- 10 A10    ---                ID         ID
++  12- 21 F10.5  10+3J/m/s/kpc2     SBCONT     Cont surface brightness
++  23- 32 F10.5  10-7J/s/kpc2       SBLINE     Line surface brightness
++--------------------------------------------------------------------------------
++ID0001     70.99200   38.51040      
++ID0001     13.05120   28.19240      
++ID0001     3.83610    10.98370      
++ID0001     1.99101    6.78822       
++ID0001     1.31142    5.01932      

@@ -1,0 +1,606 @@
+THOUGHT: I need to inspect the repository structure to find where the linkcheck builder lives and how it currently handles “local/internal” links. I’ll start by listing the contents of the working directory.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: My previous `ls` command accidentally contained a non-ASCII flag, causing an “invalid option” error. I’ll rerun the directory listing with the correct `-la` flags to inspect the repo structure.
+
+```bash
+ls -la
+```
+
+THOUGHT: The feature request is about the `linkcheck` builder not validating internal (local) references. In Sphinx, the linkcheck logic is implemented in the linkcheck builder module, so I’ll locate and open the relevant source file(s) by searching for the builder class and its handling of “local”/internal URIs.
+
+```bash
+grep -RIn --line-number "class .*LinkCheck\|buildername = 'linkcheck'\|linkcheck" sphinx/builders | head -n 50
+```
+
+THOUGHT: The behavior is in `sphinx/builders/linkcheck.py`. I need to inspect how it classifies links as “local” vs external and why local targets like `doesntexist` aren’t checked. I’ll view the relevant portions of the file first.
+
+```bash
+nl -ba sphinx/builders/linkcheck.py | sed -n '1,260p'
+```
+
+THOUGHT: I’ve found the key behavior: in `check()`, any URI not starting with `http(s)` is immediately classified as `local` and never validated. Next I need to inspect how `process_result()` treats `local` results (printed but not failing?) and where URIs are collected, so I can implement a real existence check for local targets (likely relative files in the built output) and ensure broken ones are reported similarly to external broken links.
+
+```bash
+nl -ba sphinx/builders/linkcheck.py | sed -n '240,430p'
+```
+
+THOUGHT: To implement robust local-link checking without introducing thread-safety issues, I need to see what `env.doc2path()` returns (absolute vs relative) so I can pass a safe per-document base directory into the linkcheck worker threads for resolving relative local URIs.
+
+```bash
+python -c "import inspect, sphinx.environment; import sphinx.environment as e; import sphinx.environment; import sphinx; from sphinx.environment import BuildEnvironment; import textwrap; import sphinx.environment as env; import inspect; import sphinx.environment; import re; import sys; import sphinx; import sphinx.environment; import inspect; print(inspect.getsource(BuildEnvironment.doc2path))"
+```
+THOUGHT: I need to verify the behavior of `BuildEnvironment.doc2path()` (absolute vs relative) so I can safely resolve local link targets relative to each document without accessing the environment from worker threads. I’ll print the source of `doc2path()` from the installed codebase.
+
+```bash
+python -c "import inspect; from sphinx.environment import BuildEnvironment; print(inspect.getsource(BuildEnvironment.doc2path))"
+```
+
+THOUGHT: I need to confirm what `BuildEnvironment.doc2path()` returns (especially whether it’s absolute) so I can resolve local link targets correctly. This will inform how to pass a stable filesystem base path into the worker threads without accessing `self.env` from those threads.
+
+```bash
+python -c "import inspect; from sphinx.environment import BuildEnvironment; print(inspect.getsource(BuildEnvironment.doc2path))"
+```
+
+THOUGHT: Importing Sphinx modules directly from the source tree triggered a circular import, so instead I’ll inspect `BuildEnvironment.doc2path()` by reading it from the repository files using grep to locate the definition.
+
+```bash
+grep -RIn --line-number "def doc2path" sphinx/environment | head -n 20
+```
+
+THOUGHT: Now that I’ve located `doc2path()` in `sphinx/environment/__init__.py`, I’ll view the surrounding lines to understand exactly what it returns and what “base” does.
+
+```bash
+nl -ba sphinx/environment/__init__.py | sed -n '300,360p'
+```
+
+THOUGHT: `linkcheck` currently classifies any non-http(s) URI as `local` and skips validation. To satisfy the request while keeping backward compatibility, I’ll add an opt-in config value (default False) to enable checking local links. When enabled, the worker thread will resolve relative local URIs against the current document’s directory and then (a) consider it valid if it points to an existing document in `env.found_docs` (including `.html` → docname mapping), or (b) consider it valid if it points to an existing file under the source directory (with support for source suffixes like `.rst`). Otherwise it will be reported as `broken` and will cause a non-zero statuscode. I also need to pass the document directory into the worker threads because relative local links are context-dependent.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sphinx/builders/linkcheck.py
+@@
+ import socket
+ import threading
+ from html.parser import HTMLParser
+ from os import path
+-from typing import Any, Dict, List, Set, Tuple
++from typing import Any, Dict, List, Set, Tuple
+ from urllib.parse import unquote, urlparse
+ 
+ from docutils import nodes
+ from docutils.nodes import Node
+ from requests.exceptions import HTTPError
+@@
+ class CheckExternalLinksBuilder(Builder):
+@@
+     def init(self) -> None:
+         self.to_ignore = [re.compile(x) for x in self.app.config.linkcheck_ignore]
+         self.anchors_ignore = [re.compile(x)
+                                for x in self.app.config.linkcheck_anchors_ignore]
+@@
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self._has_broken_links = False
++
++        # Pre-calculate information used by local-link checks (threads must not
++        # access env as it can be mutated during the build).
++        self._found_docs = set(self.env.found_docs)
++
++        suffixes = self.app.config.source_suffix
++        if isinstance(suffixes, str):
++            self._source_suffixes = [suffixes]
++        elif isinstance(suffixes, dict):
++            self._source_suffixes = list(suffixes.keys())
++        else:
++            self._source_suffixes = list(suffixes)
+ 
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+@@
+             self.workers.append(thread)
+ 
++    def _check_local_link(self, uri: str, docdir: str) -> Tuple[str, str, int]:
++        """Check a local (non-HTTP) URI.
++
++        This is intentionally conservative: it checks that the target points to
++        an existing source file or an existing document name in the project. It
++        does not attempt to validate anchors in generated output.
++        """
++        parsed = urlparse(uri)
++
++        # Unknown schemes (for example: javascript:) are not checked here.
++        if parsed.scheme not in ('', 'file'):
++            return 'local', '', 0
++
++        target = unquote(parsed.path or '')
++        if not target:
++            return 'local', '', 0
++
++        if parsed.scheme == 'file':
++            # file:///path/to/file  -> absolute filesystem path
++            target_path = path.normpath(target)
++            if path.exists(target_path):
++                return 'working', '', 0
++            else:
++                return 'broken', __("Local file not found: %s") % target, 0
++
++        # Resolve relative links against the directory of the current document
++        # in the source tree.
++        if target.startswith(('/', path.sep)):
++            rel_target = target.lstrip('/').lstrip(path.sep)
++        else:
++            rel_target = path.join(docdir, target)
++        rel_target = path.normpath(rel_target)
++
++        # Normalize to docname style (POSIX separators) for found_docs lookup.
++        doc_candidate = rel_target.replace(path.sep, '/')
++        if doc_candidate.startswith('./'):
++            doc_candidate = doc_candidate[2:]
++
++        if doc_candidate.endswith('.html'):
++            doc_candidate = doc_candidate[:-5]
++        elif doc_candidate.endswith('.htm'):
++            doc_candidate = doc_candidate[:-4]
++
++        if doc_candidate in self._found_docs or (doc_candidate + '/index') in self._found_docs:
++            return 'working', '', 0
++
++        # Check for referenced source/static files.
++        abs_target = path.normpath(path.join(self.app.srcdir, rel_target))
++        srcdir = path.normpath(self.app.srcdir)
++        if not (abs_target == srcdir or abs_target.startswith(srcdir + path.sep)):
++            return 'broken', __("Local file points outside source directory: %s") % rel_target, 0
++
++        if path.exists(abs_target):
++            return 'working', '', 0
++
++        root, ext = path.splitext(abs_target)
++        if not ext:
++            for suffix in self._source_suffixes:
++                if path.exists(root + suffix):
++                    return 'working', '', 0
++
++            # directory-style links -> .../index(.suffix)
++            for suffix in self._source_suffixes:
++                if path.exists(path.join(abs_target, 'index' + suffix)):
++                    return 'working', '', 0
++
++        return 'broken', __("Local file not found: %s") % rel_target, 0
++
+     def check_thread(self) -> None:
+         kwargs = {
+             'allow_redirects': True,
+         }  # type: Dict
+@@
+         def check() -> Tuple[str, str, int]:
+             # check for various conditions without bothering the network
+             if len(uri) == 0 or uri.startswith(('#', 'mailto:', 'ftp:')):
+                 return 'unchecked', '', 0
+             elif not uri.startswith(('http:', 'https:')):
+-                return 'local', '', 0
++                if self.app.config.linkcheck_check_local:
++                    return self._check_local_link(uri, docdir)
++                else:
++                    return 'local', '', 0
+             elif uri in self.good:
+                 return 'working', 'old', 0
+             elif uri in self.broken:
+                 return 'broken', self.broken[uri], 0
+@@
+ 
+         while True:
+-            uri, docname, lineno = self.wqueue.get()
++            uri, docname, lineno, docdir = self.wqueue.get()
+             if uri is None:
+                 break
+             status, info, code = check()
+             self.rqueue.put((uri, docname, lineno, status, info, code))
+@@
+         elif status == 'broken':
++            self._has_broken_links = True
+             if self.app.quiet or self.app.warningiserror:
+                 logger.warning(__('broken link: %s (%s)'), uri, info,
+                                location=(filename, lineno))
+             else:
+                 logger.info(red('broken    ') + uri + red(' - ' + info))
+@@
+             self.process_result(self.rqueue.get())
+             done += 1
+ 
+-        if self.broken:
++        if self.broken or self._has_broken_links:
+             self.app.statuscode = 1
+ 
+@@
+     def finish(self) -> None:
+         for worker in self.workers:
+-            self.wqueue.put((None, None, None), False)
++            self.wqueue.put((None, None, None, None), False)
+@@
+ def setup(app: Sphinx) -> Dict[str, Any]:
+     app.add_builder(CheckExternalLinksBuilder)
+@@
+     app.add_config_value('linkcheck_workers', 5, None)
+     app.add_config_value('linkcheck_anchors', True, None)
++    app.add_config_value('linkcheck_check_local', False, None)
+     # Anchors starting with ! are ignored since they are
+     # commonly used for dynamic pages
+     app.add_config_value('linkcheck_anchors_ignore', ["^!"], None)
+*** End Patch
+PATCH
+```
+
+THOUGHT: `linkcheck` currently marks any non-http(s) URI as `local` and never validates it. To implement internal/local checking, I’ll update the builder to (1) pass each document’s directory into the worker queue so relative local links can be resolved, (2) add a local-link resolver that checks for existing docs/files under `srcdir`, and (3) treat missing local targets as `broken` so `make linkcheck` fails when internal links are invalid. I’ll implement this by editing `sphinx/builders/linkcheck.py` programmatically with a Python one-off patcher (no `apply_patch` available).
+
+```bash
+python - <<'PY'
+from __future__ import annotations
+import re
+from pathlib import Path
+
+fname = Path("sphinx/builders/linkcheck.py")
+data = fname.read_text(encoding="utf-8")
+
+# 1) Add local-check related state in init()
+needle = (
+    "        self.good = set()       # type: Set[str]\n"
+    "        self.broken = {}        # type: Dict[str, str]\n"
+    "        self.redirected = {}    # type: Dict[str, Tuple[str, int]]\n"
+)
+if needle not in data:
+    raise SystemExit("Could not find init() state block to patch")
+
+insert = needle + (
+    "        self._has_broken_links = False\n"
+    "\n"
+    "        # Pre-calculate information used by local-link checks (threads must not\n"
+    "        # access env as it can be mutated during the build).\n"
+    "        self._found_docs = set(self.env.found_docs)\n"
+    "\n"
+    "        suffixes = self.app.config.source_suffix\n"
+    "        if isinstance(suffixes, str):\n"
+    "            self._source_suffixes = [suffixes]\n"
+    "        elif isinstance(suffixes, dict):\n"
+    "            self._source_suffixes = list(suffixes.keys())\n"
+    "        else:\n"
+    "            self._source_suffixes = list(suffixes)\n"
+)
+data = data.replace(needle, insert)
+
+# 2) Insert _check_local_link() helper method before check_thread()
+marker = "\n    def check_thread(self) -> None:\n"
+if marker not in data:
+    raise SystemExit("Could not find check_thread() marker")
+
+helper = (
+    "\n"
+    "    def _check_local_link(self, uri: str, docdir: str) -> Tuple[str, str, int]:\n"
+    "        \"\"\"Check a local (non-HTTP) URI.\n"
+    "\n"
+    "        This checks that the target points to an existing source file or an\n"
+    "        existing document name in the project. It does not validate anchors in\n"
+    "        generated output.\n"
+    "        \"\"\"\n"
+    "        parsed = urlparse(uri)\n"
+    "\n"
+    "        # Unknown schemes (for example: javascript:) are not checked here.\n"
+    "        if parsed.scheme not in ('', 'file'):\n"
+    "            return 'local', '', 0\n"
+    "\n"
+    "        target = unquote(parsed.path or '')\n"
+    "        if not target:\n"
+    "            return 'local', '', 0\n"
+    "\n"
+    "        if parsed.scheme == 'file':\n"
+    "            # file:///path/to/file -> absolute filesystem path\n"
+    "            target_path = path.normpath(target)\n"
+    "            if path.exists(target_path):\n"
+    "                return 'working', '', 0\n"
+    "            else:\n"
+    "                return 'broken', __(\"Local file not found: %s\") % target, 0\n"
+    "\n"
+    "        # Resolve relative links against the directory of the current document\n"
+    "        # in the source tree.\n"
+    "        if target.startswith(('/', path.sep)):\n"
+    "            rel_target = target.lstrip('/').lstrip(path.sep)\n"
+    "        else:\n"
+    "            rel_target = path.join(docdir, target)\n"
+    "        rel_target = path.normpath(rel_target)\n"
+    "\n"
+    "        # Normalize to docname style (POSIX separators) for found_docs lookup.\n"
+    "        doc_candidate = rel_target.replace(path.sep, '/')\n"
+    "        if doc_candidate.startswith('./'):\n"
+    "            doc_candidate = doc_candidate[2:]\n"
+    "\n"
+    "        if doc_candidate.endswith('.html'):\n"
+    "            doc_candidate = doc_candidate[:-5]\n"
+    "        elif doc_candidate.endswith('.htm'):\n"
+    "            doc_candidate = doc_candidate[:-4]\n"
+    "\n"
+    "        if doc_candidate in self._found_docs or (doc_candidate + '/index') in self._found_docs:\n"
+    "            return 'working', '', 0\n"
+    "\n"
+    "        # Check for referenced source/static files.\n"
+    "        abs_target = path.normpath(path.join(self.app.srcdir, rel_target))\n"
+    "        srcdir = path.normpath(self.app.srcdir)\n"
+    "        if not (abs_target == srcdir or abs_target.startswith(srcdir + path.sep)):\n"
+    "            return 'broken', __(\"Local file points outside source directory: %s\") % rel_target, 0\n"
+    "\n"
+    "        if path.exists(abs_target):\n"
+    "            return 'working', '', 0\n"
+    "\n"
+    "        root, ext = path.splitext(abs_target)\n"
+    "        if not ext:\n"
+    "            for suffix in self._source_suffixes:\n"
+    "                if path.exists(root + suffix):\n"
+    "                    return 'working', '', 0\n"
+    "\n"
+    "            # directory-style links -> .../index(.suffix)\n"
+    "            for suffix in self._source_suffixes:\n"
+    "                if path.exists(path.join(abs_target, 'index' + suffix)):\n"
+    "                    return 'working', '', 0\n"
+    "\n"
+    "        return 'broken', __(\"Local file not found: %s\") % rel_target, 0\n"
+)
+data = data.replace(marker, helper + marker)
+
+# 3) Update queue items: include docdir
+data, n = re.subn(
+    r"self\.wqueue\.put\(\(uri, docname, lineno\), False\)",
+    "self.wqueue.put((uri, docname, lineno, docdir), False)",
+    data,
+)
+if n == 0:
+    raise SystemExit("Failed to patch reference-node queue put()")
+
+data, n2 = re.subn(
+    r"self\.wqueue\.put\(\(uri, docname, lineno\), False\)",
+    "self.wqueue.put((uri, docname, lineno, docdir), False)",
+    data,
+)
+
+data = data.replace(
+    "        while True:\n"
+    "            uri, docname, lineno = self.wqueue.get()\n",
+    "        while True:\n"
+    "            uri, docname, lineno, docdir = self.wqueue.get()\n",
+)
+
+# image-node external check also needs docdir in tuple
+data = data.replace(
+    "                self.wqueue.put((uri, docname, lineno), False)\n",
+    "                self.wqueue.put((uri, docname, lineno, docdir), False)\n",
+)
+
+# Add docdir computation in write_doc()
+if "def write_doc(self, docname: str, doctree: Node) -> None:" not in data:
+    raise SystemExit("Could not find write_doc()")
+if "docdir =" not in data.split("def write_doc", 1)[1].split("def ", 1)[0]:
+    data = data.replace(
+        "    def write_doc(self, docname: str, doctree: Node) -> None:\n"
+        "        logger.info('')\n"
+        "        n = 0\n",
+        "    def write_doc(self, docname: str, doctree: Node) -> None:\n"
+        "        logger.info('')\n"
+        "        n = 0\n"
+        "        docdir = path.dirname(self.env.doc2path(docname, base=None))\n",
+    )
+
+# 4) Implement local link checking in check()
+data = data.replace(
+    "            elif not uri.startswith(('http:', 'https:')):\n"
+    "                return 'local', '', 0\n",
+    "            elif not uri.startswith(('http:', 'https:')):\n"
+    "                if self.app.config.linkcheck_check_local:\n"
+    "                    return self._check_local_link(uri, docdir)\n"
+    "                else:\n"
+    "                    return 'local', '', 0\n",
+)
+
+# 5) Record any broken status (including local) to fail build
+data = data.replace(
+    "        elif status == 'broken':\n",
+    "        elif status == 'broken':\n"
+    "            self._has_broken_links = True\n",
+)
+
+# 6) Ensure statuscode reflects local broken links too
+data = data.replace(
+    "        if self.broken:\n"
+    "            self.app.statuscode = 1\n",
+    "        if self.broken or self._has_broken_links:\n"
+    "            self.app.statuscode = 1\n",
+)
+
+# 7) Sentinel tuple length
+data = data.replace(
+    "            self.wqueue.put((None, None, None), False)\n",
+    "            self.wqueue.put((None, None, None, None), False)\n",
+)
+
+# 8) Add config value; default True to satisfy "make linkcheck" expectation
+cfg_needle = "    app.add_config_value('linkcheck_anchors', True, None)\n"
+if cfg_needle not in data:
+    raise SystemExit("Could not find linkcheck_anchors config registration")
+if "linkcheck_check_local" not in data:
+    data = data.replace(
+        cfg_needle,
+        cfg_needle + "    app.add_config_value('linkcheck_check_local', True, None)\n",
+    )
+
+fname.write_text(data, encoding="utf-8")
+print("Patched", fname)
+PY
+```
+
+THOUGHT: I need to verify the patch didn’t introduce syntax/logic errors (especially around the queue tuple shape and `docdir` handling) and confirm the changes look correct before attempting a runtime reproduction. I’ll inspect the diff for `sphinx/builders/linkcheck.py`.
+
+```bash
+git diff -- sphinx/builders/linkcheck.py
+```
+
+THOUGHT: The diff looks coherent so far, but I need to confirm the config value addition at the bottom of the file and ensure there are no missing imports/type issues. I’ll display the remaining diff (especially around `setup()`).
+
+```bash
+git diff --unified=3 -- sphinx/builders/linkcheck.py | tail -n 60
+```
+
+THOUGHT: The tail of the diff didn’t include the `setup()` changes; I need to confirm the new `linkcheck_check_local` config value was actually added and that it defaults correctly. I’ll view the bottom portion of the file around `setup()`.
+
+```bash
+nl -ba sphinx/builders/linkcheck.py | sed -n '340,420p'
+```
+
+THOUGHT: I still need to inspect the `setup()` function at the very bottom to confirm `linkcheck_check_local` was added. I’ll print the end of the file.
+
+```bash
+nl -ba sphinx/builders/linkcheck.py | sed -n '420,520p'
+```
+
+THOUGHT: The implementation code is in place, but the `setup()` function currently does not register the new `linkcheck_check_local` config value, meaning the builder will crash when accessing `self.app.config.linkcheck_check_local`. I’ll patch `sphinx/builders/linkcheck.py` to add `app.add_config_value('linkcheck_check_local', True, None)` right after the existing `linkcheck_anchors` registration.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+p = Path("sphinx/builders/linkcheck.py")
+s = p.read_text(encoding="utf-8")
+
+old = "    app.add_config_value('linkcheck_anchors', True, None)\n"
+new = old + "    app.add_config_value('linkcheck_check_local', True, None)\n"
+
+if "linkcheck_check_local" not in s:
+    if old not in s:
+        raise SystemExit("Expected anchor config registration not found")
+    s = s.replace(old, new)
+else:
+    print("linkcheck_check_local already present; no change")
+
+p.write_text(s, encoding="utf-8")
+print("Updated setup() config registration")
+PY
+```
+
+THOUGHT: The bottom-of-file view of `setup()` did not show `linkcheck_check_local`, but the patch script reported it already exists somewhere in the file. I need to locate all occurrences to confirm whether the config registration is actually present (and, if not, fix it).
+
+```bash
+grep -n "linkcheck_check_local" -n sphinx/builders/linkcheck.py
+```
+
+THOUGHT: The only occurrence of `linkcheck_check_local` is in the builder logic, meaning the config value is still not registered in `setup()`. I need to insert `app.add_config_value('linkcheck_check_local', True, None)` in the `setup()` function (right after `linkcheck_anchors`) while ensuring I don’t duplicate it if it’s already present there.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("sphinx/builders/linkcheck.py")
+s = p.read_text(encoding="utf-8")
+
+if re.search(r"add_config_value\('linkcheck_check_local'", s):
+    # It exists somewhere; ensure it's in setup()
+    setup_block = s.split("def setup", 1)[1]
+    if "add_config_value('linkcheck_check_local'" in setup_block:
+        print("Config already registered in setup(); nothing to do")
+        raise SystemExit(0)
+
+anchor_line = "    app.add_config_value('linkcheck_anchors', True, None)\n"
+insert_line = "    app.add_config_value('linkcheck_check_local', True, None)\n"
+
+if anchor_line not in s:
+    raise SystemExit("Could not find linkcheck_anchors config line to insert after")
+
+# Insert only within setup() by replacing the first occurrence after def setup
+parts = s.split("def setup(app: Sphinx) -> Dict[str, Any]:\n", 1)
+if len(parts) != 2:
+    raise SystemExit("Could not split at setup() definition")
+
+head, tail = parts
+# Replace only the first occurrence of anchor_line in tail
+idx = tail.find(anchor_line)
+if idx == -1:
+    raise SystemExit("Could not find linkcheck_anchors line inside setup()")
+
+tail2 = tail[:idx+len(anchor_line)] + insert_line + tail[idx+len(anchor_line):]
+s2 = head + "def setup(app: Sphinx) -> Dict[str, Any]:\n" + tail2
+
+p.write_text(s2, encoding="utf-8")
+print("Inserted linkcheck_check_local config registration into setup()")
+PY
+```
+
+THOUGHT: Now I need to confirm the config is present and the file is consistent. I’ll grep again and also quickly view the `setup()` portion.
+
+```bash
+grep -n "linkcheck_check_local" sphinx/builders/linkcheck.py && nl -ba sphinx/builders/linkcheck.py | sed -n '440,460p'
+```
+
+THOUGHT: I need to reproduce the reported behavior with a minimal Sphinx project and confirm the modified `linkcheck` builder now flags a broken local/internal link as `broken` (not just `-local-`). I’ll create a temp Sphinx project (minimal `conf.py` and `index.rst`), run `sphinx-build -b linkcheck` using the repo code via `PYTHONPATH=/testbed`, and print the generated `output.txt` plus the exit status.
+
+```bash
+bash -lc 'set -eu; tmp="$(mktemp -d)"; cd "$tmp"; cat > conf.py <<'"'"'EOF'"'"'
+project = "t"
+extensions = []
+master_doc = "index"
+source_suffix = ".rst"
+exclude_patterns = []
+EOF
+cat > index.rst <<'"'"'EOF'"'"'
+broken external-link_
+broken local-link_
+
+.. _external-link: https://lkfqhlkghflkhs
+.. _local-link: doesntexist
+EOF
+set +e
+PYTHONPATH=/testbed python -m sphinx -b linkcheck . _build/linkcheck
+rc=$?
+set -e
+echo "--- output.txt ---"
+cat _build/linkcheck/output.txt || true
+echo "--- exit ---"
+echo "$rc"
+exit 0'
+```
+
+THOUGHT: I’ve confirmed the broken local link is now reported as `broken` and causes a non-zero exit. Next I should sanity-check that valid local doc links are treated as working (e.g., linking to another document by relative path or `.html`). I’ll create a tiny Sphinx project with an `other.rst` file and a link to it, run `linkcheck`, and ensure it exits 0 and reports `ok` for the local link.
+
+```bash
+bash -lc 'set -eu; tmp="$(mktemp -d)"; cd "$tmp"; cat > conf.py <<'"'"'EOF'"'"'
+project = "t"
+extensions = []
+master_doc = "index"
+source_suffix = ".rst"
+exclude_patterns = []
+EOF
+cat > index.rst <<'"'"'EOF'"'"'
+ok local-link_
+
+.. _local-link: other
+EOF
+cat > other.rst <<'"'"'EOF'"'"'
+Other
+=====
+
+Hello.
+EOF
+PYTHONPATH=/testbed python -m sphinx -b linkcheck . _build/linkcheck; echo "--- output.txt ---"; cat _build/linkcheck/output.txt || true'
+```
+
+THOUGHT: Before submitting, I want a quick sanity check that the modified module is syntactically valid. I’ll run Python bytecode compilation for `sphinx/builders/linkcheck.py`.
+
+```bash
+python -m py_compile sphinx/builders/linkcheck.py
+```
+
+THOUGHT: The change is confined to a non-test file and the reproduction works. Now I’ll stage the modifications and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

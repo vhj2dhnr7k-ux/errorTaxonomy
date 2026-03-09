@@ -1,0 +1,169 @@
+THOUGHT: I need to locate where `latex()` is implemented and where `mul_symbol` is validated/translated into specific allowed values. First I’ll inspect the repository structure to find the relevant printing/latex modules.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` command used a non-ASCII flag sequence that `ls` interpreted as an invalid option. I’ll rerun with the standard `-la` to list the repository contents.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find where `latex()` and its `mul_symbol` kwarg are implemented and validated. I’ll search the codebase for `mul_symbol` occurrences to locate the relevant printing module(s).
+
+```bash
+cd /testbed && rg -n "mul_symbol" sympy | head -n 50
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate references to `mul_symbol` inside SymPy’s source. That should point to the LaTeX printer and the validation logic we need to adjust to allow arbitrary strings (like `\\,`).
+
+```bash
+cd /testbed && grep -RIn -- "mul_symbol" sympy | head -n 50
+```
+
+THOUGHT: The `grep` output shows `mul_symbol` is handled in `sympy/printing/latex.py` via a `mul_symbol_table` and settings like `mul_symbol_latex`. To allow arbitrary user-provided LaTeX (e.g. `r"\,"`), I need to inspect that section to see how validation/mapping works and where to relax it while keeping backward compatibility.
+
+```bash
+cd /testbed && nl -ba sympy/printing/latex.py | sed -n '120,220p'
+```
+
+THOUGHT: Now that I’ve found the hard-coded `mul_symbol_table` mapping, I’ll inspect the `latex()` function’s docstring and argument handling to see how `mul_symbol` is documented and whether additional validation is needed elsewhere. This will guide a backward-compatible change that allows arbitrary LaTeX strings like `r"\,"`.
+
+```bash
+cd /testbed && nl -ba sympy/printing/latex.py | sed -n '2120,2185p'
+```
+
+Need command. Let's view around line 300-420.
+THOUGHT: I need to see how `mul_symbol_latex` vs `mul_symbol_latex_numbers` are used in multiplication printing, especially around the referenced lines (~336 and ~390). This will inform how to apply an arbitrary user-provided symbol without breaking the special handling for numeric multiplication.
+
+```bash
+cd /testbed && nl -ba sympy/printing/latex.py | sed -n '300,430p'
+```
+
+THOUGHT: The failure comes from `mul_symbol` being looked up in a fixed dict, so any user-provided value not in `{None,"ldot","dot","times"}` raises `KeyError`. I’ll update `LatexPrinter.__init__` to (1) keep the historical presets unchanged, (2) accept any user-provided string as the multiplication separator (wrapping it with surrounding whitespace for consistency), and (3) preserve the special-case behavior where `mul_symbol=None` still uses `\cdot` between two numbers / in scientific notation. I’ll also update the docstring for `latex()` accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/printing/latex.py")
+text = path.read_text(encoding="utf-8")
+
+old = """        mul_symbol_table = {
+            None: r" ",
+            "ldot": r" \\,.\, ",
+            "dot": r" \\cdot ",
+            "times": r" \\times "
+        }
+
+        self._settings['mul_symbol_latex'] = \\
+            mul_symbol_table[self._settings['mul_symbol']]
+
+        self._settings['mul_symbol_latex_numbers'] = \\
+            mul_symbol_table[self._settings['mul_symbol'] or 'dot']
+"""
+
+new = """        mul_symbol_table = {
+            None: r" ",
+            "ldot": r" \\,.\, ",
+            "dot": r" \\cdot ",
+            "times": r" \\times "
+        }
+
+        def _wrap_mul_symbol(s):
+            # Keep built-in separators as-is, but make custom separators match
+            # SymPy's spacing conventions (e.g. " \\cdot ").
+            if s == "":
+                return ""
+            if not s[:1].isspace():
+                s = " " + s
+            if not s[-1:].isspace():
+                s = s + " "
+            return s
+
+        mul_symbol = self._settings['mul_symbol']
+
+        if mul_symbol in mul_symbol_table:
+            self._settings['mul_symbol_latex'] = mul_symbol_table[mul_symbol]
+        elif isinstance(mul_symbol, str):
+            self._settings['mul_symbol_latex'] = _wrap_mul_symbol(mul_symbol)
+        else:
+            raise TypeError(
+                "'mul_symbol' must be None, one of 'ldot', 'dot', 'times', or a string"
+            )
+
+        # If mul_symbol is None we still always put something between numbers
+        # (e.g. "1.5 \\cdot 10^{20}", rather than "1.5 10^{20}").
+        if mul_symbol is None:
+            self._settings['mul_symbol_latex_numbers'] = mul_symbol_table['dot']
+        elif mul_symbol in mul_symbol_table:
+            self._settings['mul_symbol_latex_numbers'] = mul_symbol_table[mul_symbol]
+        else:
+            self._settings['mul_symbol_latex_numbers'] = self._settings['mul_symbol_latex']
+"""
+
+if old not in text:
+    raise SystemExit("Expected latex.py snippet not found; aborting to avoid corrupt edit.")
+
+text = text.replace(old, new)
+
+text = text.replace(
+    '    mul_symbol: The symbol to use for multiplication. Can be one of None,\n'
+    '    "ldot", "dot", or "times".\n',
+    '    mul_symbol: The symbol to use for multiplication. Can be one of None,\n'
+    '    "ldot", "dot", or "times" (preset choices), or any string. If a string\n'
+    '    is provided, it will be inserted between factors (surrounding whitespace\n'
+    '    is added if not present).\n',
+)
+
+path.write_text(text, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now I should quickly sanity-check the modified sections to ensure the code is syntactically correct and the spacing/backslashes weren’t mangled. I’ll print the relevant region of `latex.py` around the changes.
+
+```bash
+cd /testbed && python -m py_compile sympy/printing/latex.py && nl -ba sympy/printing/latex.py | sed -n '140,190p'
+```
+
+THOUGHT: I should verify behavior matches the PR request and remains backward-compatible: (1) `mul_symbol=r"\,"` yields thin spaces between factors, (2) historical presets still work, (3) `mul_symbol=None` still uses `\cdot` between numbers (e.g. scientific notation and 2*3), and (4) invalid types raise a clear error. I’ll run a small Python snippet exercising these cases.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Symbol, Integral, Float
+from sympy.printing.latex import latex
+x = Symbol('x')
+y = Symbol('y')
+
+print("custom thin space:", latex(3*x**2*y, mul_symbol=r"\,"))
+print("integral default:", latex(Integral(2*x**2*y, x)))
+print("preset dot:", latex(2*x*y, mul_symbol="dot"))
+print("preset times:", latex(4*x, mul_symbol="times"))
+print("between two numbers, None:", latex(2*3*x, mul_symbol=None))
+print("float sci, None:", latex(1.5e20*x, mul_symbol=None))
+print("float sci, custom thin:", latex(1.5e20*x, mul_symbol=r"\,"))
+try:
+    latex(x, mul_symbol=object())
+except Exception as e:
+    print("bad type error:", type(e).__name__, e)
+PY
+```
+
+THOUGHT: I’ve implemented support for arbitrary string `mul_symbol` values; now I should confirm the public `latex()` docstring reflects the new behavior. I’ll display the relevant docstring lines to ensure the wording is correct and consistent.
+
+```bash
+cd /testbed && nl -ba sympy/printing/latex.py | sed -n '2150,2170p'
+```
+
+THOUGHT: The previous excerpt didn’t include the `mul_symbol` documentation block, so I’ll print a slightly later range in the `latex()` docstring to verify the updated `mul_symbol` description appears correctly.
+
+```bash
+cd /testbed && nl -ba sympy/printing/latex.py | sed -n '2185,2170p;2170,2195p'
+```
+
+THOUGHT: I’m ready to submit the change, so I’ll stage all modifications and show the cached diff to confirm only the intended source changes (allowing arbitrary string `mul_symbol` and updating the docstring) are included.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

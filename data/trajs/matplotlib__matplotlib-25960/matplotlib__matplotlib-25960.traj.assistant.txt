@@ -1,0 +1,130 @@
+THOUGHT: I need to locate the implementation of `Figure.subfigures` and see how it handles `wspace`/`hspace`. First I’ll search the codebase for the `subfigures` method and any references to `wspace`/`hspace` in that context.
+
+```bash
+cd /testbed && rg -n "def subfigures|subfigures\(|wspace|hspace" lib/matplotlib/figure.py lib/matplotlib/_constrained_layout.py lib/matplotlib/gridspec.py 2>/dev/null || rg -n "def subfigures|subfigures\(|wspace|hspace" lib/matplotlib
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where `Figure.subfigures` is defined and how `wspace`/`hspace` are handled across the matplotlib source tree.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E "def subfigures|subfigures\(|\bwspace\b|\bhspace\b" lib/matplotlib | head -n 80
+```
+
+THOUGHT: The grep output shows `Figure.subfigures` is implemented in `lib/matplotlib/figure.py` around line ~1545. Next I need to inspect that method to see how it passes or applies `wspace`/`hspace` (likely to a GridSpec/SubFigure layout) and why it has no effect.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/figure.py | sed -n '1520,1625p'
+```
+
+Need single command each message. We'll inspect SubFigure get_position or layout methods. Use grep and sed.
+THOUGHT: `Figure.subfigures` already forwards `wspace`/`hspace` into a `GridSpec`, so the no-op likely happens later when the `SubFigure` position is computed. I need to inspect the `SubFigure` implementation (especially how it derives its bbox from the `SubplotSpec`/`GridSpec`) to see whether it ignores the GridSpec’s internal `wspace`/`hspace` and instead uses the parent figure’s `subplotpars` (which would make the passed values ineffective).
+
+```bash
+cd /testbed && grep -n "class SubFigure" -n lib/matplotlib/figure.py && nl -ba lib/matplotlib/figure.py | sed -n '1625,1905p'
+```
+
+THOUGHT: My previous slice didn’t actually show the `SubFigure` implementation (it starts around line ~2142). I need to view that section, focusing on how it computes its position/bbox from the `SubplotSpec`/`GridSpec`, because that’s where `wspace`/`hspace` might be getting ignored.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/figure.py | sed -n '2140,2325p'
+```
+
+THOUGHT: The bug is clear now: `SubFigure._redo_transform_rel_fig()` computes the subfigure’s relative bbox using only `width_ratios`/`height_ratios`, ignoring the GridSpec’s `wspace`/`hspace`. To fix this generally, SubFigure should reuse the same machinery as subplots: `SubplotSpec.get_position(fig)` (or `GridSpec.get_grid_positions`) which includes spacing. Next I’ll inspect `SubplotSpec.get_position` / `GridSpec.get_grid_positions` in `lib/matplotlib/gridspec.py` to confirm the proper API to call from SubFigure.
+
+```bash
+cd /testbed && grep -n "def get_position" -n lib/matplotlib/gridspec.py && grep -n "def get_grid_positions" -n lib/matplotlib/gridspec.py && nl -ba lib/matplotlib/gridspec.py | sed -n '120,260p'
+```
+
+THOUGHT: To fix `SubFigure._redo_transform_rel_fig`, I should compute the bbox using the same position logic as subplots, which is implemented in `SubplotSpec.get_position(figure)` and ultimately uses `GridSpec.get_grid_positions` (including `wspace`/`hspace`). Next I’ll inspect `SubplotSpec.get_position` to see exactly what inputs it expects and whether there’s an option to compute “raw” (no margins) positions that might be appropriate for subfigures.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/gridspec.py | sed -n '620,735p'
+```
+
+THOUGHT: The root cause is in `SubFigure._redo_transform_rel_fig()`: it computes the subfigure’s relative bbox purely from width/height ratios, completely ignoring the `GridSpec` spacing (`wspace`/`hspace`) and subplot parameters. The correct, general way is to use `SubplotSpec.get_position(parent)` which internally uses `GridSpec.get_grid_positions` and therefore includes `wspace`/`hspace`. I’ll patch that method accordingly (without touching tests/config).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/figure.py")
+txt = path.read_text(encoding="utf-8")
+
+old = """        # need to figure out *where* this subplotspec is.
+        gs = self._subplotspec.get_gridspec()
+        wr = np.asarray(gs.get_width_ratios())
+        hr = np.asarray(gs.get_height_ratios())
+        dx = wr[self._subplotspec.colspan].sum() / wr.sum()
+        dy = hr[self._subplotspec.rowspan].sum() / hr.sum()
+        x0 = wr[:self._subplotspec.colspan.start].sum() / wr.sum()
+        y0 = 1 - hr[:self._subplotspec.rowspan.stop].sum() / hr.sum()
+        if self.bbox_relative is None:
+            self.bbox_relative = Bbox.from_bounds(x0, y0, dx, dy)
+        else:
+            self.bbox_relative.p0 = (x0, y0)
+            self.bbox_relative.p1 = (x0 + dx, y0 + dy)
+"""
+
+new = """        # Need to figure out *where* this subplotspec is in *parent* coordinates.
+        # Use SubplotSpec.get_position, which accounts for GridSpec spacing
+        # parameters (wspace/hspace) and any explicit subplot parameters.
+        bbox = self._subplotspec.get_position(self._parent)
+        if self.bbox_relative is None:
+            # Make a copy so we can safely mutate in-place later.
+            self.bbox_relative = Bbox.from_extents(*bbox.extents)
+        else:
+            self.bbox_relative.p0 = bbox.p0
+            self.bbox_relative.p1 = bbox.p1
+"""
+
+if old not in txt:
+    raise SystemExit("Expected block not found; aborting without changes.")
+
+path.write_text(txt.replace(old, new), encoding="utf-8")
+print(f"Patched {path}")
+PY
+```
+
+THOUGHT: Now I need to verify the change fixes the reported behavior. Since we can’t open a GUI, I’ll run a small script that creates subfigures with different `wspace/hspace` and prints their relative bounding boxes; if spacing is applied, the bboxes should reflect gaps (i.e., widths/heights shrink and x/y positions shift) when `wspace/hspace` increase, and be contiguous when set to 0.
+
+```bash
+cd /testbed && python - <<'PY'
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+def bboxes(nrows=2, ncols=2, wspace=None, hspace=None):
+    fig = plt.figure(figsize=(4, 3))
+    sfs = fig.subfigures(nrows, ncols, wspace=wspace, hspace=hspace)
+    # Force transforms to be computed.
+    fig.canvas.draw()
+    # Return bbox in figure coordinates (0..1).
+    arr = []
+    for sf in sfs.flat:
+        arr.append(tuple(round(v, 4) for v in sf.bbox_relative.extents))
+    plt.close(fig)
+    return arr
+
+for (ws, hs) in [(0, 0), (0.5, 0.5), (1.0, 0.2)]:
+    bb = bboxes(wspace=ws, hspace=hs)
+    print(f"wspace={ws}, hspace={hs} -> {bb}")
+PY
+```
+
+THOUGHT: I’ve implemented the fix; now I’ll inspect the modified section of `SubFigure._redo_transform_rel_fig` to ensure the change is correct, readable, and doesn’t introduce obvious import/name issues.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/figure.py | sed -n '2250,2305p'
+```
+
+THOUGHT: Before submitting, I want to confirm the patch is the only change and review the exact diff to ensure it’s minimal and correct (and doesn’t unintentionally affect other parts of the file). I’ll run `git diff` to inspect modifications.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The fix looks correct and minimal. Now I’ll stage the change and provide the final submission diff as required by the instructions using the specified command.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

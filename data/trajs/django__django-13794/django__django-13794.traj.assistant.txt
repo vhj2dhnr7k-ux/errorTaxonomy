@@ -1,0 +1,201 @@
+THOUGHT: I need to locate where the `add` template filter is implemented in this codebase and understand how it handles string concatenation. First I’ll inspect the repository structure to find the relevant source files.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like the Django codebase. The `add` template filter is likely implemented in `django/template/defaultfilters.py` (or similar). I’ll search the source tree for the `add` filter definition to inspect how it currently handles string concatenation and why lazy strings (`__proxy__`/Promise) raise `TypeError`.
+
+```bash
+cd /testbed && rg -n "def add\\b|register\\.filter\\(.*add|@register\\.filter\\(name=['\"]add['\"]" django/template
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to locate the `add` template filter implementation within Django’s template code.
+
+```bash
+cd /testbed && grep -RIn --line-number "def add\b\|register\.filter(.*add\|@register\.filter(name=['\"]add['\"]" django/template
+```
+
+THOUGHT: Now that I’ve found the implementation, I need to read the surrounding code to see how `add()` behaves and where the `TypeError` for lazy strings could be coming from. I’ll print the relevant section of `django/template/defaultfilters.py` around that line.
+
+```bash
+cd /testbed && nl -ba django/template/defaultfilters.py | sed -n '640,740p'
+```
+
+THOUGHT: To implement a correct fix, I need to see what utilities and types `defaultfilters.py` already imports (e.g., `Promise`, `force_str`, `smart_str`) so I can handle lazy strings consistently with the rest of Django. I’ll view the top of the file to inspect imports and existing patterns.
+
+```bash
+cd /testbed && nl -ba django/template/defaultfilters.py | sed -n '1,120p'
+```
+
+THOUGHT: The `add` filter currently falls back to `value + arg`, which raises `TypeError` when one side is a lazy translation proxy (`__proxy__`/`Promise`) and the other is a normal `str`, causing the filter to return `''`. I need to confirm the presence of Django’s lazy-string base type (`Promise`) and the recommended coercion helper (`force_str`) so I can add a targeted fallback that coerces lazy strings to real strings only for this case.
+
+```bash
+cd /testbed && python -c "import django; from django.utils.functional import Promise; from django.utils.encoding import force_str; print('Promise:', Promise); print('force_str:', force_str)"
+```
+
+THOUGHT: Before changing the `add` filter, I want to see whether `defaultfilters.py` already uses `force_str`/`smart_str` or `Promise` anywhere else, to follow existing import/style conventions and avoid duplicating patterns.
+
+```bash
+cd /testbed && grep -RIn --line-number "force_str|smart_str|Promise" django/template/defaultfilters.py
+```
+
+THOUGHT: The `add` filter currently falls back to `value + arg`, which raises `TypeError` when mixing a normal `str` with a lazy translation proxy (`Promise`/`__proxy__`), causing `add` to return `''`. I’ll update `django/template/defaultfilters.py` to import `Promise` and `force_str`, then add a targeted fallback: when concatenation fails due to `TypeError` and the operands are string-like (str/Promise), coerce both with `force_str()` and concatenate.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("django/template/defaultfilters.py")
+s = path.read_text(encoding="utf-8")
+
+# Add imports if missing.
+if "from django.utils.encoding import force_str" not in s:
+    s = s.replace(
+        "from django.utils.encoding import iri_to_uri\n",
+        "from django.utils.encoding import force_str, iri_to_uri\n",
+    )
+if "from django.utils.functional import Promise" not in s:
+    s = s.replace(
+        "from django.utils.dateformat import format, time_format\n",
+        "from django.utils.dateformat import format, time_format\n"
+        "from django.utils.functional import Promise\n",
+    )
+
+old = """@register.filter(is_safe=False)
+def add(value, arg):
+    \"\"\"Add the arg to the value.\"\"\"
+    try:
+        return int(value) + int(arg)
+    except (ValueError, TypeError):
+        try:
+            return value + arg
+        except Exception:
+            return ''
+"""
+
+new = """@register.filter(is_safe=False)
+def add(value, arg):
+    \"\"\"Add the arg to the value.\"\"\"
+    try:
+        return int(value) + int(arg)
+    except (ValueError, TypeError):
+        # If either side is a lazy translation proxy, it may not support int()
+        # directly. Coerce it and retry integer addition before falling back to
+        # string/sequence addition.
+        if isinstance(value, Promise) or isinstance(arg, Promise):
+            try:
+                return int(force_str(value)) + int(force_str(arg))
+            except (ValueError, TypeError):
+                pass
+        try:
+            return value + arg
+        except TypeError:
+            # Coerce lazy strings (e.g. gettext_lazy() proxies) to real strings
+            # for concatenation with normal strings.
+            if isinstance(value, (str, Promise)) and isinstance(arg, (str, Promise)):
+                return force_str(value) + force_str(arg)
+            return ''
+        except Exception:
+            return ''
+"""
+
+if old not in s:
+    raise SystemExit("Expected add() filter block not found; aborting to avoid unintended edits.")
+s = s.replace(old, new)
+path.write_text(s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to validate the change: (1) ensure the imports are correct and the add() code looks as intended, and (2) reproduce the original failure with a lazy string and confirm it now concatenates properly. I’ll run a small Python snippet that renders a template using the `add` filter with a lazy translation object.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.template import Template, Context
+from django.utils.translation import gettext_lazy
+
+t = Template("{{ a|add:b }}")
+out = t.render(Context({"a": "Hello ", "b": gettext_lazy("world")}))
+print(repr(out))
+
+t2 = Template("{{ a|add:b }}")
+out2 = t2.render(Context({"a": gettext_lazy("Hello "), "b": "world"}))
+print(repr(out2))
+
+t3 = Template("{{ a|add:b }}")
+out3 = t3.render(Context({"a": gettext_lazy("1"), "b": "2"}))
+print(repr(out3))
+PY
+```
+
+THOUGHT: The template engine needs Django settings configured in this environment. I’ll run a small reproduction script that configures minimal settings (TEMPLATES + i18n basics), then renders templates using the `add` filter with `gettext_lazy()` values to confirm concatenation now works instead of returning an empty string.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="test",
+        USE_I18N=True,
+        LANGUAGE_CODE="en",
+        TEMPLATES=[{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": False, "OPTIONS": {}}],
+        INSTALLED_APPS=[],
+    )
+
+import django
+django.setup()
+
+from django.template import Template, Context
+from django.utils.translation import gettext_lazy
+
+cases = [
+    ("{{ a|add:b }}", {"a": "Hello ", "b": gettext_lazy("world")}),
+    ("{{ a|add:b }}", {"a": gettext_lazy("Hello "), "b": "world"}),
+    ("{{ a|add:b }}", {"a": gettext_lazy("1"), "b": "2"}),  # should still work as 3 (int add)
+]
+
+for tpl, ctx in cases:
+    out = Template(tpl).render(Context(ctx))
+    print(tpl, ctx, "=>", repr(out))
+PY
+```
+
+THOUGHT: I should inspect the modified `defaultfilters.py` to ensure the new imports are placed correctly and the `add()` implementation matches the intended behavior without syntax/style issues.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+p = Path("django/template/defaultfilters.py")
+lines = p.read_text(encoding="utf-8").splitlines()
+for i in range(1, 35):
+    print(f"{i:4d} {lines[i-1]}")
+print("...")
+for i in range(660, 710):
+    print(f"{i:4d} {lines[i-1]}")
+PY
+```
+
+THOUGHT: The fix is implemented and verified with a minimal Django settings configuration: concatenating `str` with `gettext_lazy()` now produces the expected combined string instead of `''`, and numeric addition still works. Now I’ll stage the changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The submit command likely timed out because `git add -A` staged a large number of files (or `git diff --cached` is huge). I need to check what is currently modified/staged so I can limit staging to just the intended source change and then re-run the required submission command safely.
+
+```bash
+cd /testbed && git status --porcelain
+```
+
+THOUGHT: Only one file is modified, so the previous timeout is surprising but could be due to a slow `git diff --cached` after staging everything (even though only one file). I’ll stage just this file and show the cached diff; this should be small and avoid timeouts.
+
+```bash
+cd /testbed && git add django/template/defaultfilters.py && git diff --cached
+```
+
+THOUGHT: Now that only the intended file is staged and the cached diff is confirmed, I can run the exact required submission command again. It should complete quickly now since `git add -A` will have nothing new to stage and the cached diff is small.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

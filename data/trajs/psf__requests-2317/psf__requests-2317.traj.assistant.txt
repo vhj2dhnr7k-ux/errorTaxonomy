@@ -1,0 +1,264 @@
+THOUGHT: I need to inspect the repository layout and confirm whether this is the `requests` codebase (and where `sessions.py` lives) so I can locate the `method = builtin_str(method)` line implicated by the PR description.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Now that I see this is the `requests` repository, I should locate the exact occurrence of `method = builtin_str(method)` and inspect surrounding context to decide the safest fix (likely decoding `bytes` to text on Python 3 instead of calling `str()`).
+
+```bash
+cd /testbed && rg -n "method\s*=\s*builtin_str\(method\)" -S && sed -n '1,220p' requests/sessions.py
+```
+
+THOUGHT: `rg` isn't available, so I'll use `grep` to find the problematic line in the codebase and then print the relevant section of `requests/sessions.py` to understand how `method` should be normalized.
+
+```bash
+cd /testbed && grep -RIn --line-number "method *= *builtin_str(method)" requests && nl -ba requests/sessions.py | sed -n '1,260p'
+```
+
+THOUGHT: I’ve located the exact line in `requests/sessions.py` but need to inspect the surrounding code near line ~428 to understand how `method` is used and the safest normalization behavior (handle `bytes` in Py3 by decoding rather than `str()` which yields `"b'GET'"`).
+
+```bash
+cd /testbed && nl -ba requests/sessions.py | sed -n '380,470p'
+```
+
+THOUGHT: To fix the bug correctly, I need to see what `builtin_str` does in this codebase (likely `str` on Py3), and whether there is already a helper like `to_native_string` that properly decodes `bytes`. I’ll inspect `requests/compat.py` and `requests/utils.py` around `to_native_string`.
+
+```bash
+cd /testbed && nl -ba requests/compat.py | sed -n '1,220p' && echo "----" && grep -RIn "def to_native_string" -n requests/utils.py && nl -ba requests/utils.py | sed -n '120,220p'
+```
+
+THOUGHT: I need to inspect `to_native_string` since it’s already imported in `sessions.py` and is likely the correct helper to turn `bytes` into a proper text HTTP method (e.g., `b"GET"` -> `"GET"`). Once I confirm its behavior, I can safely replace `builtin_str(method)` with `to_native_string(method)` to avoid producing `"b'GET'"` on Python 3.
+
+```bash
+cd /testbed && nl -ba requests/utils.py | sed -n '630,710p'
+```
+
+THOUGHT: `to_native_string` already correctly converts `bytes` to native text on Python 3 via `.decode()`, avoiding the `"b'GET'"` artifact caused by `str(b'GET')`. So I’ll update `Session.request()` to normalize `method` using `to_native_string` instead of `builtin_str`, and also remove the now-unneeded `builtin_str` import from `requests/compat` if it’s no longer referenced in this file.
+
+```bash
+cd /testbed && grep -n "builtin_str" -n requests/sessions.py && sed -i "s/from \\.compat import cookielib, OrderedDict, urljoin, urlparse, builtin_str/from \\.compat import cookielib, OrderedDict, urljoin, urlparse/" requests/sessions.py && sed -i "s/^[[:space:]]*method = builtin_str(method)[[:space:]]*$/        method = to_native_string(method)/" requests/sessions.py && python -m py_compile requests/sessions.py
+```
+
+THOUGHT: The previous command printed matches before editing, so now I need to re-check `requests/sessions.py` to ensure `builtin_str` is fully removed, `method` is normalized via `to_native_string`, and the file still compiles.
+
+```bash
+cd /testbed && grep -n "builtin_str" requests/sessions.py || true && nl -ba requests/sessions.py | sed -n '8,30p' && nl -ba requests/sessions.py | sed -n '410,440p' && python -m py_compile requests/sessions.py
+```
+
+THOUGHT: I should confirm this bug is fixed generally by (1) finding any other `builtin_str(method)` or similar patterns in the codebase, and (2) doing a minimal runtime sanity check that `Session().request(b"GET", ...)` no longer turns into `"b'GET'"` by inspecting the prepared request without needing network access.
+
+```bash
+cd /testbed && grep -RIn --line-number "builtin_str\(method\)" requests || true && python - <<'PY'
+import requests
+from requests import Session, Request
+
+# Build a request without sending to network by preparing it directly.
+s = Session()
+r = Request(method=b"GET", url="http://example.com/")
+prep = s.prepare_request(r)
+print("prepared method:", prep.method, type(prep.method))
+
+# Also exercise Session.request normalization path without sending:
+# monkeypatch Session.send to avoid I/O.
+def fake_send(self, request, **kwargs):
+    class Resp: pass
+    resp = Resp()
+    resp.request = request
+    return resp
+
+Session.send = fake_send
+resp = s.request(b"GET", "http://example.com/")
+print("session.request method:", resp.request.method, type(resp.request.method))
+PY
+```
+
+THOUGHT: My quick check shows `Session.request` now normalizes `b"GET"` to `"GET"`, but constructing a `Request(method=b"GET")` and calling `Session.prepare_request()` still leaves the method as `bytes`. That can cause subtle issues elsewhere (redirect comparisons, adapter layers). I should search for where `Request.method`/`PreparedRequest.method` is set and consider normalizing there too, using the same `to_native_string` helper, to make the fix more general.
+
+```bash
+cd /testbed && grep -RIn --line-number "class (Request|PreparedRequest)\b|self\.method\s*=" requests/models.py requests/* 2>/dev/null
+```
+
+THOUGHT: My previous grep pattern was too fancy for basic grep. I’ll directly inspect `requests/models.py` to find where `Request.method` and `PreparedRequest.method` are assigned, then decide where to normalize bytes to native strings so that both `Session.request` and `Session.prepare_request(Request(...))` behave consistently.
+
+```bash
+cd /testbed && grep -n "class Request" -n requests/models.py && grep -n "class PreparedRequest" -n requests/models.py && nl -ba requests/models.py | sed -n '1,240p'
+```
+
+THOUGHT: The quick sanity check shows `Session.request` is fixed, but constructing a `Request(method=b"GET")` and then preparing it still leaves `PreparedRequest.method` as `bytes`. Also, my current `Session.request` change uses `to_native_string` unconditionally, which could break if someone passes a non-bytes non-str object (previously `builtin_str` would coerce via `str()`). I need to inspect how `PreparedRequest` sets/normalizes `method` so I can (a) normalize bytes methods in the core request preparation path, and (b) adjust `Session.request` to only decode when `method` is bytes, otherwise keep original coercion semantics.
+
+```bash
+cd /testbed && nl -ba requests/models.py | sed -n '240,360p'
+```
+
+THOUGHT: The current fix only normalizes `method` inside `Session.request`, but `Request(method=b"GET").prepare()` still leaves `PreparedRequest.method` as `bytes`, which can break comparisons and downstream behavior. Also, switching from `builtin_str` to `to_native_string` unconditionally could regress behavior for non-bytes method inputs that previously worked via `str()`. I’ll update both `Session.request` and `PreparedRequest.prepare_method` to: decode only when the method is `bytes`, otherwise keep the old coercion (`builtin_str`). Then I’ll recompile and rerun a tiny sanity script to confirm both code paths now yield a text method on Py3.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+def patch_file(path, transforms):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    orig = s
+    for (pattern, repl, flags) in transforms:
+        s2, n = re.subn(pattern, repl, s, flags=flags)
+        if n == 0:
+            raise SystemExit(f"Pattern not found in {path}: {pattern!r}")
+        s = s2
+    if s == orig:
+        raise SystemExit(f"No changes made to {path}")
+    p.write_text(s, encoding="utf-8")
+
+# 1) requests/sessions.py: import builtin_str+bytes again and make method normalization conditional.
+patch_file(
+    "requests/sessions.py",
+    [
+        (r"from \.compat import cookielib, OrderedDict, urljoin, urlparse\s*$",
+         "from .compat import cookielib, OrderedDict, urljoin, urlparse, builtin_str, bytes",
+         re.M),
+        (r"^(\s*)method = to_native_string\(method\)\s*$",
+         r"""\1if isinstance(method, bytes):
+\1    method = to_native_string(method)
+\1else:
+\1    method = builtin_str(method)""",
+         re.M),
+    ],
+)
+
+# 2) requests/models.py: normalize method in PreparedRequest.prepare_method.
+patch_file(
+    "requests/models.py",
+    [
+        (r"""(?m)^(\s*)def prepare_method\(self, method\):\n\1\s*"""+re.escape('"""Prepares the given HTTP method."""')+r"""\n\1\s*self\.method = method\n\1\s*if self\.method is not None:\n\1\s*self\.method = self\.method\.upper\(\)\s*$""",
+         r"""\1def prepare_method(self, method):
+\1    """Prepares the given HTTP method."""
+\1    self.method = method
+\1    if self.method is not None:
+\1        if isinstance(self.method, bytes):
+\1            self.method = to_native_string(self.method)
+\1        else:
+\1            self.method = builtin_str(self.method)
+\1        self.method = self.method.upper()""",
+         0),
+    ],
+)
+
+import py_compile
+py_compile.compile("requests/sessions.py", doraise=True)
+py_compile.compile("requests/models.py", doraise=True)
+
+# Sanity: ensure both preparation and Session.request yield text method on Py3.
+import requests
+from requests import Session, Request
+s = Session()
+r = Request(method=b"GET", url="http://example.com/")
+prep = s.prepare_request(r)
+print("prepared method:", prep.method, type(prep.method))
+
+def fake_send(self, request, **kwargs):
+    class Resp: pass
+    resp = Resp()
+    resp.request = request
+    return resp
+Session.send = fake_send
+resp = s.request(b"GET", "http://example.com/")
+print("session.request method:", resp.request.method, type(resp.request.method))
+PY
+```
+
+THOUGHT: The prior attempt failed due to nested triple-quotes inside a Python raw string used for regex replacement. I’ll re-apply the intended fix using safer text/regex manipulation: (1) in `sessions.py`, only decode when `method` is `bytes`, otherwise preserve previous coercion via `builtin_str`; (2) in `models.py`, normalize `PreparedRequest.method` similarly inside `prepare_method`, replacing the whole function body via a DOTALL regex that avoids embedded triple-quote issues. Then I’ll compile both modules and run a small sanity check to confirm both `Request(...).prepare()` and `Session.request(...)` yield a text method on Python 3.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re, py_compile
+
+def must_replace_text(path, old, new):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    if old not in s:
+        raise SystemExit(f"Expected text not found in {path}:\n{old}")
+    p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+def must_sub(path, pattern, repl, flags=0):
+    p = Path(path)
+    s = p.read_text(encoding="utf-8")
+    s2, n = re.subn(pattern, repl, s, flags=flags)
+    if n != 1:
+        raise SystemExit(f"Expected exactly 1 match in {path}, got {n} for pattern: {pattern!r}")
+    p.write_text(s2, encoding="utf-8")
+
+# --- Patch requests/sessions.py ---
+# Ensure compat import includes builtin_str and bytes (needed for conditional handling).
+must_replace_text(
+    "requests/sessions.py",
+    "from .compat import cookielib, OrderedDict, urljoin, urlparse\n",
+    "from .compat import cookielib, OrderedDict, urljoin, urlparse, builtin_str, bytes\n",
+)
+
+# Replace unconditional to_native_string() with conditional logic that preserves previous coercion.
+must_replace_text(
+    "requests/sessions.py",
+    "        method = to_native_string(method)\n",
+    "        if isinstance(method, bytes):\n"
+    "            method = to_native_string(method)\n"
+    "        else:\n"
+    "            method = builtin_str(method)\n",
+)
+
+# --- Patch requests/models.py ---
+# Replace prepare_method to normalize bytes->text on Py3, and preserve coercion for other objects.
+prepare_method_repl = (
+    "    def prepare_method(self, method):\n"
+    "        \"\"\"Prepares the given HTTP method.\"\"\"\n"
+    "        self.method = method\n"
+    "        if self.method is not None:\n"
+    "            if isinstance(self.method, bytes):\n"
+    "                self.method = to_native_string(self.method)\n"
+    "            else:\n"
+    "                self.method = builtin_str(self.method)\n"
+    "            self.method = self.method.upper()\n\n"
+)
+must_sub(
+    "requests/models.py",
+    r"(?ms)^\s*def prepare_method\(self, method\):\n.*?^\s*def prepare_url\(self, url, params\):\n",
+    prepare_method_repl + "    def prepare_url(self, url, params):\n",
+)
+
+# Compile to ensure syntax is valid.
+py_compile.compile("requests/sessions.py", doraise=True)
+py_compile.compile("requests/models.py", doraise=True)
+
+# Sanity checks (no network).
+import requests
+from requests import Session, Request
+
+s = Session()
+prep = s.prepare_request(Request(method=b"GET", url="http://example.com/"))
+print("prepared method:", prep.method, type(prep.method))
+
+def fake_send(self, request, **kwargs):
+    class Resp: pass
+    resp = Resp()
+    resp.request = request
+    return resp
+Session.send = fake_send
+
+resp = s.request(b"GET", "http://example.com/")
+print("session.request method:", resp.request.method, type(resp.request.method))
+PY
+```
+
+THOUGHT: The core behavior is now correct for both `Request(...).prepare()` and `Session.request(...)`. Next I should quickly search for any other places in Requests that convert `method` using `builtin_str` or might mishandle bytes, run the repository's simple test runner (if available) without modifying tests, and then review the diffs to ensure changes are minimal and consistent.
+
+```bash
+cd /testbed && grep -RIn --line-number "builtin_str\(method\)|prepare_method\(self, method\)" requests && python test_requests.py -q || true && git diff
+```
+
+THOUGHT: The fix is implemented in the main request normalization paths: `Session.request` now decodes a `bytes` method to native text instead of producing `"b'GET'"`, while preserving prior coercion for non-bytes inputs; `PreparedRequest.prepare_method` now performs the same normalization so manually-created `Request(method=b"...")` also works. Code compiles and a small sanity check confirmed both paths yield a `str` method on Python 3. I’ll stage the changes and provide the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,84 @@
+THOUGHT: I need to locate where SymPy’s LaTeX printer handles `Subs` objects so I can adjust the parenthesizing logic. First I’ll inspect the repository layout to find the relevant printing code (likely under `sympy/printing/latex.py` or similar).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I’ll search the SymPy source for the LaTeX printer method that handles `Subs`, since fixing the missing parentheses should be done in the `_print_Subs` implementation (likely in the LaTeX printer). I’ll locate all occurrences to see where to patch.
+
+```bash
+cd /testbed && rg -n "print_.*Subs|_print_Subs|Subs\(" sympy/printing
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find where the LaTeX printer implements handling for `Subs` (e.g. `_print_Subs`). Once located, I can inspect that function to see why the expression isn’t being parenthesized and adjust accordingly.
+
+```bash
+cd /testbed && grep -RIn --line-number --include='*.py' "_print_Subs" sympy/printing
+```
+
+THOUGHT: The problematic output is specifically from LaTeX printing, so I need to inspect `sympy/printing/latex.py`’s `_print_Subs` implementation to see how it formats the substituted expression and where parentheses should be inserted (likely when the inner expression has low precedence like Add).
+
+```bash
+cd /testbed && nl -ba sympy/printing/latex.py | sed -n '650,780p'
+```
+
+Need one command. We'll inspect str.py _print_Subs.
+THOUGHT: To implement a fix consistent with the codebase, I should check how other printers (like the string printer) format `Subs`, especially whether they add parentheses around additive expressions. This will guide what logic to apply in the LaTeX printer.
+
+```bash
+cd /testbed && nl -ba sympy/printing/str.py | sed -n '340,430p'
+```
+
+THOUGHT: To fix `_print_Subs` correctly, I need to understand how the LaTeX printer decides when to add `\left( ... \right)` via `parenthesize`/precedence logic. I’ll locate and inspect the `parenthesize` method (and related precedence helpers) in `sympy/printing/latex.py` so I can reuse existing infrastructure rather than hardcoding checks.
+
+```bash
+cd /testbed && python - <<'PY'
+import inspect
+import sympy.printing.latex as L
+from sympy.printing.latex import LatexPrinter
+import sympy
+import sympy.printing
+import os, sys
+import sympy.printing.latex
+import textwrap
+src = inspect.getsource(LatexPrinter.parenthesize)
+print(src)
+PY
+```
+
+THOUGHT: The LaTeX printer’s `_print_Subs` currently prints the substituted expression with `self._print(expr)`, which doesn’t add parentheses for additive expressions, leading to visually ambiguous output like `\left. - x + y \right|`. I’ll update it to reuse the existing `parenthesize` infrastructure with a precedence level (`Mul`, strict) so that sums (and other lower-precedence expressions) are wrapped as `\left( ... \right)` inside the evaluation-at delimiters, producing `\left.\left(- x + y\right)\right|`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/printing/latex.py")
+s = path.read_text(encoding="utf-8")
+
+old = "        latex_expr = self._print(expr)\n"
+new = "        latex_expr = self.parenthesize(expr, PRECEDENCE[\"Mul\"], strict=True)\n"
+
+if old not in s:
+    raise SystemExit("Expected line not found; aborting to avoid unintended edit.")
+
+path.write_text(s.replace(old, new, 1), encoding="utf-8")
+print("Patched sympy/printing/latex.py:_print_Subs to parenthesize expr")
+PY
+```
+
+THOUGHT: Now I should reproduce the reported example to verify LaTeX printing of `3*Subs(-x+y, (x,),(1,))` includes parentheses around `-x + y`. I’ll run a small Python snippet that prints `latex(...)` for the expression.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Subs, latex
+from sympy.abc import x, y
+expr = 3*Subs(-x+y, (x,), (1,))
+print(latex(expr))
+PY
+```
+
+THOUGHT: The fix is implemented and verified on the reported example. Now I should stage the change and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

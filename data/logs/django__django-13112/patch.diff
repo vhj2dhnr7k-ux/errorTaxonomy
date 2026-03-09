@@ -1,0 +1,143 @@
+diff --git a/django/apps/registry.py b/django/apps/registry.py
+index 408964a146..52720b0ca1 100644
+--- a/django/apps/registry.py
++++ b/django/apps/registry.py
+@@ -36,6 +36,10 @@ class Apps:
+         # Mapping of labels to AppConfig instances for installed apps.
+         self.app_configs = {}
+ 
++        # Mapping of lowercase app labels to AppConfig instances. This enables
++        # case-insensitive app label lookups without changing AppConfig.label.
++        self._app_configs_by_label_lower = {}
++
+         # Stack of app_configs. Used to store the current state in
+         # set_available_apps and set_installed_apps.
+         self.stored_app_configs = []
+@@ -84,11 +88,21 @@ class Apps:
+             self.loading = True
+ 
+             # Phase 1: initialize app configs and import app modules.
++            seen_labels_lower = {}
+             for entry in installed_apps:
+                 if isinstance(entry, AppConfig):
+                     app_config = entry
+                 else:
+                     app_config = AppConfig.create(entry)
++                label_lower = app_config.label.lower()
++                if label_lower in seen_labels_lower:
++                    raise ImproperlyConfigured(
++                        "Application labels aren't unique, duplicates: %s, %s" % (
++                            seen_labels_lower[label_lower], app_config.label,
++                        )
++                    )
++                seen_labels_lower[label_lower] = app_config.label
++
+                 if app_config.label in self.app_configs:
+                     raise ImproperlyConfigured(
+                         "Application labels aren't unique, "
+@@ -97,6 +111,8 @@ class Apps:
+                 self.app_configs[app_config.label] = app_config
+                 app_config.apps = self
+ 
++            self._rebuild_app_configs_by_label_lower()
++
+             # Check for duplicate app names.
+             counts = Counter(
+                 app_config.name for app_config in self.app_configs.values())
+@@ -154,6 +170,11 @@ class Apps:
+         try:
+             return self.app_configs[app_label]
+         except KeyError:
++            # App labels are case-insensitive. Accept references such as
++            # those produced from model label_lower.
++            app_config = self._app_configs_by_label_lower.get(app_label.lower())
++            if app_config is not None:
++                return app_config
+             message = "No installed app with label '%s'." % app_label
+             for app_config in self.get_app_configs():
+                 if app_config.name == app_label:
+@@ -228,6 +249,16 @@ class Apps:
+                     "Conflicting '%s' models in application '%s': %s and %s." %
+                     (model_name, app_label, app_models[model_name], model))
+         app_models[model_name] = model
++        lower_app_label = app_label.lower()
++        if lower_app_label != app_label:
++            lower_app_models = self.all_models[lower_app_label]
++            if model_name in lower_app_models and lower_app_models[model_name] is not model:
++                raise RuntimeError(
++                    "Conflicting '%s' models in application '%s': %s and %s." % (
++                        model_name, lower_app_label, lower_app_models[model_name], model
++                    )
++                )
++            lower_app_models[model_name] = model
+         self.do_pending_operations(model)
+         self.clear_cache()
+ 
+@@ -321,11 +352,13 @@ class Apps:
+             for label, app_config in self.app_configs.items()
+             if app_config.name in available
+         }
++        self._rebuild_app_configs_by_label_lower()
+         self.clear_cache()
+ 
+     def unset_available_apps(self):
+         """Cancel a previous call to set_available_apps()."""
+         self.app_configs = self.stored_app_configs.pop()
++        self._rebuild_app_configs_by_label_lower()
+         self.clear_cache()
+ 
+     def set_installed_apps(self, installed):
+@@ -349,6 +382,7 @@ class Apps:
+             raise AppRegistryNotReady("App registry isn't ready yet.")
+         self.stored_app_configs.append(self.app_configs)
+         self.app_configs = {}
++        self._rebuild_app_configs_by_label_lower()
+         self.apps_ready = self.models_ready = self.loading = self.ready = False
+         self.clear_cache()
+         self.populate(installed)
+@@ -356,9 +390,24 @@ class Apps:
+     def unset_installed_apps(self):
+         """Cancel a previous call to set_installed_apps()."""
+         self.app_configs = self.stored_app_configs.pop()
++        self._rebuild_app_configs_by_label_lower()
+         self.apps_ready = self.models_ready = self.ready = True
+         self.clear_cache()
+ 
++    def _rebuild_app_configs_by_label_lower(self):
++        """Rebuild the case-insensitive app label index.
++
++        App labels are treated as case-insensitive in various parts of
++        Django (e.g. model label_lower). Keep a lowercase index so lookups
++        succeed even if AppConfig.label contains uppercase characters.
++        """
++        self._app_configs_by_label_lower = {}
++        for app_config in self.app_configs.values():
++            label_lower = app_config.label.lower()
++            # Duplicates differing only by case are rejected at populate().
++            self._app_configs_by_label_lower.setdefault(label_lower, app_config)
++
++
+     def clear_cache(self):
+         """
+         Clear all internal caches, for methods that alter the app registry.
+@@ -419,8 +468,18 @@ class Apps:
+         Take a newly-prepared model and pass it to each function waiting for
+         it. This is called at the very end of Apps.register_model().
+         """
+-        key = model._meta.app_label, model._meta.model_name
+-        for function in self._pending_operations.pop(key, []):
++        key = (model._meta.app_label, model._meta.model_name)
++        operations = list(self._pending_operations.pop(key, []))
++        lower_key = (model._meta.app_label.lower(), model._meta.model_name)
++        if lower_key != key:
++            operations.extend(self._pending_operations.pop(lower_key, []))
++        seen = set()
++        for function in operations:
++            # Avoid running the same callback twice if it was registered
++            # for both case variants.
++            if id(function) in seen:
++                continue
++            seen.add(id(function))
+             function(model)
+ 
+ 

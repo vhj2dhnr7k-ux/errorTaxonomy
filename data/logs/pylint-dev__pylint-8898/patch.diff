@@ -1,0 +1,171 @@
+diff --git a/._tmp_bad_names_rgxs/foo.py b/._tmp_bad_names_rgxs/foo.py
+new file mode 100644
+index 000000000..c4e5bcc80
+--- /dev/null
++++ b/._tmp_bad_names_rgxs/foo.py
+@@ -0,0 +1 @@
++foo = 1
+diff --git a/._tmp_bad_names_rgxs/pylintrc b/._tmp_bad_names_rgxs/pylintrc
+new file mode 100644
+index 000000000..73e02d280
+--- /dev/null
++++ b/._tmp_bad_names_rgxs/pylintrc
+@@ -0,0 +1,2 @@
++[BASIC]
++bad-names-rgxs="(foo{1,3})"
+diff --git a/._tmp_bad_names_rgxs_escape/foo.py b/._tmp_bad_names_rgxs_escape/foo.py
+new file mode 100644
+index 000000000..c4e5bcc80
+--- /dev/null
++++ b/._tmp_bad_names_rgxs_escape/foo.py
+@@ -0,0 +1 @@
++foo = 1
+diff --git a/._tmp_bad_names_rgxs_escape/pylintrc b/._tmp_bad_names_rgxs_escape/pylintrc
+new file mode 100644
+index 000000000..3eaa6ba08
+--- /dev/null
++++ b/._tmp_bad_names_rgxs_escape/pylintrc
+@@ -0,0 +1,2 @@
++[BASIC]
++bad-names-rgxs=(foo{1\,3})
+diff --git a/._tmp_bad_names_rgxs_escape2/foo.py b/._tmp_bad_names_rgxs_escape2/foo.py
+new file mode 100644
+index 000000000..c4e5bcc80
+--- /dev/null
++++ b/._tmp_bad_names_rgxs_escape2/foo.py
+@@ -0,0 +1 @@
++foo = 1
+diff --git a/._tmp_bad_names_rgxs_escape2/pylintrc b/._tmp_bad_names_rgxs_escape2/pylintrc
+new file mode 100644
+index 000000000..3eaa6ba08
+--- /dev/null
++++ b/._tmp_bad_names_rgxs_escape2/pylintrc
+@@ -0,0 +1,2 @@
++[BASIC]
++bad-names-rgxs=(foo{1\,3})
+diff --git a/._tmp_regex_csv/foo.py b/._tmp_regex_csv/foo.py
+new file mode 100644
+index 000000000..bafc5d9a1
+--- /dev/null
++++ b/._tmp_regex_csv/foo.py
+@@ -0,0 +1 @@
++x=1
+diff --git a/._tmp_regex_csv/pylintrc b/._tmp_regex_csv/pylintrc
+new file mode 100644
+index 000000000..2ab4cfd7c
+--- /dev/null
++++ b/._tmp_regex_csv/pylintrc
+@@ -0,0 +1,5 @@
++[MAIN]
++load-plugins=
++
++[BASIC]
++bad-name-rgxs=(foo{1\,3})
+diff --git a/pylint/utils/utils.py b/pylint/utils/utils.py
+index fa7f7b92f..31a801f37 100644
+--- a/pylint/utils/utils.py
++++ b/pylint/utils/utils.py
+@@ -30,6 +30,7 @@ from typing import (
+     List,
+     Literal,
+     Pattern,
++    Optional,
+     TextIO,
+     Tuple,
+     TypeVar,
+@@ -210,27 +211,86 @@ def register_plugins(linter: PyLinter, directory: str) -> None:
+ 
+ 
+ def _splitstrip(string: str, sep: str = ",") -> list[str]:
+-    """Return a list of stripped string by splitting the string given as
++    """Return a list of stripped strings by splitting the string given as
+     argument on `sep` (',' by default), empty strings are discarded.
+ 
++    This splitter supports:
++    - quoting list items with single or double quotes (quotes are removed)
++    - escaping the separator with a backslash (e.g. ``\,``)
++
++    This is particularly useful for values that legitimately contain commas,
++    such as regular expressions with quantifiers like ``{1,3}``.
++
+     >>> _splitstrip('a, b, c   ,  4,,')
+     ['a', 'b', 'c', '4']
+     >>> _splitstrip('a')
+     ['a']
+     >>> _splitstrip('a,\nb,\nc,')
+     ['a', 'b', 'c']
++    >>> _splitstrip('"foo{1,3}"')
++    ['foo{1,3}']
++    >>> _splitstrip(r'(foo{1\,3})')
++    ['(foo{1,3})']
++    """
++    items: list[str] = []
++    i = 0
++    n = len(string)
++
++    while i < n:
++        # Skip leading whitespace before a field.
++        while i < n and string[i].isspace():
++            i += 1
++        if i >= n:
++            break
+ 
+-    :type string: str or unicode
+-    :param string: a csv line
++        field_chars: list[str] = []
++        quote_char: Optional[str] = None
+ 
+-    :type sep: str or unicode
+-    :param sep: field separator, default to the comma (',')
++        # Only treat quotes as quoting when they begin the field.
++        if string[i] in ("'", '"'):
++            quote_char = string[i]
++            i += 1
+ 
+-    :rtype: str or unicode
+-    :return: the unquoted string (or the input string if it wasn't quoted)
+-    """
+-    return [word.strip() for word in string.split(sep) if word.strip()]
++        while i < n:
++            ch = string[i]
+ 
++            if quote_char is None:
++                # End of field (unquoted)
++                if ch == sep:
++                    i += 1
++                    break
++
++                # Backslash escapes for separator and backslash itself.
++                if ch == "\\" and i + 1 < n and string[i + 1] in (sep, "\\"):
++                    field_chars.append(string[i + 1])
++                    i += 2
++                    continue
++            else:
++                # End of quoted field
++                if ch == quote_char:
++                    i += 1
++                    # Consume trailing whitespace after closing quote
++                    while i < n and string[i].isspace():
++                        i += 1
++                    # Consume separator if present
++                    if i < n and string[i] == sep:
++                        i += 1
++                    break
++
++                # Backslash escapes inside quotes (quote char and backslash).
++                if ch == "\\" and i + 1 < n and string[i + 1] in (quote_char, "\\"):
++                    field_chars.append(string[i + 1])
++                    i += 2
++                    continue
++
++            field_chars.append(ch)
++            i += 1
++
++        field = "".join(field_chars).strip()
++        if field:
++            items.append(_unquote(field))
++
++    return items
+ 
+ def _unquote(string: str) -> str:
+     """Remove optional quotes (simple or double) from the string.

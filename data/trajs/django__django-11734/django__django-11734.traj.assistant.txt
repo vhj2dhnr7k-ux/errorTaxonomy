@@ -1,0 +1,168 @@
+THOUGHT: I need to locate the relevant ORM implementation in this codebase (likely Django). First, I’ll inspect the repository structure to confirm where query/queryset and expression handling lives so I can trace how OuterRef is resolved under exclude() / ~Q().
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Now that I know this is the Django codebase, I should locate the failing test and any related code paths. I’ll search for the new/mentioned test name to see exactly what scenario triggers the error and which query constructs are involved.
+
+```bash
+cd /testbed && rg -n "test_exists_exclude|OuterRef\(" tests/queries/test_qs_combinators.py tests/queries -S
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use grep to find the test and the relevant OuterRef usage in the queries tests to understand the expected behavior and the failure context.
+
+```bash
+cd /testbed && grep -RInE "test_exists_exclude|OuterRef\(" tests/queries/test_qs_combinators.py tests/queries | head -n 50
+```
+
+THOUGHT: The mentioned test isn’t present (or named differently) in this snapshot, so I’ll search broadly for any usage patterns of Exists with exclude() and OuterRef to find comparable tests or existing fixes, which will help pinpoint the ORM bug location.
+
+```bash
+cd /testbed && grep -RInE "Exists\(|OuterRef\(|exclude\(.*OuterRef|~Q\(.*OuterRef" tests | head -n 80
+```
+
+THOUGHT: The traceback mentions a ValueError about "reference to an outer query". I need to find where Django raises that exact error to understand what condition triggers it (likely when OuterRef is resolved outside a Subquery/Exists context). I’ll grep the source for the error string to locate the relevant code path to fix.
+
+```bash
+cd /testbed && grep -RIn "This queryset contains a reference to an outer query and may only be used in a subquery" django | head -n 50
+```
+
+THOUGHT: The exact error text wasn’t found, so I’ll search for the more general phrase "outer query" in Django ORM code. This should reveal where OuterRef usage is checked/blocked and help identify why exclude() or ~Q() changes the model or query context.
+
+```bash
+cd /testbed && grep -RIn "outer query" django/db/models | head -n 80
+```
+
+THOUGHT: The error string is in django/db/models/expressions.py around the OuterRef/ResolvedOuterRef implementation. I need to inspect that section first to see how it determines when an OuterRef is “resolved” and when it errors. Then I can trace how exclude() / ~Q() may cause incorrect resolution with the wrong model/query.
+
+```bash
+cd /testbed && nl -ba django/db/models/expressions.py | sed -n '520,620p'
+```
+
+THOUGHT: The failure likely comes from Django’s special handling of exclude() across relations (split_exclude) creating an internal subquery where OuterRef gets resolved/compiled incorrectly. Next I need to inspect the implementation of QuerySet.exclude()/~Q handling and especially Query.split_exclude in django/db/models/sql/query.py to see where OuterRef is being resolved against the wrong query/model.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1500,1900p'
+```
+
+THOUGHT: The key behavior difference between filter() and exclude()/~Q() for multi-join lookups is usually implemented via Query.split_exclude(). I need to locate that function (and related negated Q handling) to see how it constructs the inner subquery and why OuterRef ends up being resolved/compiled against the wrong query/model.
+
+```bash
+cd /testbed && grep -n "def split_exclude" -n django/db/models/sql/query.py
+```
+
+THOUGHT: I’ve found where split_exclude() is defined; now I need to read its implementation to understand how it builds the subquery for exclude() across relations and how/when it resolves expressions like OuterRef. The fix will likely ensure OuterRef resolves using the outer query (Number) rather than the inner query (Item) when exclude() or negated Q is used.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1660,1765p'
+```
+
+THOUGHT: The crash likely happens because ResolvedOuterRef is being treated like a normal F() and resolved against the *inner* query model/aliases during exclude()/~Q() rewriting (e.g., split_exclude). I need to find where Django handles ResolvedOuterRef (or fails to) when resolving references, so the next step is to locate all usages of ResolvedOuterRef and OuterRef in the ORM source.
+
+```bash
+cd /testbed && grep -RIn "ResolvedOuterRef|OuterRef\(" django/db/models | head -n 80
+```
+
+THOUGHT: My grep pattern failed due to unescaped parentheses. I’ll re-run using extended regex and proper escaping to find all relevant references to ResolvedOuterRef and OuterRef usage across the ORM, to identify where negation/exclude might be incorrectly resolving the expression.
+
+```bash
+cd /testbed && grep -RInE "ResolvedOuterRef|OuterRef\(" django/db/models | head -n 120
+```
+
+THOUGHT: I’m going to inspect the import section of django/db/models/sql/query.py to see how OuterRef is imported and where to add ResolvedOuterRef (needed to distinguish user-supplied OuterRef() from plain F() in split_exclude()).
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1,120p'
+```
+
+THOUGHT: To understand why OuterRef works in filter() but fails in exclude()/~Q(), I need to inspect how Subquery/Exists treat OuterRef references. The error originates from ResolvedOuterRef.as_sql(), so I’ll read the Subquery/Exists implementation in expressions.py around where it documents OuterRef to see how/when these references are resolved and compiled.
+
+```bash
+cd /testbed && nl -ba django/db/models/expressions.py | sed -n '950,1120p'
+```
+
+Need one command. We'll inspect query.resolve_expression.
+THOUGHT: The error is raised by `ResolvedOuterRef.as_sql()`, which should never be reached if the subquery properly resolves outer references when the `Exists(Subquery)` is attached to the outer query. I need to inspect `Query.resolve_expression()` in `django/db/models/sql/query.py` to see how it resolves `OuterRef`/external columns, and why that resolution might be skipped or misapplied for `exclude()` / negated `Q()` paths (likely via `split_exclude()`).
+
+```bash
+cd /testbed && grep -n "def resolve_expression" -n django/db/models/sql/query.py | head -n 20
+```
+
+THOUGHT: I’ll read the body of Query.resolve_expression(), since that’s where subqueries are prepared and where outer references should get marked as external aliases. If exclude()/~Q() causes the wrong query to be passed here (or not passed), it would explain why ResolvedOuterRef remains unhandled and later errors at SQL compilation.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '980,1105p'
+```
+
+THOUGHT: To implement the fix correctly, I need to see how and when `split_exclude()` is invoked during filter/exclude and negated `Q()` processing. I’ll locate all call sites of `split_exclude()` in the ORM so I can reason about the extra subquery level and how OuterRef depth should be adjusted.
+
+```bash
+cd /testbed && grep -RIn "split_exclude(" django/db/models/sql/query.py
+```
+
+THOUGHT: I’ll inspect the code around where `split_exclude()` is called (near line ~1279) to understand under what conditions exclude()/negated Q leads to query splitting, and what `filter_expr` contains at that point (e.g., whether it can include OuterRef already resolved or not).
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1200,1325p'
+```
+
+THOUGHT: The crash happens because `exclude()`/negated `Q()` on an N-to-many relation triggers `Query.split_exclude()`, which introduces an extra subquery level. Any `OuterRef()` passed into the original subquery now needs its “depth” increased so it still targets the *original* outer query (e.g., `Number`) rather than the intermediate query created by `split_exclude()` (e.g., `Item`). The current code blindly rewrites any `F()` RHS to `OuterRef(filter_rhs.name)`, which collapses nesting and makes `OuterRef` bind to the wrong model. I’ll fix `split_exclude()` to detect `OuterRef`/`ResolvedOuterRef` and wrap them appropriately, and import `ResolvedOuterRef` to do so.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+s = path.read_text()
+
+# 1) Import ResolvedOuterRef.
+old_import = "from django.db.models.expressions import (\n    BaseExpression, Col, F, OuterRef, Ref, SimpleCol,\n)\n"
+new_import = "from django.db.models.expressions import (\n    BaseExpression, Col, F, OuterRef, Ref, ResolvedOuterRef, SimpleCol,\n)\n"
+if old_import not in s:
+    raise SystemExit("Expected import block not found; aborting.")
+s = s.replace(old_import, new_import)
+
+# 2) Fix split_exclude() OuterRef handling.
+old_block = (
+    "        filter_lhs, filter_rhs = filter_expr\n"
+    "        if isinstance(filter_rhs, F):\n"
+    "            filter_expr = (filter_lhs, OuterRef(filter_rhs.name))\n"
+)
+new_block = (
+    "        filter_lhs, filter_rhs = filter_expr\n"
+    "        if isinstance(filter_rhs, F):\n"
+    "            # split_exclude() introduces an extra subquery level.\n"
+    "            #\n"
+    "            # If the original RHS already contained an OuterRef (possibly\n"
+    "            # resolved because it came from a Subquery/Exists attached to an\n"
+    "            # outer query), bump its nesting level so it still points at the\n"
+    "            # intended outer query rather than the intermediate query\n"
+    "            # created here.\n"
+    "            if isinstance(filter_rhs, OuterRef):\n"
+    "                filter_expr = (filter_lhs, OuterRef(filter_rhs))\n"
+    "            elif isinstance(filter_rhs, ResolvedOuterRef):\n"
+    "                filter_expr = (filter_lhs, OuterRef(OuterRef(filter_rhs.name)))\n"
+    "            else:\n"
+    "                filter_expr = (filter_lhs, OuterRef(filter_rhs.name))\n"
+)
+if old_block not in s:
+    raise SystemExit("Expected split_exclude block not found; aborting.")
+s = s.replace(old_block, new_block)
+
+path.write_text(s)
+print("Patched", path)
+PY
+```
+
+THOUGHT: I’ve made a source change in `Query.split_exclude()` to correctly “bump” nested `OuterRef()` references when `exclude()`/negated `Q()` forces an extra subquery level. Next I need to run the relevant Django test label(s) to ensure the ORM no longer crashes and to catch any regressions from the import or logic changes.
+
+```bash
+cd /testbed && python tests/runtests.py queries --verbosity 2
+```
+
+THOUGHT: The queries test suite passed, which is a good sign. Before submitting, I should review the diff to ensure only the intended non-test files were changed and that the change is minimal and stylistically consistent. Then I’ll stage and output the patch as requested.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

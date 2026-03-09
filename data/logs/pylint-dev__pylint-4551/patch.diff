@@ -1,0 +1,148 @@
+diff --git a/pylint/pyreverse/inspector.py b/pylint/pyreverse/inspector.py
+index 8fa122022..e410a5080 100644
+--- a/pylint/pyreverse/inspector.py
++++ b/pylint/pyreverse/inspector.py
+@@ -224,17 +224,136 @@ class Linker(IdGeneratorMixIn, utils.LocalsVisitor):
+             pass
+ 
+     @staticmethod
+-    def handle_assignattr_type(node, parent):
+-        """handle an astroid.assignattr node
++    def _safe_infer(node):
++        """Infer *node* and return a set of inferred values.
+ 
+-        handle instance_attrs_type
++        We purposefully swallow inference errors since pyreverse should be
++        best-effort.
+         """
+         try:
+-            values = set(node.infer())
+-            current = set(parent.instance_attrs_type[node.attrname])
+-            parent.instance_attrs_type[node.attrname] = list(current | values)
++            return set(node.infer())
+         except astroid.InferenceError:
+-            pass
++            return set()
++
++    @staticmethod
++    def _arg_annotation(function, arg_name):
++        """Return the annotation node for *arg_name* in *function*, if any."""
++        args = function.args
++
++        names = []
++        annotations = []
++
++        # Positional-only args (Python 3.8+)
++        posonly = getattr(args, "posonlyargs", []) or []
++        posonly_annotations = getattr(args, "posonlyargs_annotations", None)
++        if posonly_annotations is None:
++            posonly_annotations = [None] * len(posonly)
++        names.extend([a.name for a in posonly])
++        annotations.extend(list(posonly_annotations))
++
++        # Regular args
++        reg_args = getattr(args, "args", []) or []
++        reg_annotations = getattr(args, "annotations", None)
++        if reg_annotations is None:
++            reg_annotations = [None] * len(reg_args)
++        names.extend([a.name for a in reg_args])
++        annotations.extend(list(reg_annotations))
++
++        # Keyword-only args
++        kwonly = getattr(args, "kwonlyargs", []) or []
++        kwonly_annotations = getattr(args, "kwonlyargs_annotations", None)
++        if kwonly_annotations is None:
++            kwonly_annotations = [None] * len(kwonly)
++        names.extend([a.name for a in kwonly])
++        annotations.extend(list(kwonly_annotations))
++
++        # *args / **kwargs
++        vararg = getattr(args, "vararg", None)
++        if vararg:
++            names.append(vararg)
++            annotations.append(getattr(args, "varargannotation", None))
++        kwarg = getattr(args, "kwarg", None)
++        if kwarg:
++            names.append(kwarg)
++            annotations.append(getattr(args, "kwargannotation", None))
++
++        mapping = dict(zip(names, annotations))
++        return mapping.get(arg_name)
++
++    @staticmethod
++    def _is_none_type(value):
++        """Return True if *value* represents None / NoneType in astroid inference."""
++        if isinstance(value, astroid.Const) and value.value is None:
++            return True
++        if isinstance(value, astroid.ClassDef) and getattr(value, "name", None) == "NoneType":
++            return True
++        if isinstance(value, astroid.Instance):
++            proxied = getattr(value, "_proxied", None)
++            return isinstance(proxied, astroid.ClassDef) and getattr(proxied, "name", None) == "NoneType"
++        return False
++
++    @staticmethod
++    def _remove_nones_if_others_exist(values):
++        """Remove None/NoneType from inferred values if something more specific exists."""
++        if not values:
++            return values
++        non_none = {v for v in values if not Linker._is_none_type(v)}
++        return non_none if non_none else values
++
++    @staticmethod
++    def handle_assignattr_type(node, parent):
++        """Handle an astroid.AssignAttr node and populate instance_attrs_type.
++
++        Besides standard inference, this uses Python 3 type hints to determine the
++        attribute's type for common patterns such as:
++
++            def __init__(self, a: str = None):
++                self.a = a
++        """
++        values = set()
++
++        # 1) Keep existing behaviour (best effort inference).
++        values |= Linker._safe_infer(node)
++
++        # 2) Try RHS inference (e.g. `self.a = expr`).
++        assign = node.parent
++        value_expr = getattr(assign, "value", None)
++        if value_expr is not None:
++            values |= Linker._safe_infer(value_expr)
++
++        # 3) Use annotations when available.
++        annotated_values = set()
++
++        # 3a) Direct attribute annotation: `self.a: SomeType = ...`
++        if isinstance(assign, astroid.AnnAssign) and getattr(assign, "annotation", None) is not None:
++            annotated_values |= Linker._safe_infer(assign.annotation)
++
++        # 3b) Parameter annotation: `self.a = a` where `a: SomeType`
++        frame = node.frame()
++        if (
++            isinstance(frame, astroid.FunctionDef)
++            and isinstance(value_expr, astroid.Name)
++            and getattr(value_expr, "name", None)
++        ):
++            ann = Linker._arg_annotation(frame, value_expr.name)
++            if ann is not None:
++                annotated_values |= Linker._safe_infer(ann)
++
++        if annotated_values:
++            values |= annotated_values
++            # Default values often infer to None/NoneType; drop it when the annotation
++            # does not explicitly include NoneType (e.g. Optional/Union[..., None]).
++            if not any(Linker._is_none_type(v) for v in annotated_values):
++                values = Linker._remove_nones_if_others_exist(values)
++
++        # Final cleanup.
++        values.discard(astroid.Uninferable)
++
++        if not values:
++            return
++
++        current = set(parent.instance_attrs_type[node.attrname])
++        parent.instance_attrs_type[node.attrname] = list(current | values)
+ 
+     def visit_import(self, node):
+         """visit an astroid.Import node

@@ -1,0 +1,85 @@
+THOUGHT: I need to inspect the current implementation of `django/core/files/locks.py` to confirm how the POSIX (fcntl-based) `lock()`/`unlock()` functions currently behave and where the incorrect boolean return value is coming from before applying the fix.
+
+```bash
+cd /testbed && nl -ba django/core/files/locks.py | sed -n '1,220p'
+```
+
+THOUGHT: The POSIX (fcntl-based) implementation currently compares `fcntl.flock()`’s return value to `0`, but `flock()` returns `None` on success and raises `OSError` on failure. That makes `lock()`/`unlock()` always return `False`. I’ll update both functions to return `True` on success and `False` on `OSError`, matching the intended boolean API and the Windows implementation’s “no exception, boolean result” behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/core/files/locks.py")
+data = path.read_text()
+
+old = """\
+        def lock(f, flags):
+            ret = fcntl.flock(_fd(f), flags)
+            return ret == 0
+
+        def unlock(f):
+            ret = fcntl.flock(_fd(f), fcntl.LOCK_UN)
+            return ret == 0
+"""
+
+new = """\
+        def lock(f, flags):
+            try:
+                fcntl.flock(_fd(f), flags)
+                return True
+            except OSError:
+                return False
+
+        def unlock(f):
+            try:
+                fcntl.flock(_fd(f), fcntl.LOCK_UN)
+                return True
+            except OSError:
+                return False
+"""
+
+if old not in data:
+    raise SystemExit("Expected snippet not found; aborting to avoid unintended edit.")
+
+path.write_text(data.replace(old, new, 1))
+PY
+```
+
+THOUGHT: I should verify that the edit applied cleanly and the fcntl-based `lock()`/`unlock()` now use try/except and return booleans as intended, without affecting the fallback (no-locking) branch.
+
+```bash
+cd /testbed && nl -ba django/core/files/locks.py | sed -n '90,160p'
+```
+
+THOUGHT: Now I’ll quickly reproduce the bug scenario and validate the fix by acquiring an exclusive lock on one file handle, then attempting a non-blocking exclusive lock on a second handle to the same file; the first should return True, the second should return False (instead of always False). I’ll also confirm `unlock()` returns True.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, tempfile
+from django.core.files import locks
+
+fd, path = tempfile.mkstemp()
+os.close(fd)
+
+with open(path, "wb") as f1, open(path, "wb") as f2:
+    r1 = locks.lock(f1, locks.LOCK_EX)
+    r2 = locks.lock(f2, locks.LOCK_EX | locks.LOCK_NB)
+    r3 = locks.unlock(f1)
+    print("lock1", r1)
+    print("lock2_nonblocking", r2)
+    print("unlock1", r3)
+PY
+```
+
+THOUGHT: The behavior now matches expectations. I’ll stage the change and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The previous submission command timed out, likely due to staging or diffing the entire repo. I’ll stage only the modified source file and show the cached diff for that file to complete submission quickly.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add django/core/files/locks.py && git diff --cached -- django/core/files/locks.py
+```

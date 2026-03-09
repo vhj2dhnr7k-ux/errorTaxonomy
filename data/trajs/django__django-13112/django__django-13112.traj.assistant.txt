@@ -1,0 +1,437 @@
+THOUGHT: I need to inspect the repository layout to find where the Django migration/app-loading logic lives in this testbed. Listing the tree will tell me whether this is Django’s source code, a minimal reproduction project, or a related utility library.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed due to a malformed flag (likely a Unicode dash). I’ll rerun using standard ASCII `-la` to correctly list the repository contents.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This looks like a Django core regression. I’ll first locate where the exact ValueError message is raised so we can understand how Django is constructing/lowercasing the app label in the lazy reference and why the app registry lookup fails with mixed-case app names.
+
+```bash
+cd /testbed && rg -n "declared with a lazy reference to" -S django
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll fall back to `grep -R` to find where Django raises that lazy-reference ValueError, which will point to the code path that likely mishandles mixed-case app names.
+
+```bash
+cd /testbed && grep -RIn -- "declared with a lazy reference to" django
+```
+
+THOUGHT: The message may differ slightly across versions, so I’ll broaden the search to find any Django code mentioning “lazy reference” and then home in on the app-registry resolution logic involved in model relation checks.
+
+```bash
+cd /testbed && grep -RIn -- "lazy reference" django
+```
+
+THOUGHT: The relevant error is constructed in `django/core/checks/model_checks.py`. I’ll inspect that section to see how Django derives the app label/model label from the lazy reference and how it determines whether the referenced app is installed (likely involving lowercasing).
+
+```bash
+cd /testbed && nl -ba django/core/checks/model_checks.py | sed -n '110,210p'
+```
+
+THOUGHT: The error is produced when Django checks pending (lazy) model operations and calls `apps.get_app_config(model_key[0])`. The failing scenario suggests `model_key[0]` is lowercased (e.g., `dj_reglogin`) while the installed app’s label is kept mixed-case (e.g., `DJ_RegLogin`). To fix generally, I need to find where `AppConfig.label` is derived/normalized and where the app registry keys labels, then adjust to treat labels case-insensitively (most likely by normalizing labels to lowercase at registration time). Next step: inspect `AppConfig` and the app registry implementation.
+
+```bash
+cd /testbed && nl -ba django/apps/config.py | sed -n '1,220p'
+```
+
+THOUGHT: The mismatch likely comes from Django storing pending model operations keyed by a lowercased app label (e.g., `dj_reglogin`) while the app registry stores the installed `AppConfig.label` as mixed-case (`DJ_RegLogin`). To confirm where labels are normalized (or not), I need to inspect the app registry implementation, especially `populate()`, `get_app_config()`, and `lazy_model_operation()` in `django/apps/registry.py`.
+
+```bash
+cd /testbed && nl -ba django/apps/registry.py | sed -n '1,260p'
+```
+
+THOUGHT: I need to zoom in on `Apps.get_app_config()` because that’s where lookups by app label happen. If it does a case-sensitive dict lookup in `self.app_configs`, a mixed-case `AppConfig.label` would break any later lookup using a normalized (lowercase) label from lazy references. Viewing just that section will clarify the exact behavior and what change is appropriate.
+
+```bash
+cd /testbed && nl -ba django/apps/registry.py | sed -n '120,190p'
+```
+
+Need single command. Let's view relevant part around lazy_model_operation.
+THOUGHT: The failing lazy-reference check iterates `apps._pending_operations` keys, so the app label stored there must be lowercased somewhere. To fix mixed-case app labels generally, I need to inspect `Apps.lazy_model_operation()` and related helpers to see whether it normalizes app labels (e.g., `.lower()`) when creating pending-operation keys, causing mismatches with `self.app_configs` which are currently keyed case-sensitively by `AppConfig.label`.
+
+```bash
+cd /testbed && nl -ba django/apps/registry.py | sed -n '300,420p'
+```
+
+THOUGHT: `lazy_model_operation()` stores pending operations using the `model_keys` exactly as provided, so the lowercasing mismatch must happen earlier when Django converts a string model reference (like `'DJ_RegLogin.Category'`) into an `(app_label, modelname)` tuple. I need to find the helper that performs this conversion (commonly `make_model_tuple()` / `resolve_relation()`), then ensure it preserves the original app label casing (or normalizes consistently with how `AppConfig.label` is stored).
+
+```bash
+cd /testbed && grep -RIn -- "def make_model_tuple" django
+```
+
+THOUGHT: The conversion from model reference to `(app_label, modelname)` likely happens in `make_model_tuple()` or related relation-resolution utilities. I’ll inspect `django/db/models/utils.py` to see if it lowercases the app label (which would cause the pending-operations key to use lowercase while the installed app label may be mixed case).
+
+```bash
+cd /testbed && nl -ba django/db/models/utils.py | sed -n '1,120p'
+```
+
+THOUGHT: Fixing only `get_app_config()` to be case-insensitive might improve the error message but won’t resolve the underlying lazy relation resolution if `get_registered_model()` and `all_models` lookups are still case-sensitive on the app label. I need to inspect `Apps.get_registered_model()` to see how it indexes `all_models` and decide where to normalize app labels consistently.
+
+```bash
+cd /testbed && grep -n "def get_registered_model" -n django/apps/registry.py
+```
+
+THOUGHT: I’ll view `get_registered_model()` implementation. If it uses the `app_label` directly to index `all_models` (a defaultdict), a case mismatch between `model._meta.app_label` and the `app_label` derived from string references will break model resolution and create pending operations with a different key. That would explain the crash. Understanding this function will guide whether we should normalize `AppConfig.label` or the app label part of `make_model_tuple()`.
+
+```bash
+cd /testbed && nl -ba django/apps/registry.py | sed -n '240,310p'
+```
+
+THOUGHT: I must also ensure that pending lazy model operations are keyed consistently so they get executed when the model is registered. If pending keys are stored under lowercase app labels but model registration triggers `do_pending_operations()` using the model’s actual `app_label`, operations might never run. I’ll inspect `do_pending_operations()` to see what key it uses and whether we need to make it aware of case-insensitive aliases.
+
+```bash
+cd /testbed && nl -ba django/apps/registry.py | sed -n '417,490p'
+```
+
+THOUGHT: I’m going to patch Django’s app registry to treat app labels case-insensitively for lookups and pending model operations, without changing the actual `AppConfig.label`. This should prevent lazy references using lowercase labels (e.g. from `label_lower`) from failing when the installed app label contains uppercase characters. First I’ll update `django/apps/registry.py` accordingly (add a lowercase-label index, rebuild it when app configs change, and make pending operations/model registration handle label case variants).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("django/apps/registry.py")
+s = path.read_text()
+
+# 1) Add a lower-case label index to Apps.__init__ right after self.app_configs = {}
+needle = "        # Mapping of labels to AppConfig instances for installed apps.\n        self.app_configs = {}\n"
+if needle not in s:
+    raise SystemExit("Couldn't find insertion point for _app_configs_by_label_lower")
+insert = needle + "\n        # Mapping of lowercase app labels to AppConfig instances. This enables\n        # case-insensitive app label lookups without changing AppConfig.label.\n        self._app_configs_by_label_lower = {}\n"
+s = s.replace(needle, insert)
+
+# 2) In populate(), track case-insensitive duplicates and fill lower index.
+# Insert local tracking dict after 'Phase 1' comment.
+needle = "            # Phase 1: initialize app configs and import app modules.\n"
+if needle not in s:
+    raise SystemExit("Couldn't find Phase 1 comment")
+s = s.replace(
+    needle,
+    needle + "            seen_labels_lower = {}\n"
+)
+
+# Insert case-insensitive duplicate detection before existing exact-duplicate check.
+needle = "                if app_config.label in self.app_configs:\n"
+if needle not in s:
+    raise SystemExit("Couldn't find exact duplicate label check")
+dup_block = (
+    "                label_lower = app_config.label.lower()\n"
+    "                if label_lower in seen_labels_lower:\n"
+    "                    raise ImproperlyConfigured(\n"
+    "                        \"Application labels aren't unique, duplicates: %s, %s\" % (\n"
+    "                            seen_labels_lower[label_lower], app_config.label,\n"
+    "                        )\n"
+    "                    )\n"
+    "                seen_labels_lower[label_lower] = app_config.label\n\n"
+)
+s = s.replace(needle, dup_block + needle)
+
+# After finishing Phase 1 loop, rebuild the lower index.
+# Place after setting app_config.apps = self for each config? easiest after loop end:
+needle = "                self.app_configs[app_config.label] = app_config\n                app_config.apps = self\n\n            # Check for duplicate app names.\n"
+if needle not in s:
+    raise SystemExit("Couldn't find end of Phase 1 insertion point")
+s = s.replace(
+    needle,
+    "                self.app_configs[app_config.label] = app_config\n                app_config.apps = self\n\n            self._rebuild_app_configs_by_label_lower()\n\n            # Check for duplicate app names.\n"
+)
+
+# 3) Add helper method _rebuild_app_configs_by_label_lower() on Apps, just before clear_cache().
+needle = "    def clear_cache(self):\n"
+if needle not in s:
+    raise SystemExit("Couldn't find clear_cache() to insert helper before it")
+helper = (
+    "    def _rebuild_app_configs_by_label_lower(self):\n"
+    "        \"\"\"Rebuild the case-insensitive app label index.\n\n"
+    "        App labels are treated as case-insensitive in various parts of\n"
+    "        Django (e.g. model label_lower). Keep a lowercase index so lookups\n"
+    "        succeed even if AppConfig.label contains uppercase characters.\n"
+    "        \"\"\"\n"
+    "        self._app_configs_by_label_lower = {}\n"
+    "        for app_config in self.app_configs.values():\n"
+    "            label_lower = app_config.label.lower()\n"
+    "            # Duplicates differing only by case are rejected at populate().\n"
+    "            self._app_configs_by_label_lower.setdefault(label_lower, app_config)\n\n\n"
+)
+s = s.replace(needle, helper + needle)
+
+# 4) Make get_app_config() case-insensitive by label.
+old = (
+    "        try:\n"
+    "            return self.app_configs[app_label]\n"
+    "        except KeyError:\n"
+)
+if old not in s:
+    raise SystemExit("Couldn't find get_app_config() lookup block")
+new = (
+    "        try:\n"
+    "            return self.app_configs[app_label]\n"
+    "        except KeyError:\n"
+    "            # App labels are case-insensitive. Accept references such as\n"
+    "            # those produced from model label_lower.\n"
+    "            app_config = self._app_configs_by_label_lower.get(app_label.lower())\n"
+    "            if app_config is not None:\n"
+    "                return app_config\n"
+)
+s = s.replace(old, new, 1)
+
+# 5) Ensure case-insensitive index stays correct when app_configs is replaced.
+def inject_rebuild_after(snippet):
+    if snippet not in s:
+        raise SystemExit(f"Couldn't find snippet to inject rebuild: {snippet!r}")
+    return snippet + "\n        self._rebuild_app_configs_by_label_lower()\n"
+
+# set_available_apps(): after assignment to self.app_configs
+s = s.replace(
+    "        self.app_configs = {\n            label: app_config\n            for label, app_config in self.app_configs.items()\n            if app_config.name in available\n        }\n        self.clear_cache()\n",
+    "        self.app_configs = {\n            label: app_config\n            for label, app_config in self.app_configs.items()\n            if app_config.name in available\n        }\n        self._rebuild_app_configs_by_label_lower()\n        self.clear_cache()\n",
+)
+
+# unset_available_apps(): after restoring self.app_configs
+s = s.replace(
+    "        self.app_configs = self.stored_app_configs.pop()\n        self.clear_cache()\n",
+    "        self.app_configs = self.stored_app_configs.pop()\n        self._rebuild_app_configs_by_label_lower()\n        self.clear_cache()\n",
+    1
+)
+
+# set_installed_apps(): after self.app_configs = {}
+s = s.replace(
+    "        self.app_configs = {}\n        self.apps_ready = self.models_ready = self.loading = self.ready = False\n",
+    "        self.app_configs = {}\n        self._rebuild_app_configs_by_label_lower()\n        self.apps_ready = self.models_ready = self.loading = self.ready = False\n",
+)
+
+# unset_installed_apps(): after restore
+s = s.replace(
+    "        self.app_configs = self.stored_app_configs.pop()\n        self.apps_ready = self.models_ready = self.ready = True\n",
+    "        self.app_configs = self.stored_app_configs.pop()\n        self._rebuild_app_configs_by_label_lower()\n        self.apps_ready = self.models_ready = self.ready = True\n",
+)
+
+# 6) Register models under both original and lowercase app_label to satisfy
+# pending ops created from lowercased model labels.
+needle = "        app_models[model_name] = model\n        self.do_pending_operations(model)\n"
+if needle not in s:
+    raise SystemExit("Couldn't find register_model() assignment block")
+s = s.replace(
+    needle,
+    "        app_models[model_name] = model\n        lower_app_label = app_label.lower()\n        if lower_app_label != app_label:\n            lower_app_models = self.all_models[lower_app_label]\n            if model_name in lower_app_models and lower_app_models[model_name] is not model:\n                raise RuntimeError(\n                    \"Conflicting '%s' models in application '%s': %s and %s.\" % (\n                        model_name, lower_app_label, lower_app_models[model_name], model\n                    )\n                )\n            lower_app_models[model_name] = model\n        self.do_pending_operations(model)\n"
+)
+
+# 7) Execute pending operations registered under either cased key.
+needle = "        key = model._meta.app_label, model._meta.model_name\n        for function in self._pending_operations.pop(key, []):\n            function(model)\n"
+if needle not in s:
+    raise SystemExit("Couldn't find do_pending_operations() block")
+s = s.replace(
+    needle,
+    "        key = (model._meta.app_label, model._meta.model_name)\n"
+    "        operations = list(self._pending_operations.pop(key, []))\n"
+    "        lower_key = (model._meta.app_label.lower(), model._meta.model_name)\n"
+    "        if lower_key != key:\n"
+    "            operations.extend(self._pending_operations.pop(lower_key, []))\n"
+    "        seen = set()\n"
+    "        for function in operations:\n"
+    "            # Avoid running the same callback twice if it was registered\n"
+    "            # for both case variants.\n"
+    "            if id(function) in seen:\n"
+    "                continue\n"
+    "            seen.add(id(function))\n"
+    "            function(model)\n"
+)
+
+path.write_text(s)
+print("Patched", path)
+PY
+```
+
+THOUGHT: I’ve made a substantial change to Django’s app registry; before attempting any reproduction, I should sanity-check that the modified module still parses/compiles (no indentation/syntax errors) since a mistake here would break imports everywhere.
+
+```bash
+cd /testbed && python -m py_compile django/apps/registry.py
+```
+
+THOUGHT: To verify the fix matches the reported regression, I’ll run a small Python snippet that simulates (1) an installed app with a mixed-case label, (2) a pending lazy operation keyed by the lowercased app label (as happens with `label_lower`), and (3) model registration using the mixed-case label. The snippet should confirm `get_app_config('lowercase')` works and that pending operations under the lowercase key are executed when the model is registered.
+
+```bash
+cd /testbed && python - <<'PY'
+import types
+from django.apps import AppConfig
+from django.apps.registry import Apps
+
+# Create a fake module for a mixed-case app.
+mod = types.ModuleType("DJ_RegLogin")
+mod.__file__ = "/tmp/DJ_RegLogin/__init__.py"
+
+class MixedCaseConfig(AppConfig):
+    name = "DJ_RegLogin"
+    # label will default to "DJ_RegLogin"
+
+apps = Apps(installed_apps=[])
+apps.populate([MixedCaseConfig("DJ_RegLogin", mod)])
+
+# Case-insensitive get_app_config().
+assert apps.get_app_config("DJ_RegLogin").label == "DJ_RegLogin"
+assert apps.get_app_config("dj_reglogin").label == "DJ_RegLogin"
+
+# Simulate a model and a pending operation stored under lowercase label.
+class _Meta:
+    app_label = "DJ_RegLogin"
+    model_name = "category"
+
+class Category:
+    _meta = _Meta()
+
+ran = {"ok": False}
+apps._pending_operations[("dj_reglogin", "category")].append(lambda model: ran.__setitem__("ok", True))
+
+apps.register_model("DJ_RegLogin", Category)
+assert ran["ok"] is True, "pending operation didn't run for lowercase key"
+
+# Ensure model is reachable through both label casings.
+assert apps.get_registered_model("DJ_RegLogin", "category") is Category
+assert apps.get_registered_model("dj_reglogin", "category") is Category
+
+print("OK")
+PY
+```
+
+THOUGHT: The previous reproduction attempt mistakenly instantiated `Apps(installed_apps=[])`, which auto-populates immediately with an empty set and then ignores the later `populate()` call because the registry is already marked ready. I’ll rerun the same verification using `Apps(installed_apps=None)` so we populate exactly once with the mixed-case app config and can validate the case-insensitive lookup + pending-ops behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+import types
+from django.apps import AppConfig
+from django.apps.registry import Apps
+
+# Create a fake module for a mixed-case app.
+mod = types.ModuleType("DJ_RegLogin")
+mod.__file__ = "/tmp/DJ_RegLogin/__init__.py"
+
+class MixedCaseConfig(AppConfig):
+    name = "DJ_RegLogin"
+    # label defaults to "DJ_RegLogin"
+
+apps = Apps(installed_apps=None)
+apps.populate([MixedCaseConfig("DJ_RegLogin", mod)])
+
+# Case-insensitive get_app_config().
+assert apps.get_app_config("DJ_RegLogin").label == "DJ_RegLogin"
+assert apps.get_app_config("dj_reglogin").label == "DJ_RegLogin"
+
+# Simulate a model and a pending operation stored under lowercase label.
+class _Meta:
+    app_label = "DJ_RegLogin"
+    model_name = "category"
+
+class Category:
+    _meta = _Meta()
+
+ran = {"ok": False}
+apps._pending_operations[("dj_reglogin", "category")].append(lambda model: ran.__setitem__("ok", True))
+
+apps.register_model("DJ_RegLogin", Category)
+
+assert ran["ok"] is True, "pending operation didn't run for lowercase key"
+assert apps.get_registered_model("DJ_RegLogin", "category") is Category
+assert apps.get_registered_model("dj_reglogin", "category") is Category
+
+print("OK")
+PY
+```
+
+THOUGHT: Creating a new `Apps(installed_apps=None)` isn’t allowed outside the module-level master registry (Django enforces that). To test properly, I’ll create an `Apps` instance with the mixed-case `AppConfig` passed in via `installed_apps` so it populates once during initialization, then re-run the same assertions for case-insensitive app lookup and pending-operation execution.
+
+```bash
+cd /testbed && python - <<'PY'
+import types
+from django.apps import AppConfig
+from django.apps.registry import Apps
+
+mod = types.ModuleType("DJ_RegLogin")
+mod.__file__ = "/tmp/DJ_RegLogin/__init__.py"
+
+class MixedCaseConfig(AppConfig):
+    name = "DJ_RegLogin"  # label defaults to "DJ_RegLogin"
+
+app_config = MixedCaseConfig("DJ_RegLogin", mod)
+apps = Apps(installed_apps=[app_config])
+
+assert apps.get_app_config("DJ_RegLogin").label == "DJ_RegLogin"
+assert apps.get_app_config("dj_reglogin").label == "DJ_RegLogin"
+
+class _Meta:
+    app_label = "DJ_RegLogin"
+    model_name = "category"
+
+class Category:
+    _meta = _Meta()
+
+ran = {"ok": False}
+apps._pending_operations[("dj_reglogin", "category")].append(lambda model: ran.__setitem__("ok", True))
+
+apps.register_model("DJ_RegLogin", Category)
+
+assert ran["ok"] is True, "pending operation didn't run for lowercase key"
+assert apps.get_registered_model("DJ_RegLogin", "category") is Category
+assert apps.get_registered_model("dj_reglogin", "category") is Category
+
+print("OK")
+PY
+```
+
+THOUGHT: The registry’s `register_model()` calls `clear_cache()`, which iterates over registered models and expects Django-like `_meta` attributes (`auto_created`, `swapped`, and `_expire_cache()`). My stub model lacked these, causing the test snippet to crash before it could validate pending-operations behavior. I’ll rerun the same verification with a more complete minimal `_meta` stub so we can confirm the case-insensitive app-label handling works end-to-end.
+
+```bash
+cd /testbed && python - <<'PY'
+import types
+from django.apps import AppConfig
+from django.apps.registry import Apps
+
+mod = types.ModuleType("DJ_RegLogin")
+mod.__file__ = "/tmp/DJ_RegLogin/__init__.py"
+
+class MixedCaseConfig(AppConfig):
+    name = "DJ_RegLogin"  # label defaults to "DJ_RegLogin"
+
+apps = Apps(installed_apps=[MixedCaseConfig("DJ_RegLogin", mod)])
+
+assert apps.get_app_config("DJ_RegLogin").label == "DJ_RegLogin"
+assert apps.get_app_config("dj_reglogin").label == "DJ_RegLogin"
+
+class _Meta:
+    app_label = "DJ_RegLogin"
+    model_name = "category"
+    auto_created = False
+    swapped = False
+    def _expire_cache(self):  # called by Apps.clear_cache()
+        return None
+
+class Category:
+    _meta = _Meta()
+
+ran = {"ok": False}
+apps._pending_operations[("dj_reglogin", "category")].append(lambda model: ran.__setitem__("ok", True))
+
+apps.register_model("DJ_RegLogin", Category)
+
+assert ran["ok"] is True, "pending operation didn't run for lowercase key"
+assert apps.get_registered_model("DJ_RegLogin", "category") is Category
+assert apps.get_registered_model("dj_reglogin", "category") is Category
+
+print("OK")
+PY
+```
+
+THOUGHT: The targeted behavior now works in a minimal simulation. Next, I should ensure the codebase has no other syntax issues and review the diff to confirm changes are limited to source files. Then I can run Django’s internal checks quickly (at least import the module) and prepare the final staged diff for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The fix is implemented in `django/apps/registry.py` to treat app labels case-insensitively in lookups and to ensure model registration/pending operations work even when the installed app label contains uppercase characters. I’ll now stage the changes and output the cached diff for final submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

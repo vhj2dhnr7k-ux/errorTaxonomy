@@ -1,0 +1,203 @@
+THOUGHT: I need to locate where structured NumPy arrays are auto-converted to NdarrayMixin when adding to a Table. First I’ll search the codebase for the exact snippet from the PR description to find the relevant source file and context before making any edits.
+
+```bash
+cd /testbed && rg -n "Structured ndarray gets viewed as a mixin|data\.view\(NdarrayMixin\)|NdarrayMixin" astropy
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to find the code path that views structured ndarrays as `NdarrayMixin`. Once located, I can inspect and implement the FutureWarning/behavior change requested.
+
+```bash
+cd /testbed && grep -RIn --line-number "Structured ndarray gets viewed as a mixin\|data\.view(NdarrayMixin)\|NdarrayMixin" astropy | head -n 50
+```
+
+THOUGHT: The `grep` results show the exact conversion logic lives in `astropy/table/table.py` around line ~1242. Next I need to inspect that section to see how `data_is_mixin` is determined and where best to insert a `FutureWarning` (likely `AstropyFutureWarning`) without changing behavior yet (to avoid breaking existing expectations/tests).
+
+```bash
+cd /testbed && nl -ba astropy/table/table.py | sed -n '1210,1285p'
+```
+
+THOUGHT: I’ve found the exact code path in `Table._convert_data_to_col` (in `astropy/table/table.py`) that auto-views structured ndarrays as `NdarrayMixin`. Next I need to see existing imports and warning conventions in this module so I can add a `FutureWarning`/`AstropyFutureWarning` in the right style without altering behavior yet. I’ll inspect the top of `table.py` to see how warnings are handled and what warning classes are used.
+
+```bash
+cd /testbed && nl -ba astropy/table/table.py | sed -n '1,120p'
+```
+
+THOUGHT: The current behavior auto-converts structured NumPy arrays into `NdarrayMixin`. Per the PR description, we should keep behavior for now but emit a `FutureWarning` (Astropy’s `AstropyFutureWarning`) instructing users to wrap the input in `Column`, and noting that in 5.2 the structured array will be added as a `Column` instead. I’ll update `astropy/table/table.py` by (1) importing `AstropyFutureWarning` and (2) adding a `warnings.warn(..., AstropyFutureWarning, stacklevel=2)` immediately before the `view(NdarrayMixin)` conversion.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/table/table.py")
+text = path.read_text()
+
+old_import = "from astropy.utils.exceptions import AstropyUserWarning"
+new_import = "from astropy.utils.exceptions import AstropyUserWarning, AstropyFutureWarning"
+if old_import not in text:
+    raise SystemExit("Expected import not found; aborting.")
+text = text.replace(old_import, new_import, 1)
+
+old_block = """        # Structured ndarray gets viewed as a mixin unless already a valid
+        # mixin class
+        if (not isinstance(data, Column) and not data_is_mixin
+                and isinstance(data, np.ndarray) and len(data.dtype) > 1):
+            data = data.view(NdarrayMixin)
+            data_is_mixin = True
+"""
+if old_block not in text:
+    raise SystemExit("Expected structured-ndarray conversion block not found; aborting.")
+
+new_block = """        # Structured ndarray gets viewed as a mixin unless already a valid
+        # mixin class
+        if (not isinstance(data, Column) and not data_is_mixin
+                and isinstance(data, np.ndarray) and len(data.dtype) > 1):
+            warnings.warn(
+                "Adding a structured numpy.ndarray to an astropy Table currently "
+                "converts it to an NdarrayMixin. In astropy 5.2 this will change "
+                "so that the structured array is added as a Column instead. To "
+                "keep the current behavior, wrap the input as Column(data) "
+                "explicitly.",
+                AstropyFutureWarning,
+                stacklevel=2,
+            )
+            data = data.view(NdarrayMixin)
+            data_is_mixin = True
+"""
+text = text.replace(old_block, new_block, 1)
+
+path.write_text(text)
+print(f"Updated {path}")
+PY
+```
+
+THOUGHT: Now that the warning is added, I should sanity-check that `table.py` still parses and that the warning triggers in the intended scenario (adding a structured ndarray not wrapped in Column). I’ll run a small script importing `Table` from this source tree, adding a structured array column, and verifying we see an `AstropyFutureWarning`. This also helps ensure there are no import errors from the added `AstropyFutureWarning`.
+
+```bash
+cd /testbed && python -Wdefault -c "import numpy as np; from astropy.table import Table; a=np.array([(1,'a'),(2,'b')], dtype=[('x','i4'),('y','U1')]); t=Table(); t['s']=a; print(type(t['s']));"
+```
+
+THOUGHT: The import failed because this codebase doesn’t define `AstropyFutureWarning`. I need to use an available warning class consistent with Astropy’s conventions, likely `AstropyDeprecationWarning` (or fall back to built-in `FutureWarning`). Next I’ll inspect `astropy/utils/exceptions.py` to see which deprecation/future warning classes exist, then adjust the import and `warnings.warn` accordingly.
+
+```bash
+cd /testbed && nl -ba astropy/utils/exceptions.py | sed -n '1,220p'
+```
+
+THOUGHT: There’s no `AstropyFutureWarning` here. The closest fit is `AstropyDeprecationWarning` or `AstropyPendingDeprecationWarning`. Since the behavior change is planned for a future version but not yet deprecated, `AstropyPendingDeprecationWarning` is most appropriate. I’ll update `table.py` to import that class and use it in `warnings.warn`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/table/table.py")
+text = path.read_text()
+
+text = text.replace(
+    "from astropy.utils.exceptions import AstropyUserWarning, AstropyFutureWarning",
+    "from astropy.utils.exceptions import AstropyUserWarning, AstropyPendingDeprecationWarning",
+)
+
+text = text.replace(
+    "AstropyFutureWarning,",
+    "AstropyPendingDeprecationWarning,",
+)
+
+path.write_text(text)
+print(f"Patched warning class in {path}")
+PY
+```
+
+THOUGHT: Re-run the earlier quick script to ensure imports work and that the warning is emitted. I’ll keep `-Wdefault` so pending deprecation warnings show, and print the resulting column type to confirm behavior is unchanged (still NdarrayMixin for now).
+
+```bash
+cd /testbed && python -Wdefault -c "import numpy as np; from astropy.table import Table; a=np.array([(1,'a'),(2,'b')], dtype=[('x','i4'),('y','U1')]); t=Table(); t['s']=a; print(type(t['s']));"
+```
+
+THOUGHT: The current warning class (`AstropyPendingDeprecationWarning`) doesn’t match the PR request for a `FutureWarning`, and the message incorrectly says wrapping in `Column` keeps the current behavior (it actually opts into the *future* behavior). I’ll update `astropy/table/table.py` to (1) remove the unused Astropy warning import and (2) issue a built-in `FutureWarning` with corrected guidance.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/table/table.py")
+text = path.read_text()
+
+# Fix import line (remove AstropyPendingDeprecationWarning)
+text = text.replace(
+    "from astropy.utils.exceptions import AstropyUserWarning, AstropyPendingDeprecationWarning",
+    "from astropy.utils.exceptions import AstropyUserWarning",
+)
+
+# Replace warning class and adjust message
+text = text.replace(
+    "                \"Adding a structured numpy.ndarray to an astropy Table currently \"\n"
+    "                \"converts it to an NdarrayMixin. In astropy 5.2 this will change \"\n"
+    "                \"so that the structured array is added as a Column instead. To \"\n"
+    "                \"keep the current behavior, wrap the input as Column(data) \"\n"
+    "                \"explicitly.\",\n"
+    "                AstropyPendingDeprecationWarning,\n",
+    "                \"Adding a structured numpy.ndarray to an astropy Table currently \"\n"
+    "                \"converts it to an NdarrayMixin. In astropy 5.2 this will change \"\n"
+    "                \"so that the structured array is added as a Column instead. To \"\n"
+    "                \"get the future behavior now, wrap the input as Column(data) \"\n"
+    "                \"explicitly.\",\n"
+    "                FutureWarning,\n",
+)
+
+path.write_text(text)
+print(f"Updated warning to FutureWarning and fixed message in {path}")
+PY
+```
+
+THOUGHT: Now I’ll rerun the reproduction snippet to ensure the warning still appears (as FutureWarning) and that behavior remains unchanged (NdarrayMixin). This validates the warning class and that no import errors remain.
+
+```bash
+cd /testbed && python -Wdefault -c "import numpy as np; from astropy.table import Table, Column; a=np.array([(1,'a'),(2,'b')], dtype=[('x','i4'),('y','U1')]); t=Table(); t['s']=a; print('s type', type(t['s'])); t2=Table(); t2['s']=Column(a); print('s Column type', type(t2['s']));"
+```
+
+THOUGHT: The warning currently points to an internal Astropy line because `stacklevel=2` lands on `Table.__setitem__` instead of the user’s call site. To make the warning actionable, I should increase the stacklevel to 3 so it reports the user code that added the structured ndarray. I’ll patch just the `stacklevel` value in `astropy/table/table.py`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("astropy/table/table.py")
+text = path.read_text()
+old = "                stacklevel=2,\n"
+new = "                stacklevel=3,\n"
+if old not in text:
+    raise SystemExit("Expected stacklevel=2 not found")
+path.write_text(text.replace(old, new, 1))
+print("Updated stacklevel to 3")
+PY
+```
+
+THOUGHT: Re-run the quick script once more to confirm the warning location is now attributed to the user code (the -c line) rather than an internal Table method. This is a UX improvement and aligns with typical warning practices.
+
+```bash
+cd /testbed && python -Wdefault -c "import numpy as np; from astropy.table import Table; a=np.array([(1,'a'),(2,'b')], dtype=[('x','i4'),('y','U1')]); t=Table(); t['s']=a;"
+```
+
+THOUGHT: The warning is still attributed to internal Table machinery (`add_column`). The call stack is user code → `Table.__setitem__` → `add_column` → `_convert_data_to_col` (where we warn). To point at user code, we need a higher `stacklevel`; I’ll bump it from 3 to 5 so it skips the intermediate internal frames.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("astropy/table/table.py")
+text = path.read_text()
+if "stacklevel=3," not in text:
+    raise SystemExit("Expected stacklevel=3 not found")
+path.write_text(text.replace("stacklevel=3,", "stacklevel=5,", 1))
+print("Updated stacklevel to 5")
+PY
+```
+
+THOUGHT: Re-test the warning attribution. If stacklevel=5 is enough, the warning should point to the `-c` user code line. If not, I may need to adjust further, but first check.
+
+```bash
+cd /testbed && python -Wdefault -c "import numpy as np; from astropy.table import Table; a=np.array([(1,'a'),(2,'b')], dtype=[('x','i4'),('y','U1')]); t=Table(); t['s']=a;"
+```
+
+THOUGHT: The requested behavior change isn’t implemented yet (per description it’s for 5.2), but we now emit a FutureWarning when a structured ndarray is auto-converted to NdarrayMixin, advising users to wrap with Column for the future behavior. I’ll stage and show the diff to submit the non-test source change.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

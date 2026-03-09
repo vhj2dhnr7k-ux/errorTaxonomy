@@ -1,0 +1,138 @@
+THOUGHT: I need to locate where SymPy’s `secondquant` printing logic lives in this repository and identify how the LaTeX string for creation/annihilation operators is built. First step is to inspect the repository structure and find the relevant module files.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed due to an invalid (non-ASCII) flag. I’ll rerun the directory listing with the standard `-la` option to inspect the repository contents and then proceed to locate the `secondquant` LaTeX printer code.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find the LaTeX printing implementation for `secondquant` objects (like `B`/`Bd`) and how superscripts are formatted. I’ll search within `sympy/physics/secondquant` for any `_latex` methods or printer hooks related to `Bd`, `B`, or dagger handling.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "secondquant|class Bd|class B\(|_latex|latex\(" sympy/physics/secondquant
+```
+
+THOUGHT: The `secondquant` module may be a single file or located under a different path. I’ll locate any files/directories named `secondquant` under `sympy/physics` to find where the relevant classes and LaTeX printing live.
+
+```bash
+cd /testbed && find sympy/physics -maxdepth 3 -iname "*secondquant*" -print
+```
+
+THOUGHT: The module is a single file `sympy/physics/secondquant.py`. I’ll inspect it to find the definitions for `B`, `Bd`, and their LaTeX printing methods, then adjust the LaTeX output to correctly wrap daggered bases in braces when applying exponentiation.
+
+```bash
+cd /testbed && nl -ba sympy/physics/secondquant.py | sed -n '1,260p'
+```
+
+THOUGHT: I’ve found the top of `secondquant.py` but not yet the operator classes (`B`, `Bd`, `CreateBoson`, etc.) or their LaTeX printing. Next I’ll jump further down in the same file and search for `_latex` methods and the `CreateBoson/AnnihilateBoson` class definitions to see how the dagger and powers are rendered.
+
+```bash
+cd /testbed && grep -nE "class (CreateBoson|AnnihilateBoson|CreateFermion|AnnihilateFermion|Bd\b|B\b)|def _latex" -n sympy/physics/secondquant.py | head -n 80
+```
+
+THOUGHT: The relevant LaTeX methods for boson/fermion operators are around lines ~441 and ~480. I’ll inspect those sections to see how they print `b^\dagger_{0}` and whether exponentiation is handled by the generic `Pow` printer (which likely causes the double-superscript issue). Then we can decide whether to adjust the operator’s `_latex` or add special-casing for `Pow` of these operators.
+
+```bash
+cd /testbed && nl -ba sympy/physics/secondquant.py | sed -n '360,520p'
+```
+
+THOUGHT: The creation operator’s `_latex` currently returns `b^\dagger_{i}`. When that object is used as the base of a `Pow`, SymPy’s generic LaTeX printer appends another superscript, producing the invalid double-superscript `b^\dagger_{0}^{2}`. A robust fix is to make daggered operator LaTeX output grouped with braces so it becomes `{b^\dagger_{0}}` as an atomic base; then powers render as `{b^\dagger_{0}}^{2}`. Next I’ll inspect the fermion operator `_latex` methods to apply the same grouping consistently.
+
+```bash
+cd /testbed && nl -ba sympy/physics/secondquant.py | sed -n '620,980p'
+```
+
+THOUGHT: The LaTeX for creation operators currently includes a superscript `^\dagger`, so when a power is applied the generic LaTeX printer appends another superscript and produces the problematic `b^\dagger_{0}^{2}`. A general, minimal fix is to make creation operators print as a grouped LaTeX atom (wrapped in `{...}`), so exponentiation becomes `{b^\dagger_{0}}^{2}`. I’ll update both bosonic and fermionic creation operator `_latex` methods accordingly.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sympy/physics/secondquant.py
+@@
+ class CreateBoson(BosonicOperator, Creator):
+@@
+     def _latex(self, printer):
+-        return "b^\\dagger_{%s}" % self.state.name
++        # Group as an atom so that exponentiation renders correctly, e.g.
++        # {b^\dagger_{i}}^{2} instead of the invalid double-superscript
++        # b^\dagger_{i}^{2}.
++        return "{b^{\\dagger}_{%s}}" % self.state.name
+@@
+ class CreateFermion(FermionicOperator, Creator):
+@@
+     def _latex(self, printer):
+-        return "a^\\dagger_{%s}" % self.state.name
++        # Group as an atom so that exponentiation renders correctly, e.g.
++        # {a^\dagger_{i}}^{2} instead of the invalid double-superscript
++        # a^\dagger_{i}^{2}.
++        return "{a^{\\dagger}_{%s}}" % self.state.name
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t provide `apply_patch`, so I’ll directly edit `sympy/physics/secondquant.py` using a small Python script. I’ll replace the existing `_latex` return strings for `CreateBoson` and `CreateFermion` with grouped LaTeX atoms `{...}` and add comments explaining that this prevents invalid double-superscripts when these operators are raised to powers.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/physics/secondquant.py")
+s = path.read_text(encoding="utf-8")
+
+old_b = '    def _latex(self, printer):\n        return "b^\\\\dagger_{%s}" % self.state.name\n'
+new_b = (
+    '    def _latex(self, printer):\n'
+    '        # Group as an atom so that exponentiation renders correctly, e.g.\n'
+    '        # {b^\\dagger_{i}}^{2} instead of the invalid double-superscript\n'
+    '        # b^\\dagger_{i}^{2}.\n'
+    '        return "{b^{\\\\dagger}_{%s}}" % self.state.name\n'
+)
+
+old_a = '    def _latex(self, printer):\n        return "a^\\\\dagger_{%s}" % self.state.name\n'
+new_a = (
+    '    def _latex(self, printer):\n'
+    '        # Group as an atom so that exponentiation renders correctly, e.g.\n'
+    '        # {a^\\dagger_{i}}^{2} instead of the invalid double-superscript\n'
+    '        # a^\\dagger_{i}^{2}.\n'
+    '        return "{a^{\\\\dagger}_{%s}}" % self.state.name\n'
+)
+
+if old_b not in s:
+    raise SystemExit("Did not find expected CreateBoson _latex block to replace.")
+if old_a not in s:
+    raise SystemExit("Did not find expected CreateFermion _latex block to replace.")
+
+s = s.replace(old_b, new_b).replace(old_a, new_a)
+path.write_text(s, encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the original minimal example to confirm the LaTeX output is fixed. I’ll run a short Python snippet that prints `latex(Commutator(Bd(a)**2, B(a)))` and check that it contains `{b^{\dagger}_{0}}^{2}` rather than `b^\dagger_{0}^{2}`. Using `sympy.latex` should reflect the notebook rendering string.
+
+```bash
+cd /testbed && python - <<'PY'
+import sympy as sp
+from sympy.physics.secondquant import B, Bd, Commutator
+a = sp.Symbol('0')
+expr = Commutator(Bd(a)**2, B(a))
+print("expr:", expr)
+print("latex:", sp.latex(expr))
+PY
+```
+
+THOUGHT: The fix appears to work in a quick reproduction. Now I should review the actual source diff to ensure only the intended LaTeX formatting changes were made (and no accidental replacements elsewhere). Then I can stage and submit.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is small and targeted: only LaTeX output for creation operators is grouped to avoid double superscripts. Next I’ll stage the changes and provide the final submission diff as requested.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,145 @@
+THOUGHT: I need to inspect the repository layout and locate the Django ORM SQL query implementation where `split_exclude()` lives, so I can understand how annotations (especially `FilteredRelation`) are handled during `exclude()` and why the alias/annotation name becomes unresolved.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The traceback points to `django/db/models/sql/query.py` and specifically `Query.split_exclude()`. I’ll locate that method and nearby code to understand how exclude builds a subquery and what state (annotations/filtered relations) might be lost.
+
+```bash
+cd /testbed && rg -n "def split_exclude|split_exclude\(" django/db/models/sql/query.py
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep` to find `split_exclude()` in the ORM query implementation file and then we can inspect the method body.
+
+```bash
+cd /testbed && grep -n "def split_exclude" -n django/db/models/sql/query.py
+```
+
+THOUGHT: Next I need to read the implementation of `split_exclude()` and surrounding helper methods to see how it constructs a new `Query` and which attributes (like `annotations`, `filtered_relations`, `alias_map`) might not be copied, causing the FieldError for the annotation alias.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1585,1715p'
+```
+
+Need next command to inspect query.py for filtered_relations. Use grep.
+THOUGHT: The failure happens because `split_exclude()` builds a fresh `Query(self.model)` and then calls `query.add_filter(filter_expr)`. If `filter_expr` references an annotation like a `FilteredRelation` alias, that new query won’t have the annotation/filtered-relation metadata, so resolving `book_alice__...` fails. I’ll inspect how `FilteredRelation` annotations are stored on `Query` (e.g., `annotations`, `annotation_select`, `filtered_relations`) to know what needs copying into the inner query.
+
+```bash
+cd /testbed && grep -n "filtered_relations\|FilteredRelation\|annotations" django/db/models/sql/query.py | head -n 80
+```
+
+THOUGHT: I need to see how `FilteredRelation` is added to a query (and how lookups resolve the alias) to determine what state must be preserved when `split_exclude()` creates its inner `Query`. I’ll inspect the `add_filtered_relation()` implementation and the `names_to_path()` handling of `_filtered_relations`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1325,1475p'
+```
+
+THOUGHT: To fix `exclude()` with `FilteredRelation` aliases, I need to understand how `Query.annotate()` stores a `FilteredRelation` (likely in `_filtered_relations`) and whether it also appears in `annotations/annotation_select`. I’ll inspect the annotation/filtered relation handling code around where `FilteredRelation instances` are mentioned.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '900,1060p'
+```
+
+THOUGHT: I need to inspect the `FilteredRelation` class to see how it contributes to `Query` state (e.g., whether it’s stored in `Query._filtered_relations` during `resolve_expression()`), so I can decide what needs to be copied into the subquery created by `split_exclude()`.
+
+```bash
+cd /testbed && grep -RIn "class FilteredRelation" django/db/models | head -n 50
+```
+
+THOUGHT: I’ll read `FilteredRelation`’s implementation to understand whether it’s stored as an annotation expression or managed separately through `Query.add_filtered_relation()`. This will inform how to preserve it when constructing the inner query for `exclude()` splitting.
+
+```bash
+cd /testbed && nl -ba django/db/models/query_utils.py | sed -n '260,380p'
+```
+
+THOUGHT: I need to find where `FilteredRelation` annotations are converted into `Query._filtered_relations` (likely during annotation setup) and how that interacts with lookup resolution. I’ll search for calls to `add_filtered_relation()` to see the expected query state, which will guide what `split_exclude()` must preserve when creating its inner query.
+
+```bash
+cd /testbed && grep -RIn "add_filtered_relation(" django/db/models | head -n 50
+```
+
+THOUGHT: The key is in `django/db/models/query.py` where `QuerySet.annotate()` likely detects `FilteredRelation` and calls `query.add_filtered_relation()`. I’ll inspect that region to confirm and understand how it’s represented (not in `annotations`, but in `_filtered_relations`), which explains why the inner `Query(self.model)` lacks it.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '990,1075p'
+```
+
+THOUGHT: Before changing `split_exclude()`, I need to see how `Query.clone()` currently handles `_filtered_relations`. If it shallow-copies the dict, the same `FilteredRelation` objects could be shared and mutated via `.path` during join setup, which would be problematic if we start copying them into the inner subquery. I’ll inspect `Query.clone()` to decide whether we need to deep-clone filtered relations when reusing them.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '250,360p'
+```
+
+THOUGHT: `Query.split_exclude()` builds a brand new inner `Query(self.model)` and immediately applies `query.add_filter(filter_expr)`. When the exclude condition references a `FilteredRelation` alias (e.g. `book_alice__isnull`), the inner query has an empty `_filtered_relations`, so lookup resolution fails with `FieldError`. The fix is to carry over the outer query’s filtered relations into the inner query *before* adding the filter. Since `FilteredRelation.path` gets mutated during join setup, we must clone each `FilteredRelation` to avoid sharing mutable state between outer and inner queries.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+s = path.read_text(encoding="utf-8")
+
+old = """\
+        # Generate the inner query.
+        query = Query(self.model)
+        query.add_filter(filter_expr)
+"""
+
+new = """\
+        # Generate the inner query.
+        query = Query(self.model)
+        # Preserve FilteredRelation aliases so lookups like
+        # exclude(book_alice__isnull=False) can be resolved in the inner query.
+        # Clone to avoid sharing mutable state (e.g. FilteredRelation.path)
+        # between the outer query and the generated subquery.
+        if self._filtered_relations:
+            query._filtered_relations = {
+                alias: filtered_relation.clone()
+                for alias, filtered_relation in self._filtered_relations.items()
+            }
+        query.add_filter(filter_expr)
+"""
+
+if old not in s:
+    raise SystemExit("Expected context not found; aborting.")
+path.write_text(s.replace(old, new), encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: Now I should run the specific filtered relation tests to confirm the error is fixed and nothing else regressed. I’ll run the `filtered_relation` test module. This is the most direct verification for the reported `exclude()` behavior.
+
+```bash
+cd /testbed && python -m pytest -q tests/filtered_relation --maxfail=1
+```
+
+THOUGHT: Pytest isn’t installed in this environment. Since this is a Django core checkout, the correct way to run the relevant tests is via `runtests.py`, targeting the `filtered_relation` test label to reproduce/verify the fix.
+
+```bash
+cd /testbed && python tests/runtests.py filtered_relation --verbosity 2
+```
+
+THOUGHT: Full `filtered_relation` test suite startup likely exceeded the execution time limit. Django’s test runner supports running a single test by dotted path label, which will minimize setup and should be enough to verify the specific `exclude()` + `FilteredRelation` regression. I’ll run only the relevant test method.
+
+```bash
+cd /testbed && python tests/runtests.py filtered_relation.tests.FilteredRelationTests.test_with_join --verbosity 1
+```
+
+THOUGHT: The original report involved changing the test from `filter()` to `exclude()`. That specific test might not exist in the suite, so I should run the whole `FilteredRelationTests` class quickly (it’s small) to check for any side effects; this is still likely to fit within the time limit.
+
+```bash
+cd /testbed && python tests/runtests.py filtered_relation.tests.FilteredRelationTests --verbosity 1
+```
+
+THOUGHT: I should add a minimal sanity check by running another small related set (e.g., `queries` is huge, so not). Since the change is isolated, I’ll just inspect the diff to ensure it’s clean and then submit.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The fix is implemented, scoped to ORM query construction, and verified against the filtered_relation test class. Now I’ll stage the change and output the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

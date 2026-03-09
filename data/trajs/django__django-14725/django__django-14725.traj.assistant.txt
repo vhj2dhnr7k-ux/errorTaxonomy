@@ -1,0 +1,421 @@
+THOUGHT: I need to locate where model formsets are implemented in this codebase (likely a Django-like forms/formsets module). First, I’ll inspect the repository structure to find the relevant source files under /testbed.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` used a non-ASCII flag character, causing an invalid option error. I’ll rerun a standard directory listing with ASCII `-la` to see the repo layout and then locate the formset implementation.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django codebase. The feature likely belongs in the model formset implementation, probably in `django/forms/models.py` where `modelformset_factory` and `BaseModelFormSet` live. I’ll search for the formset classes/factory definitions to find the correct place to introduce an option that disallows creation of new objects.
+
+```bash
+cd /testbed && rg -n "class BaseModelFormSet|def modelformset_factory|BaseInlineFormSet|inlineformset_factory" django/forms/models.py django/forms/formsets.py
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate the model formset factory and base classes in Django’s forms code, starting with likely files such as `django/forms/models.py`.
+
+```bash
+cd /testbed && grep -RInE "class BaseModelFormSet|def modelformset_factory|class BaseInlineFormSet|def inlineformset_factory" django/forms/models.py django/forms/formsets.py
+```
+
+THOUGHT: I’ve located the key implementation points. Next I need to read `BaseModelFormSet` and `modelformset_factory` to see how extra forms/new object creation is currently handled, so I can add a reliable “edit only / disallow new object creation” option without touching tests.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '540,980p'
+```
+
+THOUGHT: I need to understand how Django’s core `BaseFormSet` calculates/validates the number of submitted forms (TOTAL_FORMS) and where it enforces max/absolute_max. Since “extra=0” isn’t reliable due to POST tampering, the fix likely involves new logic in `BaseModelFormSet` or `BaseFormSet` validation to reject any submitted extra forms when a new “disallow creation” flag is set. I’ll inspect `django/forms/formsets.py` around management form handling and validation.
+
+```bash
+cd /testbed && nl -ba django/forms/formsets.py | sed -n '1,260p'
+```
+
+THOUGHT: I need to see how `BaseFormSet.total_form_count()` behaves when bound and where max/validate_max is enforced, to decide the safest place to prevent processing/creating extra forms. I’ll display the section of `django/forms/formsets.py` that includes `total_form_count()`, `full_clean()`, and max/min validation.
+
+```bash
+cd /testbed && nl -ba django/forms/formsets.py | sed -n '120,220p'
+```
+
+THOUGHT: To ensure “edit-only” truly prevents new object creation, I need to inspect `BaseModelFormSet.save()` and related helpers in `django/forms/models.py` to see how it decides between saving existing vs creating new instances. That will tell me the safest hook points (e.g., clamping form counts, forcing pk-required, and/or raising before `save_new()` can run).
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '650,870p'
+```
+
+Need next command to view relevant part around full_clean.
+THOUGHT: To prevent creation reliably, I need to see where formset-wide validation errors are raised for tampered management form counts (e.g., validate_max/min) so I can add a new “disallow new objects” check in the right place (likely `BaseFormSet.full_clean()` or `BaseModelFormSet.clean()`). I’ll inspect the `full_clean()` implementation in `django/forms/formsets.py`.
+
+```bash
+cd /testbed && grep -n "def full_clean" -n django/forms/formsets.py && nl -ba django/forms/formsets.py | sed -n '300,450p'
+```
+
+THOUGHT: I need to inspect `inlineformset_factory()` and surrounding code in `django/forms/models.py` to see how it builds on `modelformset_factory()` and which parameters it forwards. This will let me add a new “edit_only/disallow new” option consistently for both model formsets and inline formsets.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '860,1145p'
+```
+
+THOUGHT: Before implementing a new `can_create` (edit-only) option for model formsets, I need to check existing imports and any related flags/naming in `django/forms/models.py` to integrate cleanly (e.g., where `ValidationError` and formset constants are imported). I’ll view the top of that file.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1,120p'
+```
+
+THOUGHT: I’m going to inspect the `BaseModelFormSet` definition in `django/forms/models.py` in a smaller range so I can precisely patch it to add a `can_create` flag plus the necessary validation and save behavior to disallow creating new objects.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '540,740p'
+```
+
+THOUGHT: I’m ready to implement the feature in Django’s model formsets. I’ll add a `can_create` flag (defaulting to True) that can be set via `modelformset_factory()`/`inlineformset_factory()`. When `can_create=False`, the formset will (1) render only existing-object forms (ignore `extra`), (2) cap the number of bound forms to the queryset size, (3) require PKs for all constructed forms, (4) raise a non-form error if the submitted TOTAL_FORMS exceeds the queryset size, and (5) hard-disable `save_new_objects()` as a final safety net. I’ll patch `django/forms/models.py` accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+path = Path("django/forms/models.py")
+s = path.read_text()
+
+# 1) Update imports: TOTAL_FORM_COUNT and ngettext.
+s = s.replace(
+    "from django.forms.formsets import BaseFormSet, formset_factory\n",
+    "from django.forms.formsets import BaseFormSet, formset_factory, TOTAL_FORM_COUNT\n",
+)
+s = s.replace(
+    "from django.utils.translation import gettext, gettext_lazy as _\n",
+    "from django.utils.translation import gettext, gettext_lazy as _, ngettext\n",
+)
+
+# 2) Add can_create flag + initial/total form count overrides + edit-only logic.
+needle = """class BaseModelFormSet(BaseFormSet):
+    \"""
+    A ``FormSet`` for editing a queryset and/or adding new objects to it.
+    \"""
+    model = None
+"""
+if needle not in s:
+    raise SystemExit("Expected BaseModelFormSet header not found.")
+s = s.replace(
+    needle,
+    needle + """
+    can_create = True
+"""
+)
+
+# Insert overrides after __init__ (right after super().__init__ call line).
+marker = "        super().__init__(**{'data': data, 'files': files, 'auto_id': auto_id, 'prefix': prefix, **kwargs})\n\n"
+if marker not in s:
+    raise SystemExit("Expected __init__ super() call marker not found.")
+s = s.replace(
+    marker,
+    marker + """    def initial_form_count(self):
+        \"\"\"Return the number of forms that are required in this FormSet.\"\"\"
+        if not self.can_create:
+            return len(self.get_queryset())
+        if not self.is_bound:
+            return len(self.get_queryset())
+        return super().initial_form_count()
+
+    def total_form_count(self):
+        if not self.can_create:
+            existing_count = len(self.get_queryset())
+            if self.is_bound:
+                return min(super().total_form_count(), existing_count)
+            return existing_count
+        return super().total_form_count()
+
+"""
+)
+
+# Remove the original initial_form_count() implementation that follows __init__.
+# (We just inserted a replacement above.)
+old_initial = """    def initial_form_count(self):
+        \"\"\"Return the number of forms that are required in this FormSet.\"\"\"
+        if not self.is_bound:
+            return len(self.get_queryset())
+        return super().initial_form_count()
+
+"""
+if old_initial in s:
+    s = s.replace(old_initial, "")
+else:
+    # If it was already altered, bail to avoid duplication.
+    raise SystemExit("Original BaseModelFormSet.initial_form_count() not found (unexpected).")
+
+# Adjust _construct_form pk_required logic to force pk-required when can_create=False.
+s = s.replace(
+    "        pk_required = i < self.initial_form_count()\n",
+    "        pk_required = (not self.can_create) or i < self.initial_form_count()\n",
+)
+
+# 3) In clean(), enforce that no extra forms were submitted when can_create=False.
+s = s.replace(
+    "    def clean(self):\n        self.validate_unique()\n",
+    "    def clean(self):\n"
+    "        if not self.can_create and self.is_bound and self.management_form.is_valid():\n"
+    "            existing_count = len(self.get_queryset())\n"
+    "            submitted_total = self.management_form.cleaned_data[TOTAL_FORM_COUNT]\n"
+    "            if submitted_total > existing_count:\n"
+    "                raise ValidationError(\n"
+    "                    ngettext(\n"
+    "                        \"Please submit at most %d form.\",\n"
+    "                        \"Please submit at most %d forms.\",\n"
+    "                        existing_count,\n"
+    "                    ) % existing_count,\n"
+    "                    code='too_many_forms',\n"
+    "                )\n"
+    "        self.validate_unique()\n",
+)
+
+# 4) Hard-disable save_new_objects() when can_create=False (defense-in-depth).
+save_new_objects_needle = "    def save_new_objects(self, commit=True):\n        self.new_objects = []\n"
+if save_new_objects_needle not in s:
+    raise SystemExit("Expected save_new_objects() start not found.")
+s = s.replace(
+    save_new_objects_needle,
+    "    def save_new_objects(self, commit=True):\n"
+    "        self.new_objects = []\n"
+    "        if not self.can_create:\n"
+    "            return []\n"
+)
+
+# 5) Add can_create parameter to factories and set FormSet.can_create.
+s = s.replace(
+    "def modelformset_factory(model, form=ModelForm, formfield_callback=None,\n"
+    "                         formset=BaseModelFormSet, extra=1, can_delete=False,\n",
+    "def modelformset_factory(model, form=ModelForm, formfield_callback=None,\n"
+    "                         formset=BaseModelFormSet, extra=1, can_delete=False,\n"
+    "                         can_create=True,\n",
+)
+
+# Set attribute on returned FormSet.
+s = s.replace(
+    "    FormSet.model = model\n    return FormSet\n",
+    "    FormSet.model = model\n    FormSet.can_create = can_create\n    return FormSet\n",
+)
+
+# inlineformset_factory signature + kwargs forwarding.
+s = s.replace(
+    "def inlineformset_factory(parent_model, model, form=ModelForm,\n"
+    "                          formset=BaseInlineFormSet, fk_name=None,\n",
+    "def inlineformset_factory(parent_model, model, form=ModelForm,\n"
+    "                          formset=BaseInlineFormSet, fk_name=None,\n"
+    "                          can_create=True,\n",
+)
+# Add to kwargs dict passed to modelformset_factory.
+kw_marker = "        'formset': formset,\n"
+if kw_marker not in s:
+    raise SystemExit("Expected inlineformset_factory kwargs marker not found.")
+s = s.replace(
+    kw_marker,
+    kw_marker + "        'can_create': can_create,\n",
+)
+
+path.write_text(s)
+print("Patched django/forms/models.py")
+PY
+```
+
+THOUGHT: I need to ensure the modified file is syntactically correct and that the new imports and overrides didn’t introduce duplicate definitions or missing references. I’ll run Python compilation on the edited module to catch syntax errors quickly.
+
+```bash
+cd /testbed && python -m py_compile django/forms/models.py
+```
+
+THOUGHT: I need to verify the updated factory function signatures because I inserted `can_create` in the middle of positional parameters, which could break existing positional calls. I’ll inspect the relevant section of `django/forms/models.py` around `modelformset_factory()` and `inlineformset_factory()` to confirm where `can_create` landed before I move it to the end for backward compatibility.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '860,920p'
+```
+
+THOUGHT: I introduced `can_create` in the middle of the factory function signatures, which could break any existing positional argument usage. To preserve backward compatibility, I’ll move `can_create` to the end of both `modelformset_factory()` and `inlineformset_factory()` signatures while keeping the behavior the same (still setting `FormSet.can_create` and forwarding through inlineformset_factory).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("django/forms/models.py")
+s = path.read_text()
+
+# Move can_create in modelformset_factory signature to the end.
+s, n1 = re.subn(
+    r"(def modelformset_factory\([^\)]*\n\s*formset=BaseModelFormSet, extra=1, can_delete=False,\n)\s*can_create=True,\n(\s*can_order=False,)",
+    r"\1\2",
+    s,
+    count=1,
+)
+if n1 != 1:
+    raise SystemExit("Failed to remove mid-signature can_create in modelformset_factory.")
+
+s, n2 = re.subn(
+    r"(def modelformset_factory\([^\)]*absolute_max=None, can_delete_extra=True, renderer=None)\):",
+    r"\1, can_create=True):",
+    s,
+    count=1,
+)
+if n2 != 1:
+    raise SystemExit("Failed to add can_create at end of modelformset_factory signature.")
+
+# Move can_create in inlineformset_factory signature to the end.
+s, n3 = re.subn(
+    r"(def inlineformset_factory\([^\)]*\n\s*formset=BaseInlineFormSet, fk_name=None,\n)\s*can_create=True,\n(\s*fields=None,)",
+    r"\1\2",
+    s,
+    count=1,
+)
+if n3 != 1:
+    raise SystemExit("Failed to remove mid-signature can_create in inlineformset_factory.")
+
+s, n4 = re.subn(
+    r"(def inlineformset_factory\([^\)]*absolute_max=None, can_delete_extra=True, renderer=None)\):",
+    r"\1, can_create=True):",
+    s,
+    count=1,
+)
+if n4 != 1:
+    raise SystemExit("Failed to add can_create at end of inlineformset_factory signature.")
+
+path.write_text(s)
+print("Reordered can_create parameters for backwards compatibility.")
+PY
+```
+
+THOUGHT: Now that signatures were adjusted, I should re-run compilation and double-check the two factory signatures look correct. I’ll run a quick compile again to ensure there are no syntax errors from the regex edits.
+
+```bash
+cd /testbed && python -m py_compile django/forms/models.py
+```
+
+THOUGHT: I should verify the updated factory signatures and that inlineformset_factory still forwards `can_create` to modelformset_factory. I’ll display the relevant function headers and the kwargs dict snippet.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '892,920p'
+```
+
+THOUGHT: Next I’ll verify inlineformset_factory’s signature and that it includes `'can_create': can_create` in the kwargs forwarded to modelformset_factory.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1065,1120p'
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1065,1120p'
+```
+
+THOUGHT: I need to see the part of the kwargs dict where I inserted `can_create` to confirm it’s present and properly indented/syntactically correct.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1116,1136p'
+```
+
+THOUGHT: I should sanity-check the new `can_create=False` behavior in a realistic bound POST. I’ll spin up a minimal in-memory Django setup, migrate auth tables, create two Users, build a `modelformset_factory(..., can_create=False)`, then submit POST data that tries to add a 3rd form. The formset should be invalid and raise a non-form `too_many_forms` error (and thus prevent creation).
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="test",
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "django.contrib.auth",
+    ],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    MIDDLEWARE=[],
+    TEMPLATES=[{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}],
+    USE_I18N=True,
+)
+
+import django
+django.setup()
+
+from django.core.management import call_command
+call_command("migrate", verbosity=0)
+
+from django.contrib.auth.models import User
+from django.forms.models import modelformset_factory
+
+User.objects.create_user(username="u1", password="x")
+User.objects.create_user(username="u2", password="x")
+
+FormSet = modelformset_factory(User, fields=("username",), extra=0, can_create=False)
+qs = User.objects.order_by("id")
+u1, u2 = list(qs)
+
+post = {
+    "form-TOTAL_FORMS": "3",   # tampered: tries to add a new one
+    "form-INITIAL_FORMS": "2",
+    "form-MIN_NUM_FORMS": "0",
+    "form-MAX_NUM_FORMS": "1000",
+    "form-0-id": str(u1.id),
+    "form-0-username": "u1",
+    "form-1-id": str(u2.id),
+    "form-1-username": "u2",
+    "form-2-id": "",
+    "form-2-username": "hacker",
+}
+
+fs = FormSet(data=post, queryset=qs)
+print("is_valid:", fs.is_valid())
+print("non_form_errors:", list(fs.non_form_errors()))
+print("total users before save:", User.objects.count())
+if fs.is_valid():
+    fs.save()
+print("total users after save:", User.objects.count())
+PY
+```
+
+THOUGHT: The basic behavior works. Next I should ensure normal creation still works when `can_create=True`, and that `can_create=False` doesn’t break rendering (unbound formset should have total_form_count == initial_form_count == queryset size, and extra_forms should be empty). I’ll run another quick script to confirm these invariants.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY="test",
+    INSTALLED_APPS=[
+        "django.contrib.contenttypes",
+        "django.contrib.auth",
+    ],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    MIDDLEWARE=[],
+    TEMPLATES=[{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}],
+    USE_I18N=True,
+)
+
+import django
+django.setup()
+
+from django.core.management import call_command
+call_command("migrate", verbosity=0)
+
+from django.contrib.auth.models import User
+from django.forms.models import modelformset_factory
+
+User.objects.create_user(username="u1", password="x")
+User.objects.create_user(username="u2", password="x")
+qs = User.objects.order_by("id")
+
+FS_editonly = modelformset_factory(User, fields=("username",), extra=5, can_create=False)
+fs = FS_editonly(queryset=qs)
+print("editonly unbound total:", fs.total_form_count(), "initial:", fs.initial_form_count(), "extra_forms:", len(fs.extra_forms))
+
+FS_create = modelformset_factory(User, fields=("username",), extra=1, can_create=True)
+fs2 = FS_create(queryset=qs)
+print("create unbound total:", fs2.total_form_count(), "initial:", fs2.initial_form_count(), "extra_forms:", len(fs2.extra_forms))
+PY
+```
+
+THOUGHT: I’ve implemented the `can_create` flag and validated behavior via small runtime scripts. Next I should review the actual diff to ensure only intended source changes were made and that the patch looks consistent with the codebase before staging for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The change is limited to `django/forms/models.py` and implements a backwards-compatible `can_create` flag for model formsets and inline formsets, with validation and save-time safeguards. I’m ready to stage the changes and provide the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

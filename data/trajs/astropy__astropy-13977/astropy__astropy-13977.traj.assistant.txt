@@ -1,0 +1,279 @@
+THOUGHT: I need to inspect the repository structure to locate the relevant `Quantity.__array_ufunc__` implementation (or analogous code) and understand where to apply a fix. I'll start by listing the contents of the working directory.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` used a non-ASCII flag sequence, causing an invalid option error. I’ll rerun with the standard `-la` options to list the repository contents.
+
+```bash
+ls -la
+```
+
+THOUGHT: The issue likely lives in `astropy/units/quantity.py` within `Quantity.__array_ufunc__`, where inputs are converted to arrays/scalars and a `ValueError` is raised for unknown duck types. I’ll locate the implementation and surrounding logic so we can adjust it to return `NotImplemented` when encountering incompatible/unknown input types, allowing Python’s reflected operator resolution to proceed.
+
+```bash
+python -c "import pathlib, re; p=pathlib.Path('astropy/units/quantity.py'); t=p.read_text(encoding='utf-8'); m=re.search(r'def __array_ufunc__\\(.*?\\n\\s+def ', t, flags=re.S); print('FOUND', bool(m)); print(t[m.start():m.start()+2200] if m else 'NOT FOUND')"
+```
+
+THOUGHT: I need to see the specific part of `__array_ufunc__` where inputs are converted and where the `ValueError` is triggered, so I can adjust the behavior to return `NotImplemented` when a non-Quantity duck type cannot be converted. I’ll print the remainder of the method body around the input conversion loop.
+
+```bash
+python -c "import pathlib, re; t=pathlib.Path('astropy/units/quantity.py').read_text(encoding='utf-8'); s=t.index('arrays = []'); print(t[s:s+2600])"
+```
+
+THOUGHT: The failure happens inside `Quantity.__array_ufunc__` when a unit converter tries to coerce an unknown duck-type input (e.g., `DuckArray`) into a numeric array, raising `ValueError` before NumPy can try the other operand’s `__array_ufunc__`/reflected op. To make this play nicely with duck arrays while minimizing behavior changes, I’ll modify the input-conversion loop to catch conversion failures and return `NotImplemented` only when the original input is not a `Quantity` but *does* define `__array_ufunc__` (i.e., another array-like that should get a chance to handle the ufunc). Next I’ll patch `astropy/units/quantity.py` accordingly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/quantity.py")
+text = path.read_text(encoding="utf-8")
+
+old = """        # Same for inputs, but here also convert if necessary.
+        arrays = []
+        for input_, converter in zip(inputs, converters):
+            input_ = getattr(input_, "value", input_)
+            arrays.append(converter(input_) if converter else input_)
+"""
+
+new = """        # Same for inputs, but here also convert if necessary.
+        arrays = []
+        for input_, converter in zip(inputs, converters):
+            # Keep a reference to the original input in case conversion fails.
+            # If that original input defines ``__array_ufunc__`` (i.e., is a
+            # duck array), we should return NotImplemented so NumPy can try
+            # its implementation (or reflected operators) instead of raising
+            # during our unit conversion.
+            original_input = input_
+            input_ = getattr(input_, "value", input_)
+            if converter:
+                try:
+                    input_ = converter(input_)
+                except Exception:
+                    if not isinstance(original_input, Quantity) and hasattr(
+                        original_input, "__array_ufunc__"
+                    ):
+                        return NotImplemented
+                    raise
+            arrays.append(input_)
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I introduced a reference to `Quantity` inside `quantity.py`; since this is within the `Quantity` class’ module, `Quantity` should already be defined by the time the method runs, but I should verify there’s no NameError or circular issues. Next, I’ll reproduce the reported behavior by running a small script using the provided DuckArray example against this local astropy checkout (ensuring it imports from the working directory). That will confirm that `Quantity.__array_ufunc__` now returns `NotImplemented` for the incompatible duck-type case and allows the duck’s `__array_ufunc__` to handle it.
+
+```bash
+PYTHONPATH=. python - <<'PY'
+import dataclasses
+import numpy as np
+import astropy.units as u
+
+@dataclasses.dataclass
+class DuckArray(np.lib.mixins.NDArrayOperatorsMixin):
+    ndarray: u.Quantity
+
+    @property
+    def unit(self) -> u.UnitBase:
+        return self.ndarray.unit
+
+    def __array_ufunc__(self, function, method, *inputs, **kwargs):
+        inputs = [inp.ndarray if isinstance(inp, DuckArray) else inp for inp in inputs]
+        for inp in inputs:
+            if isinstance(inp, np.ndarray):
+                result = inp.__array_ufunc__(function, method, *inputs, **kwargs)
+                if result is not NotImplemented:
+                    return DuckArray(result)
+        return NotImplemented
+
+print("Duck + Quantity:", DuckArray(1*u.mm) + (1*u.m))
+print("Quantity + Duck same unit:", (1*u.mm) + DuckArray(1*u.mm))
+print("Quantity + Duck different unit:", (1*u.m) + DuckArray(1*u.mm))
+PY
+```
+
+THOUGHT: The fix works, but the exception handler is too broad (`except Exception:`), which could accidentally swallow unrelated bugs and turn them into `NotImplemented`. To keep behavior consistent and safe, I’ll narrow the catch to conversion-related errors (`TypeError`, `ValueError`) that arise from trying to coerce unknown duck-type inputs into numeric arrays.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/quantity.py")
+text = path.read_text(encoding="utf-8")
+text2 = text.replace("                except Exception:\n", "                except (TypeError, ValueError):\n")
+if text2 == text:
+    raise SystemExit("No change made (pattern not found).")
+path.write_text(text2, encoding="utf-8")
+print("Updated exception narrowing in", path)
+PY
+```
+
+THOUGHT: I should quickly rerun the reproduction script to ensure the narrowed exception still resolves the issue. This verifies the behavior is unchanged for the reported case while being safer for other code paths.
+
+```bash
+PYTHONPATH=. python - <<'PY'
+import dataclasses
+import numpy as np
+import astropy.units as u
+
+@dataclasses.dataclass
+class DuckArray(np.lib.mixins.NDArrayOperatorsMixin):
+    ndarray: u.Quantity
+
+    def __array_ufunc__(self, function, method, *inputs, **kwargs):
+        inputs = [inp.ndarray if isinstance(inp, DuckArray) else inp for inp in inputs]
+        for inp in inputs:
+            if isinstance(inp, np.ndarray):
+                result = inp.__array_ufunc__(function, method, *inputs, **kwargs)
+                if result is not NotImplemented:
+                    return DuckArray(result)
+        return NotImplemented
+
+print((1*u.m) + DuckArray(1*u.mm))
+PY
+```
+
+THOUGHT: The failure can also occur earlier than the per-input converter application: `Quantity.__array_ufunc__` calls `converters_and_unit(...)` up front, and that helper can raise `TypeError` when it cannot interpret a duck-array input (as seen in the traceback). In that situation, Astropy should also return `NotImplemented` (but only when there is a non-Quantity input that defines `__array_ufunc__`), so NumPy can dispatch to the other operand’s `__array_ufunc__` / reflected op. I’ll patch `Quantity.__array_ufunc__` to wrap the `converters_and_unit` call in a `try/except (TypeError, ValueError)` with the same duck-array check.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("astropy/units/quantity.py")
+text = path.read_text(encoding="utf-8")
+
+needle = "        converters, unit = converters_and_unit(function, method, *inputs)\n"
+if needle not in text:
+    raise SystemExit("Target line not found; aborting.")
+
+replacement = """        try:
+            converters, unit = converters_and_unit(function, method, *inputs)
+        except (TypeError, ValueError):
+            # If any non-Quantity input defines ``__array_ufunc__``, it likely
+            # wants to handle the ufunc itself.  In that case, return
+            # NotImplemented so NumPy can try that implementation (or reflected
+            # operators) rather than failing during our unit handling.
+            if any(
+                (not isinstance(inp, Quantity)) and hasattr(inp, "__array_ufunc__")
+                for inp in inputs
+            ):
+                return NotImplemented
+            raise
+"""
+path.write_text(text.replace(needle, replacement), encoding="utf-8")
+print("Patched converters_and_unit call in", path)
+PY
+```
+
+THOUGHT: Now that `converters_and_unit` failures should return `NotImplemented` for duck arrays, the reproduction script should work again. I’ll rerun it (same minimal duck type) to confirm `(1*m) + DuckArray(1*mm)` succeeds.
+
+```bash
+PYTHONPATH=. python - <<'PY'
+import dataclasses
+import numpy as np
+import astropy.units as u
+
+@dataclasses.dataclass
+class DuckArray(np.lib.mixins.NDArrayOperatorsMixin):
+    ndarray: u.Quantity
+
+    def __array_ufunc__(self, function, method, *inputs, **kwargs):
+        inputs = [inp.ndarray if isinstance(inp, DuckArray) else inp for inp in inputs]
+        for inp in inputs:
+            if isinstance(inp, np.ndarray):
+                result = inp.__array_ufunc__(function, method, *inputs, **kwargs)
+                if result is not NotImplemented:
+                    return DuckArray(result)
+        return NotImplemented
+
+print("Result:", (1*u.m) + DuckArray(1*u.mm))
+PY
+```
+
+THOUGHT: My current “duck array” detection is too broad because `np.ndarray` also defines `__array_ufunc__`; that could cause us to return `NotImplemented` for genuine conversion errors with plain numpy arrays (changing error behavior). I should refine the conditions to only yield (return `NotImplemented`) for non-Quantity, non-numpy-array objects that define `__array_ufunc__`—i.e., actual duck arrays like the example. I’ll patch both the `converters_and_unit` exception and the per-input conversion exception accordingly.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("astropy/units/quantity.py")
+text = path.read_text(encoding="utf-8")
+
+# Patch 1: refine the any(...) check in converters_and_unit exception handler.
+text_new = re.sub(
+    r"if any\(\n\s*\(not isinstance\(inp, Quantity\)\) and hasattr\(inp, \"__array_ufunc__\"\)\n\s*for inp in inputs\n\s*\):",
+    "if any(\n"
+    "                (not isinstance(inp, Quantity))\n"
+    "                and (not isinstance(inp, (np.ndarray, np.generic)))\n"
+    "                and hasattr(inp, \"__array_ufunc__\")\n"
+    "                for inp in inputs\n"
+    "            ):",
+    text,
+    count=1,
+)
+
+if text_new == text:
+    raise SystemExit("Did not find/patch converters_and_unit any(...) block")
+
+text = text_new
+
+# Patch 2: refine the per-input conversion fallback check.
+text_new = re.sub(
+    r"if not isinstance\(original_input, Quantity\) and hasattr\(\n\s*original_input, \"__array_ufunc__\"\n\s*\):",
+    "if (\n"
+    "                        (not isinstance(original_input, Quantity))\n"
+    "                        and (not isinstance(original_input, (np.ndarray, np.generic)))\n"
+    "                        and hasattr(original_input, \"__array_ufunc__\")\n"
+    "                    ):",
+    text,
+    count=1,
+)
+
+if text_new == text:
+    raise SystemExit("Did not find/patch per-input conversion check block")
+
+path.write_text(text_new, encoding="utf-8")
+print("Refined duck-array detection in", path)
+PY
+```
+
+THOUGHT: I added references to `np.ndarray`/`np.generic` in `quantity.py`; I should ensure `np` is imported in that module (it almost certainly is), and rerun the reproduction again to confirm behavior. I'll run the same duck-array script plus a sanity check that normal Quantity operations still work.
+
+```bash
+PYTHONPATH=. python - <<'PY'
+import dataclasses
+import numpy as np
+import astropy.units as u
+
+# Sanity: plain Quantity math still works.
+print("Quantity add:", (1*u.m) + (1*u.mm))
+
+@dataclasses.dataclass
+class DuckArray(np.lib.mixins.NDArrayOperatorsMixin):
+    ndarray: u.Quantity
+
+    def __array_ufunc__(self, function, method, *inputs, **kwargs):
+        inputs = [inp.ndarray if isinstance(inp, DuckArray) else inp for inp in inputs]
+        for inp in inputs:
+            if isinstance(inp, np.ndarray):
+                result = inp.__array_ufunc__(function, method, *inputs, **kwargs)
+                if result is not NotImplemented:
+                    return DuckArray(result)
+        return NotImplemented
+
+print("Duck dispatch:", (1*u.m) + DuckArray(1*u.mm))
+PY
+```
+
+THOUGHT: The code changes are complete and the reproduction now works. I’ll stage all modifications and show the final diff for review/submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

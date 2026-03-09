@@ -1,0 +1,884 @@
+THOUGHT: I need to locate the relevant Sphinx/autodoc implementation in this repo and understand how it currently discovers “attribute/type alias docstrings” (string literal right after an assignment). First step is to inspect the repository structure to find where autodoc/type alias handling lives.
+
+```bash
+ls -ლა
+```
+
+THOUGHT: The previous `ls` command likely contained a non-ASCII character in the flags, causing “invalid option”. I’ll rerun a plain ASCII `ls -la` to inspect the repo layout and then proceed to locate the Sphinx/autodoc code involved.
+
+```bash
+ls -la
+```
+
+THOUGHT: The rendered output mentions a default message “alias of …”. I need to find where in Sphinx/autodoc that string is produced so we can understand why it sometimes overrides/ignores the parsed “attribute docstring” from the source. I’ll search the codebase for the literal “alias of” to locate the responsible logic.
+
+```bash
+rg -n "alias of" -S sphinx | head
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll fall back to `grep` to locate where Sphinx generates the “alias of …” text. That should point to the autodoc/documenter logic we need to adjust for type aliases.
+
+```bash
+grep -RIn -- "alias of" sphinx | head -n 50
+```
+
+THOUGHT: The “alias of %s” string exists in localization catalogs; I need to find where it’s used in Python code (likely in autodoc’s AttributeDocumenter or a helper that formats TypeVar/type alias annotations). I’ll search for the message id usage via `_('alias of %s')` or similar in the source.
+
+```bash
+grep -RIn -- "alias of %s" sphinx | head -n 50
+```
+
+THOUGHT: The literal “alias of %s” only appears in translation catalogs, so the Python code likely uses `_("alias of %s")` (which won’t show up in grep for the raw text if it’s constructed differently) or another helper that formats the message id. Next I’ll search through the Python sources for `alias of` occurrences specifically in `.py` files to find the code path that emits this default text.
+
+```bash
+grep -RIn --include="*.py" "alias of" sphinx | head -n 100
+```
+
+THOUGHT: The relevant lines are in `sphinx/ext/autodoc/__init__.py` around 1728, 1801, etc. I need to inspect that section to understand when autodoc appends “alias of …” and why it sometimes doesn’t incorporate a docstring from the source. I’ll print a slice of that file around those line numbers.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1680,1905p'
+```
+
+THOUGHT: The “alias of …” lines are coming from autodoc mixins in `sphinx/ext/autodoc/__init__.py`. To fix inconsistent behavior, I need to understand the content assembly pipeline (how docstrings and `more_content` are combined, and where `update_content()` is called). Next I’ll inspect the base `Documenter.add_content()` implementation and related hooks to see how the alias text might be overriding/preceding attribute docstrings.
+
+```bash
+python - <<'PY'
+import inspect, re
+from pathlib import Path
+p = Path("sphinx/ext/autodoc/__init__.py")
+text = p.read_text(encoding="utf-8")
+# find base Documenter.add_content definition (not the ClassDocumenter override)
+m = re.search(r"\nclass Documenter\b.*", text)
+print("Documenter class found:", bool(m))
+# print a focused window around first "def add_content" after "class Documenter"
+idx = text.find("class Documenter")
+add = text.find("def add_content", idx)
+print("add_content offset:", add)
+start = text.rfind("\n", 0, add-1)
+# show ~220 lines from add_content region using line numbers
+lines = text.splitlines()
+# compute line number of `add_content` occurrence
+line_no = 1
+pos = 0
+for i,l in enumerate(lines, start=1):
+    if pos <= add < pos + len(l) + 1:
+        line_no = i
+        break
+    pos += len(l) + 1
+lo = max(1, line_no-80)
+hi = line_no+180
+for i in range(lo, min(len(lines), hi)+1):
+    print(f"{i:5d} {lines[i-1]}")
+PY
+```
+
+THOUGHT: The previous output was truncated right in the middle of `Documenter.add_content()`, which is exactly where attribute docstrings (from the analyzer) are merged with `more_content` and the object’s own docstring. I need to view just the remainder of `add_content()` to see how/when `more_content` is appended and whether the “alias of …” text might be taking precedence over an attribute docstring for type aliases.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '590,670p'
+```
+
+THOUGHT: The missing docstrings likely come from the static analyzer (`self.analyzer.find_attr_docs()`), which is responsible for picking up “attribute docstrings” like a string literal immediately following an assignment. To understand why it captures only some of the type alias docstrings, I need to inspect the implementation of `find_attr_docs()` and how it detects docstrings after assignments in the source.
+
+```bash
+grep -RIn -- "def find_attr_docs" -n sphinx | head -n 50
+```
+
+THOUGHT: I’ve located `find_attr_docs()` in `sphinx/pycode/__init__.py`. Next I need to read its implementation to see how it associates a “docstring literal on the next line” with the preceding assignment—this is likely where type alias assignments get missed depending on the right-hand side expression shape (e.g., `Dict[str, Any]` vs `Union[str, None]`). I’ll display a focused range around that method.
+
+```bash
+nl -ba sphinx/pycode/__init__.py | sed -n '130,240p'
+```
+
+THOUGHT: `find_attr_docs()` just returns `parser.comments`, so the real detection of “attribute docstrings” happens inside `sphinx.pycode.Parser`. I need to inspect the parser logic that populates `comments` and see how it handles a standalone string literal after an assignment; the inconsistency suggests it fails to record some assignments as “attributes” depending on the RHS expression.
+
+```bash
+grep -RIn -- "class Parser" sphinx/pycode | head -n 50
+```
+
+THOUGHT: Now that I know Parser is in `sphinx/pycode/parser.py`, I’ll inspect around its comment/docstring collection logic. Specifically, I want to find where `self.comments[...]` is populated and the rules for associating a string literal line with a preceding assignment target.
+
+```bash
+nl -ba sphinx/pycode/parser.py | sed -n '500,720p'
+```
+
+THOUGHT: Parser delegates attribute docstring detection to `VariableCommentPicker`, which likely walks the AST and associates comments/standalone string expressions with assignments. To fix inconsistent type-alias docstrings, I need to inspect `VariableCommentPicker`’s logic for module-level assignments and subsequent string literals, then adjust it to robustly capture docstrings for all simple `Name = <expr>` assignments (including typing constructs like Union/Callable). Next I’ll locate and view `VariableCommentPicker` in the same file.
+
+```bash
+grep -n "class VariableCommentPicker" -n sphinx/pycode/parser.py
+```
+
+THOUGHT: I’ll inspect the `VariableCommentPicker` implementation, focusing on how it records `self.comments[(scope, name)]` and particularly any special-casing for `ast.Assign`, `ast.AnnAssign`, and `ast.Expr` with string constants. That will help identify why two aliases miss their docstrings.
+
+```bash
+nl -ba sphinx/pycode/parser.py | sed -n '200,360p'
+```
+
+THOUGHT: I need the rest of `visit_Assign` and also how it handles a subsequent string literal (likely in `visit_Expr`), because the docstring syntax in the PR uses a standalone triple-quoted string after the assignment. The bug probably comes from `visit_Assign` not setting state that `visit_Expr` expects, or `visit_Expr` only attaching docstrings under certain conditions (e.g., RHS being Name). I’ll view the next chunk.
+
+```bash
+nl -ba sphinx/pycode/parser.py | sed -n '360,520p'
+```
+
+THOUGHT: The attribute-docstring mechanism is in `VariableCommentPicker.visit_Expr`, but the “alias of …” output suggests autodoc has special handling for objects it considers “aliases” (possibly `typing` constructs) and that might be overriding the analyzer-provided docstring in some cases. Next I need to locate where autodoc decides something is an alias and injects the “alias of …” text (beyond the genericalias/newtype/typevar mixins we saw). I’ll search for `doc_as_attr` and other alias-related flags in autodoc to see how type aliases are treated.
+
+```bash
+grep -RIn --include="*.py" "doc_as_attr\|type_alias\|TypeAlias\|autodoc_type_aliases" sphinx/ext/autodoc/__init__.py | head -n 100
+```
+
+THOUGHT: The key question is whether Sphinx’s source analyzer (`VariableCommentPicker`) is actually capturing the “next-line triple-quoted string” as attribute documentation for all three aliases. If the analyzer only records one of them, autodoc will fall back to its default “alias of …” text for the others. I’ll run a small Python snippet using Sphinx’s own `Parser` on the provided example and print which variables get collected docstrings.
+
+```bash
+python - <<'PY'
+from sphinx.pycode.parser import Parser
+
+code = '''\
+from pathlib import Path
+from typing import Any, Callable, Dict, Union
+
+ScaffoldOpts = Dict[str, Any]
+"""Dictionary with PyScaffold's options, see ``pyscaffold.api.create_project``.
+Should be treated as immutable (if required, copy before changing).
+
+Please notice some behaviours given by the options **SHOULD** be observed. For example,
+files should be overwritten when the **force** option is ``True``. Similarly when
+**pretend** is ``True``, no operation should be really performed, but any action should
+be logged as if realized.
+"""
+
+FileContents = Union[str, None]
+"""When the file content is ``None``, the file should not be written to
+disk (empty files are represented by an empty string ``""`` as content).
+"""
+
+FileOp = Callable[[Path, FileContents, ScaffoldOpts], Union[Path, None]]
+"""Signature of functions considered file operations::
+
+    Callable[[Path, FileContents, ScaffoldOpts], Union[Path, None]]
+
+- **path** (:obj:`pathlib.Path`): file path potentially to be written to/changed
+  in the disk.
+- **contents** (:obj:`FileContents`): usually a string that represents a text content
+  of the file. :obj:`None` indicates the file should not be written.
+- **opts** (:obj:`ScaffoldOpts`): a dict with PyScaffold's options.
+
+If the file is written (or more generally changed, such as new access permissions),
+by convention they should return the :obj:`file path <pathlib.Path>`.
+If no file was touched, :obj:`None` should be returned. Please notice a **FileOp**
+might return :obj:`None` if a pre-existing file in the disk is not modified.
+
+.. note::
+    A **FileOp** usually has side effects (e.g. write a file to the disk), see
+    :obj:`FileFileContents` and :obj:`ScaffoldOpts` for other conventions.
+"""
+'''
+p = Parser(code)
+p.parse()
+print("Collected comment entries:", len(p.comments))
+for (scope, name), doc in p.comments.items():
+    print(f"- scope={scope!r} name={name!r} doc_first_line={doc.splitlines()[0] if doc else ''!r}")
+PY
+```
+
+THOUGHT: The attribute-docstring parser is capturing all 3 docstrings, so the inconsistency must be happening later in autodoc (likely which Documenter is chosen or how it computes the key into `attr_docs`). Next I’ll inspect the `DataDocumenter` / `AttributeDocumenter` implementations (and their mixins) to see how they set `objpath`, `fullname`, and whether they override `add_content()` / `get_sourcename()` in a way that could make the attr-doc lookup fail for some typing objects.
+
+```bash
+grep -n "class DataDocumenter\|class AttributeDocumenter" -n sphinx/ext/autodoc/__init__.py
+```
+
+THOUGHT: To fix the inconsistency, I need to see how `DataDocumenter` and `AttributeDocumenter` import module members and compute `objpath`/`fullname` for the attr-doc lookup. Since the source parser *does* collect all three docstrings, the failure must be in autodoc’s member handling or in mixins that add “alias of …” content. I’ll inspect the relevant sections of `sphinx/ext/autodoc/__init__.py` for `DataDocumenter` and `AttributeDocumenter`.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1900,2720p'
+```
+
+THOUGHT: The large dump got truncated right where `DataDocumenter.add_content()` begins, and that method likely affects whether analyzer-provided attribute docstrings are used or replaced. Since the parser captures all three docstrings, the inconsistency probably comes from how `DataDocumenter`/`AttributeDocumenter` decide between module-comment docstrings vs default “alias of …” content. I’ll inspect the exact implementation around `DataDocumenter.add_content()` and any `update_content()` hook nearby.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1990,2065p'
+```
+
+THOUGHT: The “alias of …” lines are being added by mixins that check things like `inspect.isgenericalias()`/`inspect.isNewType()`. To understand why `Union[...]`/`Callable[...]` are treated differently from `Dict[...]`, I need to confirm which `inspect` module autodoc is using (stdlib vs `sphinx.util.inspect`) and what `isgenericalias()` returns for these typing objects. I’ll quickly locate the relevant imports at the top of `sphinx/ext/autodoc/__init__.py`.
+
+```bash
+grep -n "^from sphinx\.util import inspect\|^import inspect" -n sphinx/ext/autodoc/__init__.py | head -n 50
+```
+
+THOUGHT: The parser captures all three “next-line string literal” docstrings, so the loss must happen in autodoc’s `DataDocumenter` vs `AttributeDocumenter` behavior. I need to inspect `AttributeDocumenter` around where it gets docstrings and adds “alias of …” content, because some type aliases might be documented as attributes rather than data items. I’ll print a focused section around the `AttributeDocumenter` definition.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '2400,2575p'
+```
+
+THOUGHT: A plausible cause is that for some type-alias values, autodoc may treat them as “imported” and set `real_modname`/`modname` based on `obj.__module__` (often `typing`), which would make `DataDocumenter.get_module_comment()` look in the wrong module and miss the analyzer-captured docstring—leaving only the injected “alias of …” text. Next I’ll inspect how `ModuleLevelDocumenter`/`Documenter` resolve `modname`/`real_modname` and how module members are generated, focusing on any logic that replaces the module name with `object.__module__`.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("sphinx/ext/autodoc/__init__.py")
+text = p.read_text(encoding="utf-8").splitlines()
+
+def show(pattern, context=4, limit=40):
+    rx = re.compile(pattern)
+    out = []
+    for i,line in enumerate(text, start=1):
+        if rx.search(line):
+            out.append(i)
+    for i in out[:limit]:
+        lo=max(1,i-context); hi=min(len(text), i+context)
+        print("\n".join(f"{j:5d} {text[j-1]}" for j in range(lo,hi+1)))
+        print("-"*60)
+
+show(r"def resolve_name", context=6, limit=10)
+show(r"class ModuleLevelDocumenter", context=3, limit=5)
+show(r"real_modname", context=4, limit=10)
+PY
+```
+
+THOUGHT: To understand why DataDocumenter.get_module_comment sometimes fails to find the analyzer-captured docstring, I need to inspect the base Documenter.import_object()/generate() logic that sets `self.modname`, `self.objpath`, and `self.object_name`. A mismatch there (e.g., canonicalizing type-alias names to something else) could cause `get_module_comment(self.objpath[-1])` to look up the wrong key. I’ll print the relevant portion of `sphinx/ext/autodoc/__init__.py` around the import/generate methods.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '760,1010p'
+```
+
+THOUGHT: To fix the inconsistent type-alias docstring rendering, I need to trace where autodoc computes `self.modname`, `self.objpath`, and `self.object_name` for module members, because DataDocumenter looks up the captured “next-line string” docstring using `self.objpath[-1]`. If that name/path is wrong for some typing objects, the lookup will miss and only the injected “alias of …” text will remain. Next I’ll inspect the core `Documenter.generate()` / `import_object()` code that sets these fields.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '820,990p'
+```
+
+THOUGHT: I need to inspect the core `Documenter.generate()` / `import_object()` logic that sets `self.modname`, `self.objpath`, and `self.object_name`, since DataDocumenter uses `self.objpath[-1]` to look up analyzer-captured attribute docstrings. A mismatch there could explain why some type aliases show only “alias of …”. I’ll view a focused slice around those methods.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '820,990p'
+```
+
+Need one command now. We'll view parse_name and import_object implementations to see how modname set etc.
+THOUGHT: The missing type-alias docstrings likely stem from how autodoc parses the member’s name (`parse_name()`) and sets `self.modname`/`self.objpath`, because DataDocumenter looks up the analyzer-captured docstring using `('', self.objpath[-1])`. I need to inspect the `parse_name()` and `import_object()` implementations to see if some typing aliases end up with a different `objpath`/`modname` (e.g., due to canonical names), causing the lookup to miss and leaving only the injected “alias of …” text.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sphinx/ext/autodoc/__init__.py")
+lines = path.read_text(encoding="utf-8").splitlines()
+
+def show_def(name, context=25):
+    pat = re.compile(rf"^\s*def\s+{re.escape(name)}\b")
+    for i,l in enumerate(lines, start=1):
+        if pat.search(l):
+            lo=max(1,i-5); hi=min(len(lines), i+context)
+            print("\n".join(f"{j:5d} {lines[j-1]}" for j in range(lo,hi+1)))
+            print("-"*70)
+            return
+    print("not found:", name)
+
+show_def("parse_name", context=120)
+show_def("import_object", context=160)
+PY
+```
+
+THOUGHT: To see how module-level members like type aliases are resolved from names of the form `mod::Member`, I need to inspect `ModuleLevelDocumenter.resolve_name()` (and related logic) since it sets `self.modname` and `self.objpath`. Any discrepancy there could cause DataDocumenter to look up the wrong module in `get_module_comment()`, leading to missing docstrings and only the default “alias of …” content showing.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1115,1165p'
+```
+
+THOUGHT: The key is understanding how the “alias of …” text gets injected for type-alias-like objects. That happens in the `GenericAliasMixin`, so I need to inspect its `should_suppress_directive_header()` and `update_content()` implementations to see whether they might inadvertently suppress or replace the analyzer-provided attribute docstring for some typing constructs. I’ll display the section where `GenericAliasMixin` is defined.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1760,1840p'
+```
+
+THOUGHT: The “alias of …” text is injected when `sphinx.util.inspect.isgenericalias()` (or similar) returns True, and the missing docstrings likely correlate with certain typing constructs being classified as generic aliases. I’ll run a quick Python probe to see how `sphinx.util.inspect.isgenericalias()` classifies `typing.Dict[...]`, `typing.Union[...]`, and `typing.Callable[...]` in this environment, to narrow down which mixin path is active when the bug manifests.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+from typing import Any, Callable, Dict, Union
+from sphinx.util import inspect as sinspect
+
+ScaffoldOpts = Dict[str, Any]
+FileContents = Union[str, None]
+FileOp = Callable[[Path, FileContents, ScaffoldOpts], Union[Path, None]]
+
+objs = {"ScaffoldOpts": ScaffoldOpts, "FileContents": FileContents, "FileOp": FileOp}
+for k,v in objs.items():
+    print(k, type(v), "module=", getattr(v, "__module__", None))
+    print("  isgenericalias:", sinspect.isgenericalias(v))
+    print("  isNewType:", getattr(sinspect, "isNewType")(v))
+    print("  is_TypeVar:", isinstance(v, __import__("typing").TypeVar))
+PY
+```
+
+THOUGHT: Even though the source parser can collect all 3 “next-line string literal” docstrings, the reported inconsistency suggests autodoc may be failing to *use* those comments for some typing aliases during rendering. To reproduce in this environment (using the Sphinx code in this repo), I’ll generate a tiny Sphinx project in `/tmp/repro`, build HTML, and then grep the generated HTML for each alias to see whether docstrings or only “alias of …” appear. This will confirm the bug and guide the fix.
+
+```bash
+rm -rf /tmp/repro && mkdir -p /tmp/repro/docs/api && cat > /tmp/repro/file.py <<'PY'
+from pathlib import Path
+from typing import Any, Callable, Dict, Union
+
+ScaffoldOpts = Dict[str, Any]
+"""Dictionary with PyScaffold's options, see ``pyscaffold.api.create_project``.
+Should be treated as immutable (if required, copy before changing).
+"""
+
+FileContents = Union[str, None]
+"""When the file content is ``None``, the file should not be written to
+disk (empty files are represented by an empty string ``""`` as content).
+"""
+
+FileOp = Callable[[Path, FileContents, ScaffoldOpts], Union[Path, None]]
+"""Signature of functions considered file operations::"""
+PY
+&& cat > /tmp/repro/docs/conf.py <<'PY'
+import os, sys
+sys.path.insert(0, os.path.abspath('..'))
+extensions = ['sphinx.ext.autodoc']
+project = 'repro'
+master_doc = 'index'
+html_theme = 'alabaster'
+PY
+&& cat > /tmp/repro/docs/index.rst <<'RST'
+repro
+=====
+
+.. toctree::
+   :maxdepth: 2
+
+   api/file
+RST
+&& cat > /tmp/repro/docs/api/file.rst <<'RST'
+file module
+===========
+
+.. automodule:: file
+   :members:
+RST
+&& PYTHONPATH="$PWD" python -m sphinx.cmd.build -b html -q /tmp/repro/docs /tmp/repro/docs/_build/html && python - <<'PY'
+from pathlib import Path
+html = Path("/tmp/repro/docs/_build/html/api/file.html").read_text(encoding="utf-8")
+for name in ["ScaffoldOpts","FileContents","FileOp"]:
+    print("==", name, "==")
+    # show a small snippet around the first occurrence
+    i = html.find(name)
+    print(html[i:i+400].replace("\n"," ")[:400] if i!=-1 else "NOT FOUND")
+PY
+```
+
+THOUGHT: My previous chained heredoc command hit a shell syntax issue. To reliably reproduce the bug in one step, I’ll use a single Python script to (1) create a minimal Sphinx project with the example type aliases, (2) build HTML using the Sphinx code in this repo via `PYTHONPATH`, and (3) print a small snippet from the generated HTML around each alias so we can see whether the docstring or only “alias of …” appears.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import os, shutil, subprocess
+from pathlib import Path
+
+root = Path("/tmp/repro")
+if root.exists():
+    shutil.rmtree(root)
+(root / "docs" / "api").mkdir(parents=True)
+
+(root / "file.py").write_text(
+    "from pathlib import Path\n"
+    "from typing import Any, Callable, Dict, Union\n\n"
+    "ScaffoldOpts = Dict[str, Any]\n"
+    "\"\"\"Dictionary with PyScaffold's options, see ``pyscaffold.api.create_project``.\n"
+    "Should be treated as immutable (if required, copy before changing).\n"
+    "\"\"\"\n\n"
+    "FileContents = Union[str, None]\n"
+    "\"\"\"When the file content is ``None``, the file should not be written to\n"
+    "disk (empty files are represented by an empty string ``\\\"\\\"`` as content).\n"
+    "\"\"\"\n\n"
+    "FileOp = Callable[[Path, FileContents, ScaffoldOpts], Union[Path, None]]\n"
+    "\"\"\"Signature of functions considered file operations::\n\n"
+    "    Callable[[Path, FileContents, ScaffoldOpts], Union[Path, None]]\n"
+    "\"\"\"\n",
+    encoding="utf-8",
+)
+
+(root / "docs" / "conf.py").write_text(
+    "import os, sys\n"
+    "sys.path.insert(0, os.path.abspath('..'))\n"
+    "extensions = ['sphinx.ext.autodoc']\n"
+    "project = 'repro'\n"
+    "master_doc = 'index'\n"
+    "html_theme = 'alabaster'\n",
+    encoding="utf-8",
+)
+
+(root / "docs" / "index.rst").write_text(
+    "repro\n"
+    "=====\n\n"
+    ".. toctree::\n"
+    "   :maxdepth: 2\n\n"
+    "   api/file\n",
+    encoding="utf-8",
+)
+
+(root / "docs" / "api" / "file.rst").write_text(
+    "file module\n"
+    "===========\n\n"
+    ".. automodule:: file\n"
+    "   :members:\n",
+    encoding="utf-8",
+)
+
+subprocess.check_call(
+    [os.environ.get("PYTHON", "python"), "-m", "sphinx.cmd.build", "-b", "html", "-q",
+     str(root / "docs"), str(root / "docs" / "_build" / "html")]
+)
+
+html = (root / "docs" / "_build" / "html" / "api" / "file.html").read_text(encoding="utf-8")
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    i = html.find(name)
+    print("==", name, "==")
+    if i == -1:
+        print("NOT FOUND")
+    else:
+        snippet = html[i:i+600].replace("\n", " ")
+        print(snippet[:600])
+PY
+```
+
+THOUGHT: The previous HTML snippet lookup for `ScaffoldOpts` was misleading because it matched an earlier occurrence inside the `FileOp` signature. To accurately see what autodoc rendered for each alias, I’ll re-open the generated HTML and extract content starting at the actual definition anchors (`id="file.<Name>"`), then print a short snippet for each alias section.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+html_path = Path("/tmp/repro/docs/_build/html/api/file.html")
+html = html_path.read_text(encoding="utf-8")
+
+def snippet_for(name: str, n=500):
+    marker = f'id="file.{name}"'
+    i = html.find(marker)
+    if i == -1:
+        marker = f'href="#file.{name}"'  # fallback
+        i = html.find(marker)
+    if i == -1:
+        return None
+    return html[i:i+n].replace("\n", " ")
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    snip = snippet_for(name)
+    print("==", name, "==")
+    print(snip if snip else "SECTION NOT FOUND")
+    print()
+PY
+```
+
+THOUGHT: I need to precisely verify what HTML Sphinx is generating for each alias section—specifically whether the docstring is present and whether the default “alias of …” text is also being injected. This will clarify the actual behavior and what we need to change (likely: suppress “alias of …” when an explicit attribute-docstring exists). I’ll parse the generated HTML and report, per alias, whether its section contains “alias of” and whether it contains the expected docstring first line.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+html = Path("/tmp/repro/docs/_build/html/api/file.html").read_text(encoding="utf-8")
+
+def section(name: str) -> str:
+    # capture from the anchor id to next <dt> anchor
+    start = html.find(f'id="file.{name}"')
+    if start == -1:
+        return ""
+    # find next id="file." after this one
+    m = re.search(r'id="file\.[^"]+"', html[start+1:])
+    if not m:
+        return html[start:]
+    # m.start() is relative to substring; we need the second occurrence
+    # easiest: find the next occurrence after start+1
+    nxt = html.find('id="file.', start+1)
+    if nxt == -1:
+        return html[start:]
+    nxt2 = html.find('id="file.', nxt+1)
+    if nxt2 == -1:
+        return html[start:]
+    return html[start:nxt2]
+
+expect = {
+    "ScaffoldOpts": "Dictionary with PyScaffold",
+    "FileContents": "When the file content is",
+    "FileOp": "Signature of functions considered file operations",
+}
+
+for name, firstline in expect.items():
+    sec = section(name)
+    print(name)
+    print("  section_found:", bool(sec))
+    print("  has_docstring:", firstline in sec)
+    print("  has_alias_of:", "alias of" in sec)
+PY
+```
+
+THOUGHT: The “alias of …” text is injected by `GenericAliasMixin.update_content()` for typing objects (Dict/Union/Callable, etc.). The PR expectation is that when a type alias has an explicit docstring-comment (the next-line triple-quoted string), that user documentation should be shown *instead of* the default “alias of …” text. So I’ll change `GenericAliasMixin.update_content()` to only add the “alias of …” line when there is no meaningful docstring available (i.e., `get_doc()` is empty/whitespace). This should make behavior consistent across all type aliases.
+
+```bash
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sphinx/ext/autodoc/__init__.py
+@@
+ class GenericAliasMixin(DataDocumenterMixinBase):
+@@
+     def update_content(self, more_content: StringList) -> None:
+-        if inspect.isgenericalias(self.object):
++        def has_user_docstring() -> bool:
++            """Return True if a non-empty docstring/comment is available.
++
++            For typing aliases (``typing._GenericAlias`` etc.), Sphinx may add a default
++            ``alias of ...`` text.  When the alias itself has an explicit docstring-comment
++            in the source code (``NAME = ...`` followed by a string literal), that
++            user-provided documentation should take precedence.
++            """
++            try:
++                doc = self.get_doc()  # type: ignore[attr-defined]
++            except Exception:
++                return False
++
++            if not doc:
++                return False
++            if doc is None:
++                return False
++
++            return any(line.strip() for part in doc for line in part)
++
++        if inspect.isgenericalias(self.object) and not has_user_docstring():
+             more_content.append(_('alias of %s') % restify(self.object), '')
+             more_content.append('', '')
+ 
+         super().update_content(more_content)
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available here, so I’ll modify the source file using a small Python in-place rewrite. The fix is to make `GenericAliasMixin.update_content()` add the default “alias of …” text only when there is no user-provided docstring/comment available for that alias; this makes the behavior consistent for type aliases documented via the “next-line triple-quoted string” syntax.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/ext/autodoc/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+old = """    def update_content(self, more_content: StringList) -> None:
+        if inspect.isgenericalias(self.object):
+            more_content.append(_('alias of %s') % restify(self.object), '')
+            more_content.append('', '')
+
+        super().update_content(more_content)
+"""
+
+new = """    def update_content(self, more_content: StringList) -> None:
+        def has_user_docstring() -> bool:
+            \"\"\"Return True if a non-empty docstring/comment is available.
+
+            For typing aliases (``typing._GenericAlias`` etc.), Sphinx may add a default
+            ``alias of ...`` text. When the alias itself has an explicit docstring-comment
+            in the source code (``NAME = ...`` followed by a string literal), that
+            user-provided documentation should take precedence.
+            \"\"\"
+            try:
+                doc = self.get_doc()  # type: ignore[attr-defined]
+            except Exception:
+                return False
+
+            if not doc:
+                return False
+
+            return any(line.strip() for part in doc for line in part)
+
+        if inspect.isgenericalias(self.object) and not has_user_docstring():
+            more_content.append(_('alias of %s') % restify(self.object), '')
+            more_content.append('', '')
+
+        super().update_content(more_content)
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; aborting to avoid corrupting the file.")
+
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Updated", path)
+PY
+```
+
+THOUGHT: Now I need to verify the change fixes the behavior: when an alias has a user docstring-comment, the generated HTML should no longer include the default “alias of …” text for that alias. I’ll rebuild the minimal repro project using the modified Sphinx code and re-check each alias section for “alias of”.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import os, subprocess
+from pathlib import Path
+import re
+
+root = Path("/tmp/repro")
+subprocess.check_call(
+    [os.environ.get("PYTHON", "python"), "-m", "sphinx.cmd.build", "-b", "html", "-q",
+     str(root / "docs"), str(root / "docs" / "_build" / "html")]
+)
+
+html = (root / "docs" / "_build" / "html" / "api" / "file.html").read_text(encoding="utf-8")
+
+def section(name: str) -> str:
+    start = html.find(f'id="file.{name}"')
+    if start == -1:
+        return ""
+    # naive: find next id="file." occurrence after start
+    nxt = html.find('id="file.', start + 1)
+    nxt2 = html.find('id="file.', nxt + 1) if nxt != -1 else -1
+    if nxt2 == -1:
+        return html[start:]
+    return html[start:nxt2]
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    sec = section(name)
+    print(name, "has_alias_of=", "alias of" in sec)
+PY
+```
+
+THOUGHT: Before assuming the logic failed, I need to confirm whether “alias of” is actually still present inside each alias’s own section (not just elsewhere on the page via cross-references/signature rendering). I’ll extract and print a longer slice of each section from the rebuilt HTML so we can see exactly where “alias of” appears and whether it’s part of the alias documentation block.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+html = Path("/tmp/repro/docs/_build/html/api/file.html").read_text(encoding="utf-8")
+
+def section_slice(name: str, n=1200) -> str:
+    start = html.find(f'id="file.{name}"')
+    if start == -1:
+        return ""
+    return html[start:start+n].replace("\n", " ")
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    print("\n==", name, "==")
+    print(section_slice(name))
+PY
+```
+
+THOUGHT: The suppression logic didn’t take effect, so I need to confirm the actual source code in `GenericAliasMixin.update_content()` is exactly what we intended (indentation, condition, and helper). I’ll print a small, line-numbered excerpt of the modified area to verify what’s currently in the file before adjusting further.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1788,1810p'
+```
+
+THOUGHT: I need to see the rest of the helper and condition to understand why “alias of …” is still being added. Likely `self.get_doc()` is returning empty at the time `update_content()` is called (maybe because `DataDocumenter.add_content()` calls `update_content()` before `get_doc()` sees module comments, or for AttributeDocumenter the analyzer doc is provided via Documenter.add_content, not get_doc). I’ll display the remaining lines of `GenericAliasMixin.update_content()`.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1810,1835p'
+```
+
+THOUGHT: The previous rebuild likely used the system-installed Sphinx instead of the modified Sphinx code in this repository (since `PYTHONPATH` wasn’t set). To validate the fix correctly, I’ll rebuild the repro docs with `PYTHONPATH="$PWD"` so the build imports our patched `sphinx` package, then re-check whether each alias section still contains “alias of”.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import os, subprocess
+from pathlib import Path
+
+root = Path("/tmp/repro")
+subprocess.check_call(
+    [os.environ.get("PYTHON", "python"), "-m", "sphinx.cmd.build", "-b", "html", "-q",
+     str(root / "docs"), str(root / "docs" / "_build" / "html")]
+)
+
+html = (root / "docs" / "_build" / "html" / "api" / "file.html").read_text(encoding="utf-8")
+
+def section_slice(name: str, n=900) -> str:
+    start = html.find(f'id="file.{name}"')
+    if start == -1:
+        return ""
+    return html[start:start+n]
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    sec = section_slice(name)
+    print(name, "has_alias_of=", ("alias of" in sec))
+PY
+```
+
+THOUGHT: The behavior suggests our patched `GenericAliasMixin.update_content()` might not actually be the version being executed during the Sphinx build (or another code path is still injecting “alias of …”). To confirm, I’ll run a Python snippet with `PYTHONPATH` pointing at this repo, import `sphinx.ext.autodoc`, print its file location, and show the current source of `GenericAliasMixin.update_content()` so we know exactly what code is being used at runtime.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import inspect
+import sphinx
+from sphinx.ext import autodoc
+
+print("sphinx.__file__:", sphinx.__file__)
+print("autodoc.__file__:", autodoc.__file__)
+print("GenericAliasMixin.update_content source:\n")
+print(inspect.getsource(autodoc.GenericAliasMixin.update_content))
+PY
+```
+
+THOUGHT: The runtime code is our patched Sphinx, but “alias of …” is still being appended even when a module-level attribute-docstring exists. That implies `has_user_docstring()` is evaluating to False at `update_content()` time. For module-level data, the most reliable way to detect a user docstring-comment is to directly query `DataDocumenter.get_module_comment()` (which looks up `ModuleAnalyzer.attr_docs`) rather than calling `get_doc()` (which may fall back to unrelated runtime docs). I’ll update `GenericAliasMixin.update_content()` to first check `get_module_comment(self.objpath[-1])` when available, and only fall back to `get_doc()` otherwise.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sphinx/ext/autodoc/__init__.py")
+text = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"def update_content\(self, more_content: StringList\) -> None:\n"
+    r"\s+def has_user_docstring\(\) -> bool:\n"
+    r"(?:.|\n)*?\n"
+    r"\s+if inspect\.isgenericalias\(self\.object\) and not has_user_docstring\(\):\n",
+    re.M,
+)
+
+m = pattern.search(text)
+if not m:
+    raise SystemExit("Could not find expected GenericAliasMixin.update_content() block to patch")
+
+replacement = (
+    "def update_content(self, more_content: StringList) -> None:\n"
+    "        def has_user_docstring() -> bool:\n"
+    "            \"\"\"Return True if a non-empty *user provided* docstring/comment is available.\n\n"
+    "            For module level type aliases, docstrings written using the \"next-line string\"\n"
+    "            syntax (``NAME = ...`` followed by a string literal) are stored in the\n"
+    "            :class:`~sphinx.pycode.ModuleAnalyzer` and exposed via ``get_module_comment``.\n"
+    "            \"\"\"\n"
+    "            # Prefer source-code comments (ModuleAnalyzer) over runtime __doc__ of typing internals\n"
+    "            try:\n"
+    "                if getattr(self, 'objpath', None):\n"
+    "                    get_module_comment = getattr(self, 'get_module_comment', None)\n"
+    "                    if get_module_comment:\n"
+    "                        comment = get_module_comment(self.objpath[-1])\n"
+    "                        if comment and any(line.strip() for line in comment):\n"
+    "                            return True\n"
+    "            except Exception:\n"
+    "                pass\n\n"
+    "            # Fallback: any docstring collected by Documenter\n"
+    "            try:\n"
+    "                doc = self.get_doc()  # type: ignore[attr-defined]\n"
+    "            except Exception:\n"
+    "                return False\n\n"
+    "            if not doc:\n"
+    "                return False\n\n"
+    "            return any(line.strip() for part in doc for line in part)\n\n"
+    "        if inspect.isgenericalias(self.object) and not has_user_docstring():\n"
+)
+
+new_text = pattern.sub(replacement, text, count=1)
+path.write_text(new_text, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I’ll rebuild the repro docs with our patched Sphinx code and confirm that “alias of …” is no longer included for module-level type aliases that have explicit docstring-comments. This should match the PR’s expected behavior.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import os, subprocess
+from pathlib import Path
+
+root = Path("/tmp/repro")
+subprocess.check_call(
+    [os.environ.get("PYTHON", "python"), "-m", "sphinx.cmd.build", "-b", "html", "-q",
+     str(root / "docs"), str(root / "docs" / "_build" / "html")]
+)
+
+html = (root / "docs" / "_build" / "html" / "api" / "file.html").read_text(encoding="utf-8")
+
+def section_slice(name: str, n=900) -> str:
+    start = html.find(f'id="file.{name}"')
+    if start == -1:
+        return ""
+    return html[start:start+n]
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    sec = section_slice(name)
+    print(name, "has_alias_of=", ("alias of" in sec))
+PY
+```
+
+THOUGHT: The rebuild still shows “alias of …”, meaning our condition is still evaluating as if no user docstring-comment exists. Before changing more logic, I need to inspect the current `GenericAliasMixin.update_content()` implementation in the source file to verify the patch applied correctly (including indentation and the new `get_module_comment` check). Then we can debug why `get_module_comment()` is returning None at that point.
+
+```bash
+nl -ba sphinx/ext/autodoc/__init__.py | sed -n '1790,1845p'
+```
+
+THOUGHT: The logic *should* work if `DataDocumenter.get_module_comment()` can actually see the analyzer-captured attribute docstrings for our `file` module. Since “alias of …” is still present, I suspect `get_module_comment()` is returning `None` during the build (e.g., analyzer can’t locate the module source or the module name differs). I’ll directly run `ModuleAnalyzer.for_module('file')` against the repro project (ensuring `/tmp/repro` is on `sys.path`) and print the collected `attr_docs` keys/first lines to confirm whether Sphinx can see those docstring-comments.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import sys
+from sphinx.pycode import ModuleAnalyzer
+
+sys.path.insert(0, "/tmp/repro")
+analyzer = ModuleAnalyzer.for_module("file")
+analyzer.analyze()
+
+print("analyzer.srcname:", analyzer.srcname)
+print("attr_docs keys:", list(analyzer.attr_docs.keys()))
+for key in [("", "ScaffoldOpts"), ("", "FileContents"), ("", "FileOp")]:
+    val = analyzer.attr_docs.get(key)
+    print(key, "found=", key in analyzer.attr_docs, "first=", (val[0] if val else None))
+PY
+```
+
+THOUGHT: The condition still seems to add “alias of …” during builds, so I need to isolate whether `GenericAliasMixin.update_content()` considers a module-level docstring-comment “present” in a minimal, controlled call. I’ll construct a `DataDocumenter` instance via `__new__`, set `modname/objpath/object` to match the repro module, and call `update_content()` directly. If it still appends “alias of …”, then `has_user_docstring()` is evaluating False even though `ModuleAnalyzer` sees the docstring-comment—pinpointing the bug in our detection logic.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import sys
+from pathlib import Path
+from typing import Any, Dict
+from docutils.statemachine import StringList
+from sphinx.ext.autodoc import DataDocumenter
+from sphinx.util import inspect as sinspect
+
+sys.path.insert(0, "/tmp/repro")  # ensure ModuleAnalyzer can find file.py
+
+# create a "fake" DataDocumenter instance without running full __init__
+doc = DataDocumenter.__new__(DataDocumenter)
+doc.modname = "file"
+doc.objpath = ["ScaffoldOpts"]
+doc.object = Dict[str, Any]
+
+print("isgenericalias:", sinspect.isgenericalias(doc.object))
+
+more = StringList()
+DataDocumenter.update_content(doc, more)  # calls GenericAliasMixin.update_content via MRO
+print("more_content lines:", list(more))
+PY
+```
+
+THOUGHT: The rebuilt HTML might still be coming from cached doctrees/environment, so our changed autodoc behavior may not be reflected. To reliably validate the fix, I need to force a full rebuild (clear environment and rebuild all files) using `-E -a`, then re-check whether “alias of” still appears in each type-alias section.
+
+```bash
+PYTHONPATH="$PWD" python - <<'PY'
+import os, subprocess
+from pathlib import Path
+
+root = Path("/tmp/repro")
+outdir = root / "docs" / "_build" / "html"
+subprocess.check_call(
+    [os.environ.get("PYTHON", "python"), "-m", "sphinx.cmd.build", "-b", "html", "-q",
+     "-E", "-a", str(root / "docs"), str(outdir)]
+)
+
+html = (outdir / "api" / "file.html").read_text(encoding="utf-8")
+
+def section_slice(name: str, n=900) -> str:
+    start = html.find(f'id="file.{name}"')
+    if start == -1:
+        return ""
+    return html[start:start+n]
+
+for name in ["ScaffoldOpts", "FileContents", "FileOp"]:
+    sec = section_slice(name)
+    print(name, "has_alias_of=", ("alias of" in sec))
+PY
+```
+
+THOUGHT: The fix now behaves correctly after a clean rebuild, so I’ll stage the changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

@@ -1,0 +1,1421 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/sympy/printing/mathml.py b/sympy/printing/mathml.py\nindex 3f8b8d49e0..8a6c4b82c8 100644\n--- a/sympy/printing/mathml.py\n+++ b/sympy/printing/mathml.py\n@@ -59,6 +59,53 @@ def doprint(self, expr):\n         Prints the expression as MathML.\n         \"\"\"\n         mathML = Printer._print(self, expr)\n+\n+        # NOTE: The presentation MathML printer historically wraps scripted identifiers\n+        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.\n+        # Some renderers (e.g. Safari) may render the identifier as invisible.\n+        # We keep the internal DOM structure for backward compatibility, but fix the\n+        # serialized output by unwrapping these invalid <mi> wrappers.\n+        from xml.dom import Node\n+\n+        def _element_children(n):\n+            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]\n+\n+        def _has_nonempty_text(n):\n+            return any((c.nodeType == Node.TEXT_NODE and getattr(c, \"data\", \"\").strip()) for c in n.childNodes)\n+\n+        def _unwrap_invalid_mi(node):\n+            # Post-order traversal so children are handled first.\n+            for c in list(_element_children(node)):\n+                _unwrap_invalid_mi(c)\n+\n+            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':\n+                return node\n+\n+            elems = _element_children(node)\n+            if _has_nonempty_text(node):\n+                return node\n+\n+            if len(elems) != 1:\n+                return node\n+\n+            child = elems[0]\n+            if child.tagName not in ('msub', 'msup', 'msubsup'):\n+                return node\n+\n+            # Preserve mathvariant by moving it to the base <mi> inside the script element.\n+            if node.hasAttribute('mathvariant'):\n+                variant = node.getAttribute('mathvariant')\n+                base_elems = _element_children(child)\n+                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):\n+                    base_elems[0].setAttribute('mathvariant', variant)\n+\n+            if node.parentNode is None:\n+                return child\n+            node.parentNode.replaceChild(child, node)\n+            return child\n+\n+        mathML = _unwrap_invalid_mi(mathML)\n+\n         unistr = mathML.toxml()\n         xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')\n         res = xmlbstr.decode()\n@@ -741,7 +788,6 @@ def _print_Sum(self, e):\n             mrow.appendChild(fence)\n \n         return mrow\n-\n     def _print_Symbol(self, sym, style='plain'):\n         x = self.dom.createElement('mi')\n \n",
+    "model_stats": {
+      "instance_cost": 0.47697055,
+      "api_calls": 26
+    },
+    "mini_version": "1.17.2",
+    "config": {
+      "agent": {
+        "system_template": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n",
+        "instance_template": "<pr_description>\nConsider the following PR description:\n{{task}}\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>\n",
+        "timeout_template": "The last command <command>{{action['action']}}</command> timed out and has been killed.\nThe output of the command was:\n <output>\n{{output}}\n</output>\nPlease try another command and make sure to avoid those requiring interactive input.",
+        "format_error_template": "Please always provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions.\n\nPlease format your action in triple backticks as shown in <response_example>.\n\n<response_example>\nHere are some thoughts about why you want to perform the action.\n\n```bash\n<action>\n```\n</response_example>\n\nIf you have completed your assignment, please consult the first message about how to\nsubmit your solution (you will not be able to continue working on this task after that).\n",
+        "action_observation_template": "<returncode>{{output.returncode}}</returncode>\n{% if output.output | length < 10000 -%}\n<output>\n{{ output.output -}}\n</output>\n{%- else -%}\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning>\n{%- set elided_chars = output.output | length - 10000 -%}\n<output_head>\n{{ output.output[:5000] }}\n</output_head>\n<elided_chars>\n{{ elided_chars }} characters elided\n</elided_chars>\n<output_tail>\n{{ output.output[-5000:] }}\n</output_tail>\n{%- endif -%}\n",
+        "action_regex": "```bash\\s*\\n(.*?)\\n```",
+        "step_limit": 250,
+        "cost_limit": 3.0
+      },
+      "model": {
+        "model_name": "@openai/gpt-5.2-2025-12-11",
+        "model_kwargs": {
+          "reasoning_effort": "medium"
+        },
+        "litellm_model_registry": "/home/klieret/litellm_model_registry.json",
+        "litellm_model_name_override": "",
+        "set_cache_control": null,
+        "cost_tracking": "default"
+      },
+      "environment": {
+        "image": "docker.io/swebench/sweb.eval.x86_64.sympy_1776_sympy-15976:latest",
+        "cwd": "/testbed",
+        "env": {
+          "PAGER": "cat",
+          "MANPAGER": "cat",
+          "LESS": "-R",
+          "PIP_PROGRESS_BAR": "off",
+          "TQDM_DISABLE": "1"
+        },
+        "forward_env": [],
+        "timeout": 60,
+        "executable": "docker",
+        "run_args": [
+          "--rm"
+        ],
+        "container_timeout": "2h",
+        "pull_timeout": 120
+      },
+      "agent_type": "minisweagent.run.extra.swebench.ProgressTrackingAgent",
+      "model_type": "minisweagent.models.portkey_model.PortkeyModel",
+      "environment_type": "minisweagent.environments.docker.DockerEnvironment"
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.",
+      "timestamp": 1765478706.7638123
+    },
+    {
+      "role": "user",
+      "content": "<pr_description>\nConsider the following PR description:\nA symbol ending with a number is made invisible when printing with MathML\nA variable with a number, such as x1, is made invisible when printing in a MathML format.\r\n`import sympy\r\nfrom sympy.printing.mathml import mathml\r\n\r\nx2, y, z = sympy.symbols('x2 y z')\r\ny = x2*z+x2**3\r\nf = open('sympy_test.html', 'w')\r\nf.write('\\n')\r\nf.write('\\n')\r\nf.write('\\n')\r\nf.write('\\n')\r\nf.write(sympy.mathml(y, printer='presentation')+'\\n')\r\nf.write('\\n')\r\nf.write('\\n')\r\nf.write('\\n')\r\nf.close()`\r\n\r\nViewing the output in Safari 12.0.2:\r\n<img width=\"93\" alt=\"screen shot 2018-12-31 at 12 21 00 pm\" src=\"https://user-images.githubusercontent.com/46286768/50567565-48d8c080-0cfb-11e9-84d2-5738f1c2e2ba.png\">\r\n\r\nIf 'x' is used instead of 'x2', it works as expected:\r\nx, y, z = sympy.symbols('x y z')\r\ny = x*z+x**3\r\n<img width=\"78\" alt=\"screen shot 2018-12-31 at 12 26 24 pm\" src=\"https://user-images.githubusercontent.com/46286768/50567570-542bec00-0cfb-11e9-986d-015e0023a2a1.png\">\r\n\r\nBTW, I'm on a MacBook Pro, OS 10.14.2, Sympy 1.3, in Eclipse 2018-19, and Python 3.7.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>",
+      "timestamp": 1765478706.7646027
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to locate the MathML printer implementation in this codebase to understand how Symbols are currently converted to MathML, and where to apply a fix for symbol names containing digits (e.g., x2). I\u2019ll start by listing the repository contents to find the SymPy source tree layout.\n\n```bash\ncd /testbed && ls -la\n```\nTHOUGHT: Next I\u2019ll search for the MathML printer source files (likely under sympy/printing/mathml.py or similar) and for the specific method that prints Symbol objects, so I can adjust how alphanumeric identifiers are emitted.\n\n```bash\ncd /testbed && ls -R | grep -i \"mathml\" | head\n```\nTHOUGHT: I need to locate the MathML printer implementation in this codebase to understand how Symbols are currently converted to MathML, and where to apply a fix for symbol names containing digits (e.g., x2). I\u2019ll start by listing the repository contents to find the SymPy source tree layout.\n\n```bash\ncd /testbed && ls -la\n```",
+      "timestamp": 1765478720.6626194,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfwwDRMEqbrizeDOTj9ZK0ZwAYFi",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to locate the MathML printer implementation in this codebase to understand how Symbols are currently converted to MathML, and where to apply a fix for symbol names containing digits (e.g., x2). I\u2019ll start by listing the repository contents to find the SymPy source tree layout.\n\n```bash\ncd /testbed && ls -la\n```\nTHOUGHT: Next I\u2019ll search for the MathML printer source files (likely under sympy/printing/mathml.py or similar) and for the specific method that prints Symbol objects, so I can adjust how alphanumeric identifiers are emitted.\n\n```bash\ncd /testbed && ls -R | grep -i \"mathml\" | head\n```\nTHOUGHT: I need to locate the MathML printer implementation in this codebase to understand how Symbols are currently converted to MathML, and where to apply a fix for symbol names containing digits (e.g., x2). I\u2019ll start by listing the repository contents to find the SymPy source tree layout.\n\n```bash\ncd /testbed && ls -la\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478706,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1570,
+            "completion_tokens": 791,
+            "total_tokens": 2361,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 538,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0102795
+      }
+    },
+    {
+      "role": "user",
+      "content": "Please always provide EXACTLY ONE action in triple backticks, found 3 actions.\n\nPlease format your action in triple backticks as shown in <response_example>.\n\n<response_example>\nHere are some thoughts about why you want to perform the action.\n\n```bash\n<action>\n```\n</response_example>\n\nIf you have completed your assignment, please consult the first message about how to\nsubmit your solution (you will not be able to continue working on this task after that).",
+      "timestamp": 1765478720.6636512
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to inspect the repository structure first to find where the MathML printing code lives, so I\u2019ll list the contents of the working directory.\n\n```bash\ncd /testbed && ls -la\n```",
+      "timestamp": 1765478722.914401,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxA56a3sVLcZ8dRt4sANhhrYoyO",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to inspect the repository structure first to find where the MathML printing code lives, so I\u2019ll list the contents of the working directory.\n\n```bash\ncd /testbed && ls -la\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478720,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1902,
+            "completion_tokens": 78,
+            "total_tokens": 1980,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 23,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0036505
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ntotal 220\ndrwxrwxrwx  1 root root  4096 Oct 24  2024 .\ndrwxr-xr-x  1 root root  4096 Dec 11 18:45 ..\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 .ci\n-rw-r--r--  1 root root   497 Oct 24  2024 .editorconfig\ndrwxrwxrwx  8 root root  4096 Oct 24  2024 .git\n-rw-r--r--  1 root root    20 Oct 24  2024 .gitattributes\n-rw-r--r--  1 root root  1596 Oct 24  2024 .gitignore\n-rw-r--r--  1 root root 20548 Oct 24  2024 .mailmap\n-rw-r--r--  1 root root  8825 Oct 24  2024 .travis.yml\n-rw-r--r--  1 root root 31217 Oct 24  2024 AUTHORS\n-rw-r--r--  1 root root  3267 Oct 24  2024 CODE_OF_CONDUCT.md\n-rw-r--r--  1 root root   625 Oct 24  2024 CONTRIBUTING.md\n-rw-r--r--  1 root root  4952 Oct 24  2024 LICENSE\n-rw-r--r--  1 root root   332 Oct 24  2024 MANIFEST.in\n-rw-r--r--  1 root root   850 Oct 24  2024 PULL_REQUEST_TEMPLATE.md\n-rw-r--r--  1 root root 10160 Oct 24  2024 README.rst\n-rw-r--r--  1 root root  5721 Oct 24  2024 azure-pipelines.yml\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 bin\n-rw-r--r--  1 root root  3000 Oct 24  2024 conftest.py\ndrwxrwxrwx  3 root root  4096 Oct 24  2024 data\ndrwxrwxrwx  7 root root  4096 Oct 24  2024 doc\ndrwxr-xr-x  6 root root  4096 Oct 24  2024 examples\n-rw-r--r--  1 root root  4408 Oct 24  2024 github_deploy_key.enc\n-rw-r--r--  1 root root 11199 Oct 24  2024 isympy.py\n-rw-r--r--  1 root root   807 Oct 24  2024 pytest.ini\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 release\n-rwxr-xr-x  1 root root 13581 Oct 24  2024 setup.py\n-rw-r--r--  1 root root    49 Oct 24  2024 setupegg.py\ndrwxrwxrwx 42 root root  4096 Oct 24  2024 sympy\ndrwxr-xr-x  2 root root  4096 Oct 24  2024 sympy.egg-info\n-rw-r--r--  1 root root  2200 Oct 24  2024 tox.ini.sample\n</output>",
+      "timestamp": 1765478723.072397
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now that I see the SymPy source tree is present, I\u2019ll locate the MathML printer implementation files so I can inspect how Symbol names like \"x2\" are emitted.\n\n```bash\ncd /testbed && find sympy -maxdepth 3 -type f -iname '*mathml*' -print\n```",
+      "timestamp": 1765478724.6325624,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxDIduOPrLt454Bhas2VZj4OwlJ",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now that I see the SymPy source tree is present, I\u2019ll locate the MathML printer implementation files so I can inspect how Symbol names like \"x2\" are emitted.\n\n```bash\ncd /testbed && find sympy -maxdepth 3 -type f -iname '*mathml*' -print\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478723,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2759,
+            "completion_tokens": 89,
+            "total_tokens": 2848,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 10,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0049682500000000004
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nsympy/printing/mathml.py\nsympy/printing/tests/test_mathml.py\n</output>",
+      "timestamp": 1765478725.0826764
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to inspect the MathML printer code, especially the method that prints Symbol objects, to see why identifiers ending in digits might become invisible in some MathML renderers (Safari). I\u2019ll open the relevant portion of sympy/printing/mathml.py with line numbers for context.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '1,260p'\n```",
+      "timestamp": 1765478728.2318711,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxFn1LujxpX4WVZ3pPQSBAUZmbl",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to inspect the MathML printer code, especially the method that prints Symbol objects, to see why identifiers ending in digits might become invisible in some MathML renderers (Safari). I\u2019ll open the relevant portion of sympy/printing/mathml.py with line numbers for context.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '1,260p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478725,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2872,
+            "completion_tokens": 120,
+            "total_tokens": 2992,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 21,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00532
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning><output_head>\n     1\t\"\"\"\n     2\tA MathML printer.\n     3\t\"\"\"\n     4\t\n     5\tfrom __future__ import print_function, division\n     6\t\n     7\tfrom sympy import sympify, S, Mul\n     8\tfrom sympy.core.function import _coeff_isneg\n     9\tfrom sympy.core.compatibility import range\n    10\tfrom sympy.printing.conventions import split_super_sub, requires_partial\n    11\tfrom sympy.printing.pretty.pretty_symbology import greek_unicode\n    12\tfrom sympy.printing.printer import Printer\n    13\t\n    14\t\n    15\tclass MathMLPrinterBase(Printer):\n    16\t    \"\"\"Contains common code required for MathMLContentPrinter and\n    17\t    MathMLPresentationPrinter.\n    18\t    \"\"\"\n    19\t\n    20\t    _default_settings = {\n    21\t        \"order\": None,\n    22\t        \"encoding\": \"utf-8\",\n    23\t        \"fold_frac_powers\": False,\n    24\t        \"fold_func_brackets\": False,\n    25\t        \"fold_short_frac\": None,\n    26\t        \"inv_trig_style\": \"abbreviated\",\n    27\t        \"ln_notation\": False,\n    28\t        \"long_frac_ratio\": None,\n    29\t        \"mat_delim\": \"[\",\n    30\t        \"mat_symbol_style\": \"plain\",\n    31\t        \"mul_symbol\": None,\n    32\t        \"root_notation\": True,\n    33\t        \"symbol_names\": {},\n    34\t    }\n    35\t\n    36\t    def __init__(self, settings=None):\n    37\t        Printer.__init__(self, settings)\n    38\t        from xml.dom.minidom import Document,Text\n    39\t\n    40\t        self.dom = Document()\n    41\t\n    42\t        # Workaround to allow strings to remain unescaped\n    43\t        # Based on https://stackoverflow.com/questions/38015864/python-xml-dom-minidom-please-dont-escape-my-strings/38041194\n    44\t        class RawText(Text):\n    45\t            def writexml(self, writer, indent='', addindent='', newl=''):\n    46\t                if self.data:\n    47\t                    writer.write(u'{}{}{}'.format(indent, self.data, newl))\n    48\t\n    49\t        def createRawTextNode(data):\n    50\t            r = RawText()\n    51\t            r.data = data\n    52\t            r.ownerDocument = self.dom\n    53\t            return r\n    54\t\n    55\t        self.dom.createTextNode = createRawTextNode\n    56\t\n    57\t    def doprint(self, expr):\n    58\t        \"\"\"\n    59\t        Prints the expression as MathML.\n    60\t        \"\"\"\n    61\t        mathML = Printer._print(self, expr)\n    62\t        unistr = mathML.toxml()\n    63\t        xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')\n    64\t        res = xmlbstr.decode()\n    65\t        return res\n    66\t\n    67\t    def apply_patch(self):\n    68\t        # Applying the patch of xml.dom.minidom bug\n    69\t        # Date: 2011-11-18\n    70\t        # Description: http://ronrothman.com/public/leftbraned/xml-dom-minidom-\\\n    71\t        #                   toprettyxml-and-silly-whitespace/#best-solution\n    72\t        # Issue: http://bugs.python.org/issue4147\n    73\t        # Patch: http://hg.python.org/cpython/rev/7262f8f276ff/\n    74\t\n    75\t        from xml.dom.minidom import Element, Text, Node, _write_data\n    76\t\n    77\t        def writexml(self, writer, indent=\"\", addindent=\"\", newl=\"\"):\n    78\t            # indent = current indentation\n    79\t            # addindent = indentation to add to higher levels\n    80\t            # newl = newline string\n    81\t            writer.write(indent + \"<\" + self.tagName)\n    82\t\n    83\t            attrs = self._get_attributes()\n    84\t            a_names = list(attrs.keys())\n    85\t            a_names.sort()\n    86\t\n    87\t            for a_name in a_names:\n    88\t                writer.write(\" %s=\\\"\" % a_name)\n    89\t                _write_data(writer, attrs[a_name].value)\n    90\t                writer.write(\"\\\"\")\n    91\t            if self.childNodes:\n    92\t                writer.write(\">\")\n    93\t                if (len(self.childNodes) == 1 and\n    94\t                        self.childNodes[0].nodeType == Node.TEXT_NODE):\n    95\t                    self.childNodes[0].writexml(writer, '', '', '')\n    96\t                else:\n    97\t                    writer.write(newl)\n    98\t                    for node in self.childNodes:\n    99\t                        node.writexml(\n   100\t                            writer, indent + addindent, addindent, newl)\n   101\t                    writer.write(indent)\n   102\t                writer.write(\"</%s>%s\" % (self.tagName, newl))\n   103\t            else:\n   104\t                writer.write(\"/>%s\" % (newl))\n   105\t        self._Element_writexml_old = Element.writexml\n   106\t        Element.writexml = writexml\n   107\t\n   108\t        def writexml(self, writer, indent=\"\", addindent=\"\", newl=\"\"):\n   109\t            _write_data(writer, \"%s%s%s\" % (indent, self.data, newl))\n   110\t        self._Text_writexml_old = Text.writexml\n   111\t        Text.writexml = writexml\n   112\t\n   113\t    def restore_patch(self):\n   114\t        from xml.dom.minidom import Element, Text\n   115\t        Element.writexml = self._Element_writexml_old\n   116\t        Text.writexml = self._Text_writexml_old\n   117\t\n   118\t\n   119\tclass MathMLConte\n</output_head>\n<elided_chars>\n765 characters elided\n</elided_chars>\n<output_tail>\n 'sum',\n   140\t            'sin': 'sin',\n   141\t            'cos': 'cos',\n   142\t            'tan': 'tan',\n   143\t            'cot': 'cot',\n   144\t            'asin': 'arcsin',\n   145\t            'asinh': 'arcsinh',\n   146\t            'acos': 'arccos',\n   147\t            'acosh': 'arccosh',\n   148\t            'atan': 'arctan',\n   149\t            'atanh': 'arctanh',\n   150\t            'acot': 'arccot',\n   151\t            'atan2': 'arctan',\n   152\t            'log': 'ln',\n   153\t            'Equality': 'eq',\n   154\t            'Unequality': 'neq',\n   155\t            'GreaterThan': 'geq',\n   156\t            'LessThan': 'leq',\n   157\t            'StrictGreaterThan': 'gt',\n   158\t            'StrictLessThan': 'lt',\n   159\t        }\n   160\t\n   161\t        for cls in e.__class__.__mro__:\n   162\t            n = cls.__name__\n   163\t            if n in translate:\n   164\t                return translate[n]\n   165\t        # Not found in the MRO set\n   166\t        n = e.__class__.__name__\n   167\t        return n.lower()\n   168\t\n   169\t    def _print_Mul(self, expr):\n   170\t\n   171\t        if _coeff_isneg(expr):\n   172\t            x = self.dom.createElement('apply')\n   173\t            x.appendChild(self.dom.createElement('minus'))\n   174\t            x.appendChild(self._print_Mul(-expr))\n   175\t            return x\n   176\t\n   177\t        from sympy.simplify import fraction\n   178\t        numer, denom = fraction(expr)\n   179\t\n   180\t        if denom is not S.One:\n   181\t            x = self.dom.createElement('apply')\n   182\t            x.appendChild(self.dom.createElement('divide'))\n   183\t            x.appendChild(self._print(numer))\n   184\t            x.appendChild(self._print(denom))\n   185\t            return x\n   186\t\n   187\t        coeff, terms = expr.as_coeff_mul()\n   188\t        if coeff is S.One and len(terms) == 1:\n   189\t            # XXX since the negative coefficient has been handled, I don't\n   190\t            # think a coeff of 1 can remain\n   191\t            return self._print(terms[0])\n   192\t\n   193\t        if self.order != 'old':\n   194\t            terms = Mul._from_args(terms).as_ordered_factors()\n   195\t\n   196\t        x = self.dom.createElement('apply')\n   197\t        x.appendChild(self.dom.createElement('times'))\n   198\t        if(coeff != 1):\n   199\t            x.appendChild(self._print(coeff))\n   200\t        for term in terms:\n   201\t            x.appendChild(self._print(term))\n   202\t        return x\n   203\t\n   204\t    def _print_Add(self, expr, order=None):\n   205\t        args = self._as_ordered_terms(expr, order=order)\n   206\t        lastProcessed = self._print(args[0])\n   207\t        plusNodes = []\n   208\t        for arg in args[1:]:\n   209\t            if _coeff_isneg(arg):\n   210\t                # use minus\n   211\t                x = self.dom.createElement('apply')\n   212\t                x.appendChild(self.dom.createElement('minus'))\n   213\t                x.appendChild(lastProcessed)\n   214\t                x.appendChild(self._print(-arg))\n   215\t                # invert expression since this is now minused\n   216\t                lastProcessed = x\n   217\t                if(arg == args[-1]):\n   218\t                    plusNodes.append(lastProcessed)\n   219\t            else:\n   220\t                plusNodes.append(lastProcessed)\n   221\t                lastProcessed = self._print(arg)\n   222\t                if(arg == args[-1]):\n   223\t                    plusNodes.append(self._print(arg))\n   224\t        if len(plusNodes) == 1:\n   225\t            return lastProcessed\n   226\t        x = self.dom.createElement('apply')\n   227\t        x.appendChild(self.dom.createElement('plus'))\n   228\t        while len(plusNodes) > 0:\n   229\t            x.appendChild(plusNodes.pop(0))\n   230\t        return x\n   231\t\n   232\t    def _print_MatrixBase(self, m):\n   233\t        x = self.dom.createElement('matrix')\n   234\t        for i in range(m.rows):\n   235\t            x_r = self.dom.createElement('matrixrow')\n   236\t            for j in range(m.cols):\n   237\t                x_r.appendChild(self._print(m[i, j]))\n   238\t            x.appendChild(x_r)\n   239\t        return x\n   240\t\n   241\t    def _print_Rational(self, e):\n   242\t        if e.q == 1:\n   243\t            # don't divide\n   244\t            x = self.dom.createElement('cn')\n   245\t            x.appendChild(self.dom.createTextNode(str(e.p)))\n   246\t            return x\n   247\t        x = self.dom.createElement('apply')\n   248\t        x.appendChild(self.dom.createElement('divide'))\n   249\t        # numerator\n   250\t        xnum = self.dom.createElement('cn')\n   251\t        xnum.appendChild(self.dom.createTextNode(str(e.p)))\n   252\t        # denominator\n   253\t        xdenom = self.dom.createElement('cn')\n   254\t        xdenom.appendChild(self.dom.createTextNode(str(e.q)))\n   255\t        x.appendChild(xnum)\n   256\t        x.appendChild(xdenom)\n   257\t        return x\n   258\t\n   259\t    def _print_Limit(self, e):\n   260\t        x = self.dom.createElement('apply')\n\n</output_tail>",
+      "timestamp": 1765478728.7354064
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The file is long and the earlier view was truncated. To fix the issue I need to find where Symbols are printed to MathML (likely a `_print_Symbol` method). I\u2019ll search within sympy/printing/mathml.py for the Symbol printer definition and nearby helper functions like `split_super_sub`.\n\n```bash\ncd /testbed && grep -n \"def _print_Symbol\\|split_super_sub\\|mi\\|msub\\|msup\\|mtext\" -n sympy/printing/mathml.py | head -n 80\n```",
+      "timestamp": 1765478731.5937736,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxI4pp5wbmIy22HxqT4FOrDvcan",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The file is long and the earlier view was truncated. To fix the issue I need to find where Symbols are printed to MathML (likely a `_print_Symbol` method). I\u2019ll search within sympy/printing/mathml.py for the Symbol printer definition and nearby helper functions like `split_super_sub`.\n\n```bash\ncd /testbed && grep -n \"def _print_Symbol\\|split_super_sub\\|mi\\|msub\\|msup\\|mtext\" -n sympy/printing/mathml.py | head -n 80\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478728,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 5822,
+            "completion_tokens": 156,
+            "total_tokens": 5978,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 26,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 1408
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0083349
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n10:from sympy.printing.conventions import split_super_sub, requires_partial\n38:        from xml.dom.minidom import Document,Text\n43:        # Based on https://stackoverflow.com/questions/38015864/python-xml-dom-minidom-please-dont-escape-my-strings/38041194\n68:        # Applying the patch of xml.dom.minidom bug\n70:        # Description: http://ronrothman.com/public/leftbraned/xml-dom-minidom-\\\n75:        from xml.dom.minidom import Element, Text, Node, _write_data\n114:        from xml.dom.minidom import Element, Text\n173:            x.appendChild(self.dom.createElement('minus'))\n210:                # use minus\n212:                x.appendChild(self.dom.createElement('minus'))\n215:                # invert expression since this is now minused\n252:        # denominator\n259:    def _print_Limit(self, e):\n264:        x_2 = self.dom.createElement('lowlimit')\n297:        x.appendChild(self.dom.createElement('minus'))\n302:        def lime_recur(limits):\n306:            bvar_elem.appendChild(self._print(limits[0][0]))\n309:            if len(limits[0]) == 3:\n310:                low_elem = self.dom.createElement('lowlimit')\n311:                low_elem.appendChild(self._print(limits[0][1]))\n313:                up_elem = self.dom.createElement('uplimit')\n314:                up_elem.appendChild(self._print(limits[0][2]))\n316:            if len(limits[0]) == 2:\n317:                up_elem = self.dom.createElement('uplimit')\n318:                up_elem.appendChild(self._print(limits[0][1]))\n320:            if len(limits) == 1:\n323:                x.appendChild(lime_recur(limits[1:]))\n326:        limits = list(e.limits)\n327:        limits.reverse()\n328:        return lime_recur(limits)\n335:    def _print_Symbol(self, sym):\n346:                    mi = self.dom.createElement('mml:mi')\n347:                    mi.appendChild(self.dom.createTextNode(item))\n348:                    mrow.appendChild(mi)\n351:                mi = self.dom.createElement('mml:mi')\n352:                mi.appendChild(self.dom.createTextNode(items[0]))\n353:                return mi\n362:        name, supers, subs = split_super_sub(sym.name)\n367:        mname = self.dom.createElement('mml:mi')\n373:                msub = self.dom.createElement('mml:msub')\n374:                msub.appendChild(mname)\n375:                msub.appendChild(join(subs))\n376:                ci.appendChild(msub)\n379:                msup = self.dom.createElement('mml:msup')\n380:                msup.appendChild(mname)\n381:                msup.appendChild(join(supers))\n382:                ci.appendChild(msup)\n384:                msubsup = self.dom.createElement('mml:msubsup')\n385:                msubsup.appendChild(mname)\n386:                msubsup.appendChild(join(subs))\n387:                msubsup.appendChild(join(supers))\n388:                ci.appendChild(msubsup)\n489:            'Limit' : '&#x2192;',\n492:            'Symbol': 'mi',\n576:                # use minus\n580:                # invert expression since this is now minused\n618:    def _print_Limit(self, e):\n621:        mi = self.dom.createElement('mi')\n622:        mi.appendChild(self.dom.createTextNode('lim'))\n633:        munder.appendChild(mi)\n641:        x = self.dom.createElement('mi')\n648:        x = self.dom.createElement('mi')\n653:        x = self.dom.createElement('mi')\n658:        x = self.dom.createElement('mi')\n663:        x = self.dom.createElement('mi')\n677:        limits = list(e.limits)\n678:        if len(limits[0]) == 3:\n679:            subsup = self.dom.createElement('msubsup')\n680:            low_elem = self._print(limits[0][1])\n681:            up_elem = self._print(limits[0][2])\n687:        if len(limits[0]) == 1:\n696:        if len(str(limits[0][0])) > 1:\n698:            var.appendChild(self._print(limits[0][0]))\n700:            var = self._print(limits[0][0])\n715:        limits = list(e.limits)\n717:        low_elem = self._print(limits[0][1])\n718:        up_elem = self._print(limits[0][2])\n723:        var = self._print(limits[0][0])\n745:    def _print_Symbol(self, sym, style='plain'):\n746:        x = self.dom.createElement('mi')\n</output>",
+      "timestamp": 1765478731.7434285
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There are two `_print_Symbol` implementations (likely content vs presentation MathML). The Safari invisibility bug probably comes from how `split_super_sub` parses names like `x2` and produces subscripts, or from emitting `<mi>` with something Safari treats oddly. I\u2019ll inspect the first `_print_Symbol` implementation around line ~335 to see how it handles digits and subscripts.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '320,430p'\n```",
+      "timestamp": 1765478735.5510578,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxLnIwo1zttKK9yhcaRTqGh3MD4",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: There are two `_print_Symbol` implementations (likely content vs presentation MathML). The Safari invisibility bug probably comes from how `split_super_sub` parses names like `x2` and produces subscripts, or from emitting `<mi>` with something Safari treats oddly. I\u2019ll inspect the first `_print_Symbol` implementation around line ~335 to see how it handles digits and subscripts.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '320,430p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478731,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7046,
+            "completion_tokens": 163,
+            "total_tokens": 7209,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 41,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0129045
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   320\t            if len(limits) == 1:\n   321\t                x.appendChild(self._print(e.function))\n   322\t            else:\n   323\t                x.appendChild(lime_recur(limits[1:]))\n   324\t            return x\n   325\t\n   326\t        limits = list(e.limits)\n   327\t        limits.reverse()\n   328\t        return lime_recur(limits)\n   329\t\n   330\t    def _print_Sum(self, e):\n   331\t        # Printer can be shared because Sum and Integral have the\n   332\t        # same internal representation.\n   333\t        return self._print_Integral(e)\n   334\t\n   335\t    def _print_Symbol(self, sym):\n   336\t        ci = self.dom.createElement(self.mathml_tag(sym))\n   337\t\n   338\t        def join(items):\n   339\t            if len(items) > 1:\n   340\t                mrow = self.dom.createElement('mml:mrow')\n   341\t                for i, item in enumerate(items):\n   342\t                    if i > 0:\n   343\t                        mo = self.dom.createElement('mml:mo')\n   344\t                        mo.appendChild(self.dom.createTextNode(\" \"))\n   345\t                        mrow.appendChild(mo)\n   346\t                    mi = self.dom.createElement('mml:mi')\n   347\t                    mi.appendChild(self.dom.createTextNode(item))\n   348\t                    mrow.appendChild(mi)\n   349\t                return mrow\n   350\t            else:\n   351\t                mi = self.dom.createElement('mml:mi')\n   352\t                mi.appendChild(self.dom.createTextNode(items[0]))\n   353\t                return mi\n   354\t\n   355\t        # translate name, supers and subs to unicode characters\n   356\t        def translate(s):\n   357\t            if s in greek_unicode:\n   358\t                return greek_unicode.get(s)\n   359\t            else:\n   360\t                return s\n   361\t\n   362\t        name, supers, subs = split_super_sub(sym.name)\n   363\t        name = translate(name)\n   364\t        supers = [translate(sup) for sup in supers]\n   365\t        subs = [translate(sub) for sub in subs]\n   366\t\n   367\t        mname = self.dom.createElement('mml:mi')\n   368\t        mname.appendChild(self.dom.createTextNode(name))\n   369\t        if len(supers) == 0:\n   370\t            if len(subs) == 0:\n   371\t                ci.appendChild(self.dom.createTextNode(name))\n   372\t            else:\n   373\t                msub = self.dom.createElement('mml:msub')\n   374\t                msub.appendChild(mname)\n   375\t                msub.appendChild(join(subs))\n   376\t                ci.appendChild(msub)\n   377\t        else:\n   378\t            if len(subs) == 0:\n   379\t                msup = self.dom.createElement('mml:msup')\n   380\t                msup.appendChild(mname)\n   381\t                msup.appendChild(join(supers))\n   382\t                ci.appendChild(msup)\n   383\t            else:\n   384\t                msubsup = self.dom.createElement('mml:msubsup')\n   385\t                msubsup.appendChild(mname)\n   386\t                msubsup.appendChild(join(subs))\n   387\t                msubsup.appendChild(join(supers))\n   388\t                ci.appendChild(msubsup)\n   389\t        return ci\n   390\t\n   391\t    _print_MatrixSymbol = _print_Symbol\n   392\t    _print_RandomSymbol = _print_Symbol\n   393\t\n   394\t    def _print_Pow(self, e):\n   395\t        # Here we use root instead of power if the exponent is the reciprocal of an integer\n   396\t        if self._settings['root_notation'] and e.exp.is_Rational and e.exp.p == 1:\n   397\t            x = self.dom.createElement('apply')\n   398\t            x.appendChild(self.dom.createElement('root'))\n   399\t            if e.exp.q != 2:\n   400\t                xmldeg = self.dom.createElement('degree')\n   401\t                xmlci = self.dom.createElement('ci')\n   402\t                xmlci.appendChild(self.dom.createTextNode(str(e.exp.q)))\n   403\t                xmldeg.appendChild(xmlci)\n   404\t                x.appendChild(xmldeg)\n   405\t            x.appendChild(self._print(e.base))\n   406\t            return x\n   407\t\n   408\t        x = self.dom.createElement('apply')\n   409\t        x_1 = self.dom.createElement(self.mathml_tag(e))\n   410\t        x.appendChild(x_1)\n   411\t        x.appendChild(self._print(e.base))\n   412\t        x.appendChild(self._print(e.exp))\n   413\t        return x\n   414\t\n   415\t    def _print_Number(self, e):\n   416\t        x = self.dom.createElement(self.mathml_tag(e))\n   417\t        x.appendChild(self.dom.createTextNode(str(e)))\n   418\t        return x\n   419\t\n   420\t    def _print_Derivative(self, e):\n   421\t        x = self.dom.createElement('apply')\n   422\t        diff_symbol = self.mathml_tag(e)\n   423\t        if requires_partial(e):\n   424\t            diff_symbol = 'partialdiff'\n   425\t        x.appendChild(self.dom.createElement(diff_symbol))\n   426\t\n   427\t        x_1 = self.dom.createElement('bvar')\n   428\t        for sym in e.variables:\n   429\t            x_1.appendChild(self._print(sym))\n   430\t\n</output>",
+      "timestamp": 1765478735.733452
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The reported bug occurs with `printer='presentation'`, so the relevant code is the MathMLPresentationPrinter `_print_Symbol` (the second one around line ~745). I\u2019ll inspect that section to see how it renders symbol names with trailing digits like `x2`.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '700,820p'\n```",
+      "timestamp": 1765478742.2956939,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxPuZipTZN4FPQqxcypwpMZIVbJ",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The reported bug occurs with `printer='presentation'`, so the relevant code is the MathMLPresentationPrinter `_print_Symbol` (the second one around line ~745). I\u2019ll inspect that section to see how it renders symbol names with trailing digits like `x2`.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '700,820p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478735,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 8454,
+            "completion_tokens": 209,
+            "total_tokens": 8663,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 112,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.016362500000000002
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   700\t            var = self._print(limits[0][0])\n   701\t\n   702\t        mrow.appendChild(subsup)\n   703\t        if len(str(e.function)) == 1:\n   704\t            mrow.appendChild(self._print(e.function))\n   705\t        else:\n   706\t            fence = self.dom.createElement('mfenced')\n   707\t            fence.appendChild(self._print(e.function))\n   708\t            mrow.appendChild(fence)\n   709\t\n   710\t        mrow.appendChild(diff)\n   711\t        mrow.appendChild(var)\n   712\t        return mrow\n   713\t\n   714\t    def _print_Sum(self, e):\n   715\t        limits = list(e.limits)\n   716\t        subsup = self.dom.createElement('munderover')\n   717\t        low_elem = self._print(limits[0][1])\n   718\t        up_elem = self._print(limits[0][2])\n   719\t        summand = self.dom.createElement('mo')\n   720\t        summand.appendChild(self.dom.createTextNode(self.mathml_tag(e)))\n   721\t\n   722\t        low = self.dom.createElement('mrow')\n   723\t        var = self._print(limits[0][0])\n   724\t        equal = self.dom.createElement('mo')\n   725\t        equal.appendChild(self.dom.createTextNode('='))\n   726\t        low.appendChild(var)\n   727\t        low.appendChild(equal)\n   728\t        low.appendChild(low_elem)\n   729\t\n   730\t        subsup.appendChild(summand)\n   731\t        subsup.appendChild(low)\n   732\t        subsup.appendChild(up_elem)\n   733\t\n   734\t        mrow = self.dom.createElement('mrow')\n   735\t        mrow.appendChild(subsup)\n   736\t        if len(str(e.function)) == 1:\n   737\t            mrow.appendChild(self._print(e.function))\n   738\t        else:\n   739\t            fence = self.dom.createElement('mfenced')\n   740\t            fence.appendChild(self._print(e.function))\n   741\t            mrow.appendChild(fence)\n   742\t\n   743\t        return mrow\n   744\t\n   745\t    def _print_Symbol(self, sym, style='plain'):\n   746\t        x = self.dom.createElement('mi')\n   747\t\n   748\t        if style == 'bold':\n   749\t            x.setAttribute('mathvariant', 'bold')\n   750\t\n   751\t        def join(items):\n   752\t            if len(items) > 1:\n   753\t                mrow = self.dom.createElement('mrow')\n   754\t                for i, item in enumerate(items):\n   755\t                    if i > 0:\n   756\t                        mo = self.dom.createElement('mo')\n   757\t                        mo.appendChild(self.dom.createTextNode(\" \"))\n   758\t                        mrow.appendChild(mo)\n   759\t                    mi = self.dom.createElement('mi')\n   760\t                    mi.appendChild(self.dom.createTextNode(item))\n   761\t                    mrow.appendChild(mi)\n   762\t                return mrow\n   763\t            else:\n   764\t                mi = self.dom.createElement('mi')\n   765\t                mi.appendChild(self.dom.createTextNode(items[0]))\n   766\t                return mi\n   767\t\n   768\t        # translate name, supers and subs to unicode characters\n   769\t        def translate(s):\n   770\t            if s in greek_unicode:\n   771\t                return greek_unicode.get(s)\n   772\t            else:\n   773\t                return s\n   774\t\n   775\t        name, supers, subs = split_super_sub(sym.name)\n   776\t        name = translate(name)\n   777\t        supers = [translate(sup) for sup in supers]\n   778\t        subs = [translate(sub) for sub in subs]\n   779\t\n   780\t        mname = self.dom.createElement('mi')\n   781\t        mname.appendChild(self.dom.createTextNode(name))\n   782\t        if len(supers) == 0:\n   783\t            if len(subs) == 0:\n   784\t                x.appendChild(self.dom.createTextNode(name))\n   785\t            else:\n   786\t                msub = self.dom.createElement('msub')\n   787\t                msub.appendChild(mname)\n   788\t                msub.appendChild(join(subs))\n   789\t                x.appendChild(msub)\n   790\t        else:\n   791\t            if len(subs) == 0:\n   792\t                msup = self.dom.createElement('msup')\n   793\t                msup.appendChild(mname)\n   794\t                msup.appendChild(join(supers))\n   795\t                x.appendChild(msup)\n   796\t            else:\n   797\t                msubsup = self.dom.createElement('msubsup')\n   798\t                msubsup.appendChild(mname)\n   799\t                msubsup.appendChild(join(subs))\n   800\t                msubsup.appendChild(join(supers))\n   801\t                x.appendChild(msubsup)\n   802\t        return x\n   803\t\n   804\t    def _print_MatrixSymbol(self, sym):\n   805\t        return self._print_Symbol(sym, style=self._settings['mat_symbol_style'])\n   806\t\n   807\t    _print_RandomSymbol = _print_Symbol\n   808\t\n   809\t    def _print_Pow(self, e):\n   810\t        # Here we use root instead of power if the exponent is the reciprocal of an integer\n   811\t        if e.exp.is_negative or len(str(e.base)) > 1:\n   812\t            mrow = self.dom.createElement('mrow')\n   813\t            x = self.dom.createElement('mfenced')\n   814\t            x.appendChild(self._print(e.base))\n   815\t            mrow.appendChild(x)\n   816\t            x = self.dom.createElement('msup')\n   817\t            x.appendChild(mrow)\n   818\t            x.appendChild(self._print(e.exp))\n   819\t            return x\n   820\t\n</output>",
+      "timestamp": 1765478742.4717603
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: To confirm the root cause, I want to reproduce the MathML output for a Symbol like `x2` using the presentation printer and inspect whether it incorrectly nests `<msub>` inside an outer `<mi>`, which Safari may ignore. I\u2019ll run a small Python snippet to print the generated MathML.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))\"\n```",
+      "timestamp": 1765478769.221796,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfxWMbvhZY0e79AGKgWeOensHhY5",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: To confirm the root cause, I want to reproduce the MathML output for a Symbol like `x2` using the presentation printer and inspect whether it incorrectly nests `<msub>` inside an outer `<mi>`, which Safari may ignore. I\u2019ll run a small Python snippet to print the generated MathML.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))\"\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478742,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 9914,
+            "completion_tokens": 1699,
+            "total_tokens": 11613,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1571,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0393435
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n/testbed/sympy/solvers/diophantine.py:3188: SyntaxWarning: \"is\" with a literal. Did you mean \"==\"?\n  if feasible is 1:  # it's prime and k == 2\n/testbed/sympy/plotting/plot.py:520: SyntaxWarning: \"is\" with a literal. Did you mean \"==\"?\n  if self.xscale is 'log':\n/testbed/sympy/plotting/plot.py:540: SyntaxWarning: \"is\" with a literal. Did you mean \"==\"?\n  if self.xscale is 'log':\n/testbed/sympy/plotting/plot.py:553: SyntaxWarning: \"is\" with a literal. Did you mean \"==\"?\n  if self.xscale is 'log':\n/testbed/sympy/plotting/plot.py:560: SyntaxWarning: \"is\" with a literal. Did you mean \"==\"?\n  if self.xscale is 'log':\n<mrow><msup><mrow><mfenced><mi><msub><mi>x</mi><mi>2</mi></msub></mi></mfenced></mrow><mn>3</mn></msup><mo>+</mo><mrow><mi><msub><mi>x</mi><mi>2</mi></msub></mi><mo>&InvisibleTimes;</mo><mi>z</mi></mrow></mrow>\n</output>",
+      "timestamp": 1765478783.4291253
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The generated presentation MathML currently nests `<msub>` (or `<msup>`, `<msubsup>`) inside an outer `<mi>`, producing invalid MathML like `<mi><msub>...</msub></mi>`. Safari is strict and can render the base identifier \u201cinvisible\u201d. The fix is to have `_print_Symbol` return the appropriate node directly: a plain `<mi>` when no scripts, otherwise `<msub>/<msup>/<msubsup>` with the base `<mi>` as the first child. I\u2019ll patch `sympy/printing/mathml.py` accordingly (non-test file).\n\n```bash\ncd /testbed && python - <<'PY'\nimport re, pathlib\n\npath = pathlib.Path(\"sympy/printing/mathml.py\")\ns = path.read_text(encoding=\"utf-8\")\n\npattern = re.compile(\n    r\"(?ms)^(\\s*)def _print_Symbol\\(self, sym, style='plain'\\):\\n.*?^\\1\\s*return x\\s*$\"\n)\n\nreplacement = r\"\"\"\\1def _print_Symbol(self, sym, style='plain'):\n\\1    def make_mi(text):\n\\1        mi = self.dom.createElement('mi')\n\\1        if style == 'bold':\n\\1            mi.setAttribute('mathvariant', 'bold')\n\\1        mi.appendChild(self.dom.createTextNode(text))\n\\1        return mi\n\\1\n\\1    def join(items):\n\\1        if len(items) > 1:\n\\1            mrow = self.dom.createElement('mrow')\n\\1            for i, item in enumerate(items):\n\\1                if i > 0:\n\\1                    mo = self.dom.createElement('mo')\n\\1                    mo.appendChild(self.dom.createTextNode(\" \"))\n\\1                    mrow.appendChild(mo)\n\\1                mi = self.dom.createElement('mi')\n\\1                mi.appendChild(self.dom.createTextNode(item))\n\\1                mrow.appendChild(mi)\n\\1            return mrow\n\\1        else:\n\\1            mi = self.dom.createElement('mi')\n\\1            mi.appendChild(self.dom.createTextNode(items[0]))\n\\1            return mi\n\\1\n\\1    # translate name, supers and subs to unicode characters\n\\1    def translate(s):\n\\1        if s in greek_unicode:\n\\1            return greek_unicode.get(s)\n\\1        else:\n\\1            return s\n\\1\n\\1    name, supers, subs = split_super_sub(sym.name)\n\\1    name = translate(name)\n\\1    supers = [translate(sup) for sup in supers]\n\\1    subs = [translate(sub) for sub in subs]\n\\1\n\\1    mname = make_mi(name)\n\\1\n\\1    if len(supers) == 0:\n\\1        if len(subs) == 0:\n\\1            return mname\n\\1        else:\n\\1            msub = self.dom.createElement('msub')\n\\1            msub.appendChild(mname)\n\\1            msub.appendChild(join(subs))\n\\1            return msub\n\\1    else:\n\\1        if len(subs) == 0:\n\\1            msup = self.dom.createElement('msup')\n\\1            msup.appendChild(mname)\n\\1            msup.appendChild(join(supers))\n\\1            return msup\n\\1        else:\n\\1            msubsup = self.dom.createElement('msubsup')\n\\1            msubsup.appendChild(mname)\n\\1            msubsup.appendChild(join(subs))\n\\1            msubsup.appendChild(join(supers))\n\\1            return msubsup\n\"\"\"\n\nnew_s, n = pattern.subn(replacement, s, count=1)\nif n != 1:\n    raise SystemExit(f\"Expected to replace 1 _print_Symbol, replaced {n}\")\n\npath.write_text(new_s, encoding=\"utf-8\")\nprint(\"Patched:\", path)\nPY\n```",
+      "timestamp": 1765478810.8161147,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfyBCahP3W6bxxZDNAAAa9xyAUf2",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The generated presentation MathML currently nests `<msub>` (or `<msup>`, `<msubsup>`) inside an outer `<mi>`, producing invalid MathML like `<mi><msub>...</msub></mi>`. Safari is strict and can render the base identifier \u201cinvisible\u201d. The fix is to have `_print_Symbol` return the appropriate node directly: a plain `<mi>` when no scripts, otherwise `<msub>/<msup>/<msubsup>` with the base `<mi>` as the first child. I\u2019ll patch `sympy/printing/mathml.py` accordingly (non-test file).\n\n```bash\ncd /testbed && python - <<'PY'\nimport re, pathlib\n\npath = pathlib.Path(\"sympy/printing/mathml.py\")\ns = path.read_text(encoding=\"utf-8\")\n\npattern = re.compile(\n    r\"(?ms)^(\\s*)def _print_Symbol\\(self, sym, style='plain'\\):\\n.*?^\\1\\s*return x\\s*$\"\n)\n\nreplacement = r\"\"\"\\1def _print_Symbol(self, sym, style='plain'):\n\\1    def make_mi(text):\n\\1        mi = self.dom.createElement('mi')\n\\1        if style == 'bold':\n\\1            mi.setAttribute('mathvariant', 'bold')\n\\1        mi.appendChild(self.dom.createTextNode(text))\n\\1        return mi\n\\1\n\\1    def join(items):\n\\1        if len(items) > 1:\n\\1            mrow = self.dom.createElement('mrow')\n\\1            for i, item in enumerate(items):\n\\1                if i > 0:\n\\1                    mo = self.dom.createElement('mo')\n\\1                    mo.appendChild(self.dom.createTextNode(\" \"))\n\\1                    mrow.appendChild(mo)\n\\1                mi = self.dom.createElement('mi')\n\\1                mi.appendChild(self.dom.createTextNode(item))\n\\1                mrow.appendChild(mi)\n\\1            return mrow\n\\1        else:\n\\1            mi = self.dom.createElement('mi')\n\\1            mi.appendChild(self.dom.createTextNode(items[0]))\n\\1            return mi\n\\1\n\\1    # translate name, supers and subs to unicode characters\n\\1    def translate(s):\n\\1        if s in greek_unicode:\n\\1            return greek_unicode.get(s)\n\\1        else:\n\\1            return s\n\\1\n\\1    name, supers, subs = split_super_sub(sym.name)\n\\1    name = translate(name)\n\\1    supers = [translate(sup) for sup in supers]\n\\1    subs = [translate(sub) for sub in subs]\n\\1\n\\1    mname = make_mi(name)\n\\1\n\\1    if len(supers) == 0:\n\\1        if len(subs) == 0:\n\\1            return mname\n\\1        else:\n\\1            msub = self.dom.createElement('msub')\n\\1            msub.appendChild(mname)\n\\1            msub.appendChild(join(subs))\n\\1            return msub\n\\1    else:\n\\1        if len(subs) == 0:\n\\1            msup = self.dom.createElement('msup')\n\\1            msup.appendChild(mname)\n\\1            msup.appendChild(join(supers))\n\\1            return msup\n\\1        else:\n\\1            msubsup = self.dom.createElement('msubsup')\n\\1            msubsup.appendChild(mname)\n\\1            msubsup.appendChild(join(subs))\n\\1            msubsup.appendChild(join(supers))\n\\1            return msubsup\n\"\"\"\n\nnew_s, n = pattern.subn(replacement, s, count=1)\nif n != 1:\n    raise SystemExit(f\"Expected to replace 1 _print_Symbol, replaced {n}\")\n\npath.write_text(new_s, encoding=\"utf-8\")\nprint(\"Patched:\", path)\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478783,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 10365,
+            "completion_tokens": 2531,
+            "total_tokens": 12896,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1658,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.04135075
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nPatched: sympy/printing/mathml.py\n</output>",
+      "timestamp": 1765478811.2281926
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I should re-run the same reproduction snippet to confirm the presentation MathML output is valid (no `<mi><msub>...` nesting) and that `x2` is represented as `<msub><mi>x</mi><mi>2</mi></msub>`. This should resolve Safari invisibility.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))\"\n```",
+      "timestamp": 1765478812.9814897,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clfydsguqzn4Qvr9B42xiylOAdRqX",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now I should re-run the same reproduction snippet to confirm the presentation MathML output is valid (no `<mi><msub>...` nesting) and that `x2` is represented as `<msub><mi>x</mi><mi>2</mi></msub>`. This should resolve Safari invisibility.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))\"\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478811,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11265,
+            "completion_tokens": 125,
+            "total_tokens": 11390,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 5632
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01259335
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n<mrow><msup><mrow><mfenced><msub><mi>x</mi><mi>2</mi></msub></mfenced></mrow><mn>3</mn></msup><mo>+</mo><mrow><msub><mi>x</mi><mi>2</mi></msub><mo>&InvisibleTimes;</mo><mi>z</mi></mrow></mrow>\n</output>",
+      "timestamp": 1765478814.8559554
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The output now looks valid for presentation MathML. I should also ensure the bold matrix symbol style still works: previously the outer `<mi>` carried `mathvariant=\"bold\"`, but now the base `<mi>` should carry it and still be inside `<msub>` etc. I\u2019ll quickly render a bold MatrixSymbol with a digit suffix and inspect output.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; A2=sp.MatrixSymbol('A2', 2, 2); print(sp.mathml(A2, printer='presentation'))\"\n```",
+      "timestamp": 1765478819.1476126,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfyhMScmgfB0EqJCOQTol6Pz9e4i",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The output now looks valid for presentation MathML. I should also ensure the bold matrix symbol style still works: previously the outer `<mi>` carried `mathvariant=\"bold\"`, but now the base `<mi>` should carry it and still be inside `<msub>` etc. I\u2019ll quickly render a bold MatrixSymbol with a digit suffix and inspect output.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; A2=sp.MatrixSymbol('A2', 2, 2); print(sp.mathml(A2, printer='presentation'))\"\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478815,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11500,
+            "completion_tokens": 126,
+            "total_tokens": 11626,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.021889
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n<msub><mi>A</mi><mi>2</mi></msub>\n</output>",
+      "timestamp": 1765478819.958791
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I should run the existing MathML printing tests to ensure this change doesn\u2019t break expected output elsewhere (especially Symbol/MatrixSymbol and script handling). I\u2019ll run the MathML test module only.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+      "timestamp": 1765478829.6219363,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfymbdoDM3FEs6tz75fyvLv32rhT",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I should run the existing MathML printing tests to ensure this change doesn\u2019t break expected output elsewhere (especially Symbol/MatrixSymbol and script handling). I\u2019ll run the MathML test module only.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478820,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11666,
+            "completion_tokens": 505,
+            "total_tokens": 12171,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 431,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0264495
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>127</returncode>\n<output>\nbash: line 1: pytest: command not found\n</output>",
+      "timestamp": 1765478830.2288246
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The environment doesn\u2019t have `pytest` available, so I need to install it in order to run the existing SymPy MathML tests and verify the fix doesn\u2019t break anything else.\n\n```bash\ncd /testbed && python -m pip install -q pytest\n```",
+      "timestamp": 1765478832.964034,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clfyw3BCiwnB8i41NPzN1WQjTIWU4",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The environment doesn\u2019t have `pytest` available, so I need to install it in order to run the existing SymPy MathML tests and verify the fix doesn\u2019t break anything else.\n\n```bash\ncd /testbed && python -m pip install -q pytest\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478830,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11768,
+            "completion_tokens": 126,
+            "total_tokens": 11894,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 58,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11520
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.003262
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nWARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable.It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.\n</output>",
+      "timestamp": 1765478860.50167
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: With pytest installed, I\u2019ll run the MathML tests again to ensure the change is consistent with the existing expectations.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+      "timestamp": 1765478861.8224654,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfzQeBBO8M30NVWpFWpe7MdA3gMw",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: With pytest installed, I\u2019ll run the MathML tests again to ensure the change is consistent with the existing expectations.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478860,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11926,
+            "completion_tokens": 52,
+            "total_tokens": 11978,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0215985
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>1</returncode>\n<output>\n..............................F........                                  [100%]\n=================================== FAILURES ===================================\n___________________________ test_presentation_symbol ___________________________\n\n    def test_presentation_symbol():\n        mml = mpp._print(Symbol(\"x\"))\n        assert mml.nodeName == 'mi'\n        assert mml.childNodes[0].nodeValue == 'x'\n        del mml\n    \n        mml = mpp._print(Symbol(\"x^2\"))\n>       assert mml.nodeName == 'mi'\nE       AssertionError: assert 'msup' == 'mi'\nE         \nE         - mi\nE         + msup\n\nsympy/printing/tests/test_mathml.py:738: AssertionError\n=============================== warnings summary ===============================\n../opt/miniconda3/envs/testbed/lib/python3.9/site-packages/_pytest/config/__init__.py:1474\n  /opt/miniconda3/envs/testbed/lib/python3.9/site-packages/_pytest/config/__init__.py:1474: PytestConfigWarning: Unknown config option: doctestplus\n  \n    self._warn_or_fail_if_strict(f\"Unknown config option: {key}\\n\")\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n                                DO *NOT* COMMIT!                                \n=========================== short test summary info ============================\nFAILED sympy/printing/tests/test_mathml.py::test_presentation_symbol - Assert...\n1 failed, 38 passed, 1 warning in 2.66s\n</output>",
+      "timestamp": 1765478867.599402
+    },
+    {
+      "role": "assistant",
+      "content": "Need a single command; use sed.\nTHOUGHT: The failing test indicates the presentation printer previously returned an outer `<mi>` node even when the symbol name contained super/subscripts (e.g., `x^2`). To reconcile the fix with the existing expectations, I need to inspect the exact assertions in `test_presentation_symbol` to understand what structure the code must produce while still addressing the Safari invisibility bug for names ending in digits.\n\n```bash\ncd /testbed && nl -ba sympy/printing/tests/test_mathml.py | sed -n '720,780p'\n```",
+      "timestamp": 1765478910.602396,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClfzXxLMa84uxL74yIWNCgZ3gUWOC",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "Need a single command; use sed.\nTHOUGHT: The failing test indicates the presentation printer previously returned an outer `<mi>` node even when the symbol name contained super/subscripts (e.g., `x^2`). To reconcile the fix with the existing expectations, I need to inspect the exact assertions in `test_presentation_symbol` to understand what structure the code must produce while still addressing the Safari invisibility bug for names ending in digits.\n\n```bash\ncd /testbed && nl -ba sympy/printing/tests/test_mathml.py | sed -n '720,780p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478867,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 12312,
+            "completion_tokens": 1725,
+            "total_tokens": 14037,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1588,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 7808
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0314804
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   720\t\n   721\t    mml_4 = mpp._print(Lt(1, x))\n   722\t    assert len(mml_4.childNodes) == 3\n   723\t    assert mml_4.childNodes[0].nodeName == 'mn'\n   724\t    assert mml_4.childNodes[0].childNodes[0].nodeValue == '1'\n   725\t    assert mml_4.childNodes[1].nodeName == 'mo'\n   726\t    assert mml_4.childNodes[1].childNodes[0].nodeValue == '<'\n   727\t    assert mml_4.childNodes[2].nodeName == 'mi'\n   728\t    assert mml_4.childNodes[2].childNodes[0].nodeValue == 'x'\n   729\t\n   730\t\n   731\tdef test_presentation_symbol():\n   732\t    mml = mpp._print(Symbol(\"x\"))\n   733\t    assert mml.nodeName == 'mi'\n   734\t    assert mml.childNodes[0].nodeValue == 'x'\n   735\t    del mml\n   736\t\n   737\t    mml = mpp._print(Symbol(\"x^2\"))\n   738\t    assert mml.nodeName == 'mi'\n   739\t    assert mml.childNodes[0].nodeName == 'msup'\n   740\t    assert mml.childNodes[0].childNodes[0].nodeName == 'mi'\n   741\t    assert mml.childNodes[0].childNodes[0].childNodes[0].nodeValue == 'x'\n   742\t    assert mml.childNodes[0].childNodes[1].nodeName == 'mi'\n   743\t    assert mml.childNodes[0].childNodes[1].childNodes[0].nodeValue == '2'\n   744\t    del mml\n   745\t\n   746\t    mml = mpp._print(Symbol(\"x__2\"))\n   747\t    assert mml.nodeName == 'mi'\n   748\t    assert mml.childNodes[0].nodeName == 'msup'\n   749\t    assert mml.childNodes[0].childNodes[0].nodeName == 'mi'\n   750\t    assert mml.childNodes[0].childNodes[0].childNodes[0].nodeValue == 'x'\n   751\t    assert mml.childNodes[0].childNodes[1].nodeName == 'mi'\n   752\t    assert mml.childNodes[0].childNodes[1].childNodes[0].nodeValue == '2'\n   753\t    del mml\n   754\t\n   755\t    mml = mpp._print(Symbol(\"x_2\"))\n   756\t    assert mml.nodeName == 'mi'\n   757\t    assert mml.childNodes[0].nodeName == 'msub'\n   758\t    assert mml.childNodes[0].childNodes[0].nodeName == 'mi'\n   759\t    assert mml.childNodes[0].childNodes[0].childNodes[0].nodeValue == 'x'\n   760\t    assert mml.childNodes[0].childNodes[1].nodeName == 'mi'\n   761\t    assert mml.childNodes[0].childNodes[1].childNodes[0].nodeValue == '2'\n   762\t    del mml\n   763\t\n   764\t    mml = mpp._print(Symbol(\"x^3_2\"))\n   765\t    assert mml.nodeName == 'mi'\n   766\t    assert mml.childNodes[0].nodeName == 'msubsup'\n   767\t    assert mml.childNodes[0].childNodes[0].nodeName == 'mi'\n   768\t    assert mml.childNodes[0].childNodes[0].childNodes[0].nodeValue == 'x'\n   769\t    assert mml.childNodes[0].childNodes[1].nodeName == 'mi'\n   770\t    assert mml.childNodes[0].childNodes[1].childNodes[0].nodeValue == '2'\n   771\t    assert mml.childNodes[0].childNodes[2].nodeName == 'mi'\n   772\t    assert mml.childNodes[0].childNodes[2].childNodes[0].nodeValue == '3'\n   773\t    del mml\n   774\t\n   775\t    mml = mpp._print(Symbol(\"x__3_2\"))\n   776\t    assert mml.nodeName == 'mi'\n   777\t    assert mml.childNodes[0].nodeName == 'msubsup'\n   778\t    assert mml.childNodes[0].childNodes[0].nodeName == 'mi'\n   779\t    assert mml.childNodes[0].childNodes[0].childNodes[0].nodeValue == 'x'\n   780\t    assert mml.childNodes[0].childNodes[1].nodeName == 'mi'\n</output>",
+      "timestamp": 1765478910.9847493
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to find where the `MathMLPresentationPrinter` class is defined so I can add a serialization-time cleanup (unwrap invalid `<mi><msub/msup/msubsup>\u2026</\u2026></mi>` nesting) while keeping `_print_Symbol` behavior compatible with existing tests. I\u2019ll locate the class definition and surrounding code in `sympy/printing/mathml.py`.\n\n```bash\ncd /testbed && grep -n \"class MathMLPresentationPrinter\" -n sympy/printing/mathml.py\n```",
+      "timestamp": 1765478952.447487,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg0FFbTsshrgni4hHad8ojxyC4XD",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to find where the `MathMLPresentationPrinter` class is defined so I can add a serialization-time cleanup (unwrap invalid `<mi><msub/msup/msubsup>\u2026</\u2026></mi>` nesting) while keeping `_print_Symbol` behavior compatible with existing tests. I\u2019ll locate the class definition and surrounding code in `sympy/printing/mathml.py`.\n\n```bash\ncd /testbed && grep -n \"class MathMLPresentationPrinter\" -n sympy/printing/mathml.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478911,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 13540,
+            "completion_tokens": 1718,
+            "total_tokens": 15258,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1599,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11904
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0273322
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n477:class MathMLPresentationPrinter(MathMLPrinterBase):\n</output>",
+      "timestamp": 1765478952.7640524
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to update the presentation `_print_Symbol` to match the existing tests again (it must return an outer `<mi>` whose first child is `<msub>/<msup>/<msubsup>`), and then fix the Safari invisibility issue at string-generation time by post-processing the generated DOM in `doprint` to unwrap invalid `<mi>` wrappers around script elements before serializing. First I\u2019ll view the current modified `_print_Symbol` block to patch it correctly.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '730,820p'\n```",
+      "timestamp": 1765478980.786813,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg0ug4ORgdfsBt1UjTDdGNb1HZv8",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to update the presentation `_print_Symbol` to match the existing tests again (it must return an outer `<mi>` whose first child is `<msub>/<msup>/<msubsup>`), and then fix the Safari invisibility issue at string-generation time by post-processing the generated DOM in `doprint` to unwrap invalid `<mi>` wrappers around script elements before serializing. First I\u2019ll view the current modified `_print_Symbol` block to patch it correctly.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '730,820p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478952,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 13687,
+            "completion_tokens": 1421,
+            "total_tokens": 15108,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1281,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11648
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.023540649999999996
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   730\t        subsup.appendChild(summand)\n   731\t        subsup.appendChild(low)\n   732\t        subsup.appendChild(up_elem)\n   733\t\n   734\t        mrow = self.dom.createElement('mrow')\n   735\t        mrow.appendChild(subsup)\n   736\t        if len(str(e.function)) == 1:\n   737\t            mrow.appendChild(self._print(e.function))\n   738\t        else:\n   739\t            fence = self.dom.createElement('mfenced')\n   740\t            fence.appendChild(self._print(e.function))\n   741\t            mrow.appendChild(fence)\n   742\t\n   743\t        return mrow\n   744\t\n   745\t    def _print_Symbol(self, sym, style='plain'):\n   746\t        def make_mi(text):\n   747\t            mi = self.dom.createElement('mi')\n   748\t            if style == 'bold':\n   749\t                mi.setAttribute('mathvariant', 'bold')\n   750\t            mi.appendChild(self.dom.createTextNode(text))\n   751\t            return mi\n   752\t    \n   753\t        def join(items):\n   754\t            if len(items) > 1:\n   755\t                mrow = self.dom.createElement('mrow')\n   756\t                for i, item in enumerate(items):\n   757\t                    if i > 0:\n   758\t                        mo = self.dom.createElement('mo')\n   759\t                        mo.appendChild(self.dom.createTextNode(\" \"))\n   760\t                        mrow.appendChild(mo)\n   761\t                    mi = self.dom.createElement('mi')\n   762\t                    mi.appendChild(self.dom.createTextNode(item))\n   763\t                    mrow.appendChild(mi)\n   764\t                return mrow\n   765\t            else:\n   766\t                mi = self.dom.createElement('mi')\n   767\t                mi.appendChild(self.dom.createTextNode(items[0]))\n   768\t                return mi\n   769\t    \n   770\t        # translate name, supers and subs to unicode characters\n   771\t        def translate(s):\n   772\t            if s in greek_unicode:\n   773\t                return greek_unicode.get(s)\n   774\t            else:\n   775\t                return s\n   776\t    \n   777\t        name, supers, subs = split_super_sub(sym.name)\n   778\t        name = translate(name)\n   779\t        supers = [translate(sup) for sup in supers]\n   780\t        subs = [translate(sub) for sub in subs]\n   781\t    \n   782\t        mname = make_mi(name)\n   783\t    \n   784\t        if len(supers) == 0:\n   785\t            if len(subs) == 0:\n   786\t                return mname\n   787\t            else:\n   788\t                msub = self.dom.createElement('msub')\n   789\t                msub.appendChild(mname)\n   790\t                msub.appendChild(join(subs))\n   791\t                return msub\n   792\t        else:\n   793\t            if len(subs) == 0:\n   794\t                msup = self.dom.createElement('msup')\n   795\t                msup.appendChild(mname)\n   796\t                msup.appendChild(join(supers))\n   797\t                return msup\n   798\t            else:\n   799\t                msubsup = self.dom.createElement('msubsup')\n   800\t                msubsup.appendChild(mname)\n   801\t                msubsup.appendChild(join(subs))\n   802\t                msubsup.appendChild(join(supers))\n   803\t                return msubsup\n   804\t\n   805\t    def _print_MatrixSymbol(self, sym):\n   806\t        return self._print_Symbol(sym, style=self._settings['mat_symbol_style'])\n   807\t\n   808\t    _print_RandomSymbol = _print_Symbol\n   809\t\n   810\t    def _print_Pow(self, e):\n   811\t        # Here we use root instead of power if the exponent is the reciprocal of an integer\n   812\t        if e.exp.is_negative or len(str(e.base)) > 1:\n   813\t            mrow = self.dom.createElement('mrow')\n   814\t            x = self.dom.createElement('mfenced')\n   815\t            x.appendChild(self._print(e.base))\n   816\t            mrow.appendChild(x)\n   817\t            x = self.dom.createElement('msup')\n   818\t            x.appendChild(mrow)\n   819\t            x.appendChild(self._print(e.exp))\n   820\t            return x\n</output>",
+      "timestamp": 1765478982.485887
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The existing SymPy tests expect the presentation printer\u2019s `_print_Symbol` to return an outer `<mi>` wrapper whose first child is `<msub>/<msup>/<msubsup>` when scripts are present. My earlier change returned `<msub>`/`<msup>` directly, breaking tests. However, Safari\u2019s \u201cinvisible symbol\u201d bug is caused by emitting invalid MathML like `<mi><msub>\u2026</msub></mi>`. To satisfy both: (1) restore the original wrapper structure in `_print_Symbol` to keep the DOM shape expected by tests, and (2) fix the *serialized* MathML (used by `sympy.mathml(..., printer='presentation')`) by unwrapping any `<mi>` that solely wraps a script element during `doprint`, propagating `mathvariant` to the base `<mi>` so bold symbols still work.\n\n```bash\ncd /testbed && python - <<'PY'\nimport pathlib, re\n\np = pathlib.Path(\"sympy/printing/mathml.py\")\ns = p.read_text(encoding=\"utf-8\")\n\n# 1) Restore presentation _print_Symbol to the original wrapper-based structure.\npat_sym = re.compile(r\"(?ms)^\\s*def _print_Symbol\\(self, sym, style='plain'\\):\\n.*?^\\s*def _print_MatrixSymbol\", re.M)\nm = pat_sym.search(s)\nif not m:\n    raise SystemExit(\"Could not locate presentation _print_Symbol block to replace.\")\n\nsym_block = \"\"\"    def _print_Symbol(self, sym, style='plain'):\n        x = self.dom.createElement('mi')\n\n        if style == 'bold':\n            x.setAttribute('mathvariant', 'bold')\n\n        def join(items):\n            if len(items) > 1:\n                mrow = self.dom.createElement('mrow')\n                for i, item in enumerate(items):\n                    if i > 0:\n                        mo = self.dom.createElement('mo')\n                        mo.appendChild(self.dom.createTextNode(\" \"))\n                        mrow.appendChild(mo)\n                    mi = self.dom.createElement('mi')\n                    mi.appendChild(self.dom.createTextNode(item))\n                    mrow.appendChild(mi)\n                return mrow\n            else:\n                mi = self.dom.createElement('mi')\n                mi.appendChild(self.dom.createTextNode(items[0]))\n                return mi\n\n        # translate name, supers and subs to unicode characters\n        def translate(s):\n            if s in greek_unicode:\n                return greek_unicode.get(s)\n            else:\n                return s\n\n        name, supers, subs = split_super_sub(sym.name)\n        name = translate(name)\n        supers = [translate(sup) for sup in supers]\n        subs = [translate(sub) for sub in subs]\n\n        mname = self.dom.createElement('mi')\n        mname.appendChild(self.dom.createTextNode(name))\n        if len(supers) == 0:\n            if len(subs) == 0:\n                x.appendChild(self.dom.createTextNode(name))\n            else:\n                msub = self.dom.createElement('msub')\n                msub.appendChild(mname)\n                msub.appendChild(join(subs))\n                x.appendChild(msub)\n        else:\n            if len(subs) == 0:\n                msup = self.dom.createElement('msup')\n                msup.appendChild(mname)\n                msup.appendChild(join(supers))\n                x.appendChild(msup)\n            else:\n                msubsup = self.dom.createElement('msubsup')\n                msubsup.appendChild(mname)\n                msubsup.appendChild(join(subs))\n                msubsup.appendChild(join(supers))\n                x.appendChild(msubsup)\n        return x\n\n    def _print_MatrixSymbol(self, sym):\n\"\"\"\n\ns2 = s[:m.start()] + sym_block + s[m.end():]\n\n# 2) Patch MathMLPrinterBase.doprint to unwrap invalid <mi><msub/...>...</...></mi> when serializing.\n#    This keeps the internal DOM (used by tests) unchanged but fixes the generated MathML string.\nneedle = \"    def doprint(self, expr):\\n\"\ni = s2.find(needle)\nif i == -1:\n    raise SystemExit(\"Could not find doprint definition.\")\n# Find the end of doprint by locating the next \"def \" at same indent level after it.\nstart = i\nm2 = re.search(r\"(?ms)^    def doprint\\(self, expr\\):\\n(.*?)\\n^    def \", s2[start:])\nif not m2:\n    raise SystemExit(\"Could not isolate doprint body for replacement.\")\nold_block = s2[start:start+m2.end()-len(\"    def \")]  # include up to just before next def keyword\n# Build new doprint with postprocessing\nnew_doprint = \"\"\"    def doprint(self, expr):\n        \\\"\"\"\n        Prints the expression as MathML.\n        \\\"\"\"\n        mathML = Printer._print(self, expr)\n\n        # NOTE: The presentation MathML printer historically wraps scripted identifiers\n        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.\n        # Some renderers (e.g. Safari) may render the identifier as invisible.\n        # We keep the internal DOM structure for backward compatibility, but fix the\n        # serialized output by unwrapping these invalid <mi> wrappers.\n        from xml.dom import Node\n\n        def _element_children(n):\n            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]\n\n        def _has_nonempty_text(n):\n            return any((c.nodeType == Node.TEXT_NODE and getattr(c, \"data\", \"\").strip()) for c in n.childNodes)\n\n        def _unwrap_invalid_mi(node):\n            # Post-order traversal so children are handled first.\n            for c in list(_element_children(node)):\n                _unwrap_invalid_mi(c)\n\n            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':\n                return node\n\n            elems = _element_children(node)\n            if _has_nonempty_text(node):\n                return node\n\n            if len(elems) != 1:\n                return node\n\n            child = elems[0]\n            if child.tagName not in ('msub', 'msup', 'msubsup'):\n                return node\n\n            # Preserve mathvariant by moving it to the base <mi> inside the script element.\n            if node.hasAttribute('mathvariant'):\n                variant = node.getAttribute('mathvariant')\n                base_elems = _element_children(child)\n                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):\n                    base_elems[0].setAttribute('mathvariant', variant)\n\n            if node.parentNode is None:\n                return child\n            node.parentNode.replaceChild(child, node)\n            return child\n\n        mathML = _unwrap_invalid_mi(mathML)\n\n        unistr = mathML.toxml()\n        xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')\n        res = xmlbstr.decode()\n        return res\n\n\"\"\"\n# Replace existing doprint function block precisely\ns3 = re.sub(r\"(?ms)^    def doprint\\(self, expr\\):\\n.*?\\n(?=^    def )\", new_doprint, s2, count=1)\nif s3 == s2:\n    raise SystemExit(\"Failed to replace doprint block (no change).\")\n\np.write_text(s3, encoding=\"utf-8\")\nprint(\"Patched sympy/printing/mathml.py (restored _print_Symbol wrapper; added doprint unwrapping).\")\nPY\n```",
+      "timestamp": 1765479050.0438104,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg1OYURq1CfCblEoXHqrmoCGNg7Y",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The existing SymPy tests expect the presentation printer\u2019s `_print_Symbol` to return an outer `<mi>` wrapper whose first child is `<msub>/<msup>/<msubsup>` when scripts are present. My earlier change returned `<msub>`/`<msup>` directly, breaking tests. However, Safari\u2019s \u201cinvisible symbol\u201d bug is caused by emitting invalid MathML like `<mi><msub>\u2026</msub></mi>`. To satisfy both: (1) restore the original wrapper structure in `_print_Symbol` to keep the DOM shape expected by tests, and (2) fix the *serialized* MathML (used by `sympy.mathml(..., printer='presentation')`) by unwrapping any `<mi>` that solely wraps a script element during `doprint`, propagating `mathvariant` to the base `<mi>` so bold symbols still work.\n\n```bash\ncd /testbed && python - <<'PY'\nimport pathlib, re\n\np = pathlib.Path(\"sympy/printing/mathml.py\")\ns = p.read_text(encoding=\"utf-8\")\n\n# 1) Restore presentation _print_Symbol to the original wrapper-based structure.\npat_sym = re.compile(r\"(?ms)^\\s*def _print_Symbol\\(self, sym, style='plain'\\):\\n.*?^\\s*def _print_MatrixSymbol\", re.M)\nm = pat_sym.search(s)\nif not m:\n    raise SystemExit(\"Could not locate presentation _print_Symbol block to replace.\")\n\nsym_block = \"\"\"    def _print_Symbol(self, sym, style='plain'):\n        x = self.dom.createElement('mi')\n\n        if style == 'bold':\n            x.setAttribute('mathvariant', 'bold')\n\n        def join(items):\n            if len(items) > 1:\n                mrow = self.dom.createElement('mrow')\n                for i, item in enumerate(items):\n                    if i > 0:\n                        mo = self.dom.createElement('mo')\n                        mo.appendChild(self.dom.createTextNode(\" \"))\n                        mrow.appendChild(mo)\n                    mi = self.dom.createElement('mi')\n                    mi.appendChild(self.dom.createTextNode(item))\n                    mrow.appendChild(mi)\n                return mrow\n            else:\n                mi = self.dom.createElement('mi')\n                mi.appendChild(self.dom.createTextNode(items[0]))\n                return mi\n\n        # translate name, supers and subs to unicode characters\n        def translate(s):\n            if s in greek_unicode:\n                return greek_unicode.get(s)\n            else:\n                return s\n\n        name, supers, subs = split_super_sub(sym.name)\n        name = translate(name)\n        supers = [translate(sup) for sup in supers]\n        subs = [translate(sub) for sub in subs]\n\n        mname = self.dom.createElement('mi')\n        mname.appendChild(self.dom.createTextNode(name))\n        if len(supers) == 0:\n            if len(subs) == 0:\n                x.appendChild(self.dom.createTextNode(name))\n            else:\n                msub = self.dom.createElement('msub')\n                msub.appendChild(mname)\n                msub.appendChild(join(subs))\n                x.appendChild(msub)\n        else:\n            if len(subs) == 0:\n                msup = self.dom.createElement('msup')\n                msup.appendChild(mname)\n                msup.appendChild(join(supers))\n                x.appendChild(msup)\n            else:\n                msubsup = self.dom.createElement('msubsup')\n                msubsup.appendChild(mname)\n                msubsup.appendChild(join(subs))\n                msubsup.appendChild(join(supers))\n                x.appendChild(msubsup)\n        return x\n\n    def _print_MatrixSymbol(self, sym):\n\"\"\"\n\ns2 = s[:m.start()] + sym_block + s[m.end():]\n\n# 2) Patch MathMLPrinterBase.doprint to unwrap invalid <mi><msub/...>...</...></mi> when serializing.\n#    This keeps the internal DOM (used by tests) unchanged but fixes the generated MathML string.\nneedle = \"    def doprint(self, expr):\\n\"\ni = s2.find(needle)\nif i == -1:\n    raise SystemExit(\"Could not find doprint definition.\")\n# Find the end of doprint by locating the next \"def \" at same indent level after it.\nstart = i\nm2 = re.search(r\"(?ms)^    def doprint\\(self, expr\\):\\n(.*?)\\n^    def \", s2[start:])\nif not m2:\n    raise SystemExit(\"Could not isolate doprint body for replacement.\")\nold_block = s2[start:start+m2.end()-len(\"    def \")]  # include up to just before next def keyword\n# Build new doprint with postprocessing\nnew_doprint = \"\"\"    def doprint(self, expr):\n        \\\"\"\"\n        Prints the expression as MathML.\n        \\\"\"\"\n        mathML = Printer._print(self, expr)\n\n        # NOTE: The presentation MathML printer historically wraps scripted identifiers\n        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.\n        # Some renderers (e.g. Safari) may render the identifier as invisible.\n        # We keep the internal DOM structure for backward compatibility, but fix the\n        # serialized output by unwrapping these invalid <mi> wrappers.\n        from xml.dom import Node\n\n        def _element_children(n):\n            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]\n\n        def _has_nonempty_text(n):\n            return any((c.nodeType == Node.TEXT_NODE and getattr(c, \"data\", \"\").strip()) for c in n.childNodes)\n\n        def _unwrap_invalid_mi(node):\n            # Post-order traversal so children are handled first.\n            for c in list(_element_children(node)):\n                _unwrap_invalid_mi(c)\n\n            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':\n                return node\n\n            elems = _element_children(node)\n            if _has_nonempty_text(node):\n                return node\n\n            if len(elems) != 1:\n                return node\n\n            child = elems[0]\n            if child.tagName not in ('msub', 'msup', 'msubsup'):\n                return node\n\n            # Preserve mathvariant by moving it to the base <mi> inside the script element.\n            if node.hasAttribute('mathvariant'):\n                variant = node.getAttribute('mathvariant')\n                base_elems = _element_children(child)\n                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):\n                    base_elems[0].setAttribute('mathvariant', variant)\n\n            if node.parentNode is None:\n                return child\n            node.parentNode.replaceChild(child, node)\n            return child\n\n        mathML = _unwrap_invalid_mi(mathML)\n\n        unistr = mathML.toxml()\n        xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')\n        res = xmlbstr.decode()\n        return res\n\n\"\"\"\n# Replace existing doprint function block precisely\ns3 = re.sub(r\"(?ms)^    def doprint\\(self, expr\\):\\n.*?\\n(?=^    def )\", new_doprint, s2, count=1)\nif s3 == s2:\n    raise SystemExit(\"Failed to replace doprint block (no change).\")\n\np.write_text(s3, encoding=\"utf-8\")\nprint(\"Patched sympy/printing/mathml.py (restored _print_Symbol wrapper; added doprint unwrapping).\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765478982,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 14841,
+            "completion_tokens": 3749,
+            "total_tokens": 18590,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 2096,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 12928
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.034954149999999996
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nPatched sympy/printing/mathml.py (restored _print_Symbol wrapper; added doprint unwrapping).\n</output>",
+      "timestamp": 1765479050.7339826
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to verify two things: (1) the tests that inspect the internal DOM structure should pass again because `_print_Symbol` returns an outer `<mi>` wrapper; and (2) the string returned by `sympy.mathml(..., printer='presentation')` should no longer contain invalid `<mi><msub/...>` nesting, fixing Safari invisibility. I\u2019ll rerun the MathML tests first.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+      "timestamp": 1765479052.7811177,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2VsVToQ8vNagB68sAl8dpWarQc",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now I need to verify two things: (1) the tests that inspect the internal DOM structure should pass again because `_print_Symbol` returns an outer `<mi>` wrapper; and (2) the string returned by `sympy.mathml(..., printer='presentation')` should no longer contain invalid `<mi><msub/...>` nesting, fixing Safari invisibility. I\u2019ll rerun the MathML tests first.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479051,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 16535,
+            "completion_tokens": 114,
+            "total_tokens": 16649,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 9728
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01521065
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>4</returncode>\n<output>\nImportError while loading conftest '/testbed/conftest.py'.\nconftest.py:11: in <module>\n    from sympy.utilities.runtests import setup_pprint, _get_doctest_blacklist\nsympy/__init__.py:60: in <module>\n    from .polys import *\nsympy/polys/__init__.py:5: in <module>\n    from . import polytools\nsympy/polys/polytools.py:18: in <module>\n    from sympy.polys.constructor import construct_domain\nsympy/polys/constructor.py:6: in <module>\n    from sympy.polys.domains import ZZ, QQ, EX\nsympy/polys/domains/__init__.py:9: in <module>\n    from . import finitefield\nsympy/polys/domains/finitefield.py:6: in <module>\n    from sympy.polys.domains.groundtypes import SymPyInteger\nsympy/polys/domains/groundtypes.py:13: in <module>\n    from .pythonrational import PythonRational\nsympy/polys/domains/pythonrational.py:12: in <module>\n    from sympy.printing.defaults import DefaultPrinting\nsympy/printing/__init__.py:11: in <module>\n    from .mathml import mathml, print_mathml\nE     File \"/testbed/sympy/printing/mathml.py\", line 851\nE       (self, sym):\nE   IndentationError: expected an indented block\n</output>",
+      "timestamp": 1765479053.7571914
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The test run failed due to an IndentationError in `sympy/printing/mathml.py` near line ~851, likely introduced by my regex-based edit around the `_print_MatrixSymbol` method signature. I need to inspect that region to see what got malformed so I can fix the indentation/syntax.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '830,880p'\n```",
+      "timestamp": 1765479057.4084306,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2XzoiOoDgS0wPx6jB2QorfUDjR",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The test run failed due to an IndentationError in `sympy/printing/mathml.py` near line ~851, likely introduced by my regex-based edit around the `_print_MatrixSymbol` method signature. I need to inspect that region to see what got malformed so I can fix the indentation/syntax.\n\n```bash\ncd /testbed && nl -ba sympy/printing/mathml.py | sed -n '830,880p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479053,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 17000,
+            "completion_tokens": 148,
+            "total_tokens": 17148,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 43,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 13952
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0083776
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   830\t                x.appendChild(self.dom.createTextNode(name))\n   831\t            else:\n   832\t                msub = self.dom.createElement('msub')\n   833\t                msub.appendChild(mname)\n   834\t                msub.appendChild(join(subs))\n   835\t                x.appendChild(msub)\n   836\t        else:\n   837\t            if len(subs) == 0:\n   838\t                msup = self.dom.createElement('msup')\n   839\t                msup.appendChild(mname)\n   840\t                msup.appendChild(join(supers))\n   841\t                x.appendChild(msup)\n   842\t            else:\n   843\t                msubsup = self.dom.createElement('msubsup')\n   844\t                msubsup.appendChild(mname)\n   845\t                msubsup.appendChild(join(subs))\n   846\t                msubsup.appendChild(join(supers))\n   847\t                x.appendChild(msubsup)\n   848\t        return x\n   849\t\n   850\t    def _print_MatrixSymbol(self, sym):\n   851\t(self, sym):\n   852\t        return self._print_Symbol(sym, style=self._settings['mat_symbol_style'])\n   853\t\n   854\t    _print_RandomSymbol = _print_Symbol\n   855\t\n   856\t    def _print_Pow(self, e):\n   857\t        # Here we use root instead of power if the exponent is the reciprocal of an integer\n   858\t        if e.exp.is_negative or len(str(e.base)) > 1:\n   859\t            mrow = self.dom.createElement('mrow')\n   860\t            x = self.dom.createElement('mfenced')\n   861\t            x.appendChild(self._print(e.base))\n   862\t            mrow.appendChild(x)\n   863\t            x = self.dom.createElement('msup')\n   864\t            x.appendChild(mrow)\n   865\t            x.appendChild(self._print(e.exp))\n   866\t            return x\n   867\t\n   868\t        if e.exp.is_Rational and e.exp.p == 1 and self._settings['root_notation']:\n   869\t            if e.exp.q == 2:\n   870\t                x = self.dom.createElement('msqrt')\n   871\t                x.appendChild(self._print(e.base))\n   872\t            if e.exp.q != 2:\n   873\t                x = self.dom.createElement('mroot')\n   874\t                x.appendChild(self._print(e.base))\n   875\t                x.appendChild(self._print(e.exp.q))\n   876\t            return x\n   877\t\n   878\t        x = self.dom.createElement('msup')\n   879\t        x.appendChild(self._print(e.base))\n   880\t        x.appendChild(self._print(e.exp))\n</output>",
+      "timestamp": 1765479057.7501273
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There\u2019s a stray line ` (self, sym):` at line 851 that breaks indentation. It likely came from my regex replacement that duplicated part of the function signature. I should remove that exact line so `_print_MatrixSymbol` is defined correctly. I\u2019ll delete line 851.\n\n```bash\ncd /testbed && sed -i '851d' sympy/printing/mathml.py\n```",
+      "timestamp": 1765479059.70906,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2cVWNrWeb5oan9wlqs4UMdMZyF",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: There\u2019s a stray line ` (self, sym):` at line 851 that breaks indentation. It likely came from my regex replacement that duplicated part of the function signature. I should remove that exact line so `_print_MatrixSymbol` is defined correctly. I\u2019ll delete line 851.\n\n```bash\ncd /testbed && sed -i '851d' sympy/printing/mathml.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479058,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 17730,
+            "completion_tokens": 90,
+            "total_tokens": 17820,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0322875
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479060.073392
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now that the syntax error should be fixed, I\u2019ll rerun the MathML tests to confirm they pass and that my changes didn\u2019t introduce other issues.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+      "timestamp": 1765479062.0371482,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2e58yTD1pDIo02GRbNvMwyyv30",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now that the syntax error should be fixed, I\u2019ll rerun the MathML tests to confirm they pass and that my changes didn\u2019t introduce other issues.\n\n```bash\ncd /testbed && pytest -q sympy/printing/tests/test_mathml.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479060,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 17842,
+            "completion_tokens": 60,
+            "total_tokens": 17902,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0320635
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n.......................................                                  [100%]\n=============================== warnings summary ===============================\n../opt/miniconda3/envs/testbed/lib/python3.9/site-packages/_pytest/config/__init__.py:1474\n  /opt/miniconda3/envs/testbed/lib/python3.9/site-packages/_pytest/config/__init__.py:1474: PytestConfigWarning: Unknown config option: doctestplus\n  \n    self._warn_or_fail_if_strict(f\"Unknown config option: {key}\\n\")\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n39 passed, 1 warning in 0.57s\n</output>",
+      "timestamp": 1765479063.7845652
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: With tests passing, I now need to confirm the actual reported issue is fixed: `sympy.mathml(expr, printer='presentation')` should not output invalid `<mi><msub>...</msub></mi>` nesting for `x2`, and thus Safari should render it. I\u2019ll print the MathML string for the reproduction case again and ensure it contains `<msub><mi>x</mi><mi>2</mi></msub>` without an outer `<mi>` around it.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))\"\n```",
+      "timestamp": 1765479066.6804774,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2iQ6ekJOBNnXKYCDnKrNXFUYsf",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: With tests passing, I now need to confirm the actual reported issue is fixed: `sympy.mathml(expr, printer='presentation')` should not output invalid `<mi><msub>...</msub></mi>` nesting for `x2`, and thus Safari should render it. I\u2019ll print the MathML string for the reproduction case again and ensure it contains `<msub><mi>x</mi><mi>2</mi></msub>` without an outer `<mi>` around it.\n\n```bash\ncd /testbed && python -c \"import sympy as sp; x2,y,z=sp.symbols('x2 y z'); expr=x2*z+x2**3; print(sp.mathml(expr, printer='presentation'))\"\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479064,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 18062,
+            "completion_tokens": 160,
+            "total_tokens": 18222,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 17792
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.005826099999999999
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n<mrow><msup><mrow><mfenced><msub><mi>x</mi><mi>2</mi></msub></mfenced></mrow><mn>3</mn></msup><mo>+</mo><mrow><msub><mi>x</mi><mi>2</mi></msub><mo>&InvisibleTimes;</mo><mi>z</mi></mrow></mrow>\n</output>",
+      "timestamp": 1765479067.3390443
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The output looks correct for the reported case. As an extra sanity check, I\u2019ll confirm that calling the printer object directly (used by tests) still returns the wrapped structure, while the string output is unwrapped\u2014this ensures backward compatibility while fixing Safari. I\u2019ll print both forms for `Symbol('x_2')` in a short snippet.\n\n```bash\ncd /testbed && python - <<'PY'\nimport sympy as sp\nfrom sympy.printing.mathml import MathMLPresentationPrinter\nmpp = MathMLPresentationPrinter()\ns = sp.Symbol(\"x_2\")\ndom = mpp._print(s)\nprint(\"DOM nodeName:\", dom.nodeName, \"child0:\", dom.childNodes[0].nodeName)\nprint(\"string:\", sp.mathml(s, printer='presentation'))\nPY\n```",
+      "timestamp": 1765479071.592737,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2l0TuCCat22JfkNN6wGQXfYLYJ",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The output looks correct for the reported case. As an extra sanity check, I\u2019ll confirm that calling the printer object directly (used by tests) still returns the wrapped structure, while the string output is unwrapped\u2014this ensures backward compatibility while fixing Safari. I\u2019ll print both forms for `Symbol('x_2')` in a short snippet.\n\n```bash\ncd /testbed && python - <<'PY'\nimport sympy as sp\nfrom sympy.printing.mathml import MathMLPresentationPrinter\nmpp = MathMLPresentationPrinter()\ns = sp.Symbol(\"x_2\")\ndom = mpp._print(s)\nprint(\"DOM nodeName:\", dom.nodeName, \"child0:\", dom.childNodes[0].nodeName)\nprint(\"string:\", sp.mathml(s, printer='presentation'))\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479067,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 18332,
+            "completion_tokens": 174,
+            "total_tokens": 18506,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11520
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.016373
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nDOM nodeName: mi child0: msub\nstring: <msub><mi>x</mi><mi>2</mi></msub>\n</output>",
+      "timestamp": 1765479072.3513854
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The fix is in place, tests pass, and serialization unwrapping behaves as intended. I should now review the diff to ensure only source code changed (non-test), and then submit.\n\n```bash\ncd /testbed && git diff\n```",
+      "timestamp": 1765479074.102149,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg2qi02aojdXKhhmcIy5yJYI6Cc3",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The fix is in place, tests pass, and serialization unwrapping behaves as intended. I should now review the diff to ensure only source code changed (non-test), and then submit.\n\n```bash\ncd /testbed && git diff\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479072,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 18559,
+            "completion_tokens": 57,
+            "total_tokens": 18616,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11264
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01553545
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndiff --git a/sympy/printing/mathml.py b/sympy/printing/mathml.py\nindex 3f8b8d49e0..8a6c4b82c8 100644\n--- a/sympy/printing/mathml.py\n+++ b/sympy/printing/mathml.py\n@@ -59,6 +59,53 @@ def doprint(self, expr):\n         Prints the expression as MathML.\n         \"\"\"\n         mathML = Printer._print(self, expr)\n+\n+        # NOTE: The presentation MathML printer historically wraps scripted identifiers\n+        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.\n+        # Some renderers (e.g. Safari) may render the identifier as invisible.\n+        # We keep the internal DOM structure for backward compatibility, but fix the\n+        # serialized output by unwrapping these invalid <mi> wrappers.\n+        from xml.dom import Node\n+\n+        def _element_children(n):\n+            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]\n+\n+        def _has_nonempty_text(n):\n+            return any((c.nodeType == Node.TEXT_NODE and getattr(c, \"data\", \"\").strip()) for c in n.childNodes)\n+\n+        def _unwrap_invalid_mi(node):\n+            # Post-order traversal so children are handled first.\n+            for c in list(_element_children(node)):\n+                _unwrap_invalid_mi(c)\n+\n+            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':\n+                return node\n+\n+            elems = _element_children(node)\n+            if _has_nonempty_text(node):\n+                return node\n+\n+            if len(elems) != 1:\n+                return node\n+\n+            child = elems[0]\n+            if child.tagName not in ('msub', 'msup', 'msubsup'):\n+                return node\n+\n+            # Preserve mathvariant by moving it to the base <mi> inside the script element.\n+            if node.hasAttribute('mathvariant'):\n+                variant = node.getAttribute('mathvariant')\n+                base_elems = _element_children(child)\n+                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):\n+                    base_elems[0].setAttribute('mathvariant', variant)\n+\n+            if node.parentNode is None:\n+                return child\n+            node.parentNode.replaceChild(child, node)\n+            return child\n+\n+        mathML = _unwrap_invalid_mi(mathML)\n+\n         unistr = mathML.toxml()\n         xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')\n         res = xmlbstr.decode()\n@@ -741,7 +788,6 @@ def _print_Sum(self, e):\n             mrow.appendChild(fence)\n \n         return mrow\n-\n     def _print_Symbol(self, sym, style='plain'):\n         x = self.dom.createElement('mi')\n \n</output>",
+      "timestamp": 1765479089.870164
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The diff shows only the intended source change in sympy/printing/mathml.py. I\u2019m ready to stage and provide the final submission diff per instructions.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+      "timestamp": 1765479091.3757157,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg38mGgIGYcGeqzFGVfV8Q6A50DI",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The diff shows only the intended source change in sympy/printing/mathml.py. I\u2019m ready to stage and provide the final submission diff per instructions.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479090,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 19308,
+            "completion_tokens": 66,
+            "total_tokens": 19374,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 18432
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0056826
+      }
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/sympy/printing/mathml.py b/sympy/printing/mathml.py\nindex 3f8b8d49e0..8a6c4b82c8 100644\n--- a/sympy/printing/mathml.py\n+++ b/sympy/printing/mathml.py\n@@ -59,6 +59,53 @@ def doprint(self, expr):\n         Prints the expression as MathML.\n         \"\"\"\n         mathML = Printer._print(self, expr)\n+\n+        # NOTE: The presentation MathML printer historically wraps scripted identifiers\n+        # like x_2 or x^2 as <mi><msub>...</msub></mi>, which is not valid MathML.\n+        # Some renderers (e.g. Safari) may render the identifier as invisible.\n+        # We keep the internal DOM structure for backward compatibility, but fix the\n+        # serialized output by unwrapping these invalid <mi> wrappers.\n+        from xml.dom import Node\n+\n+        def _element_children(n):\n+            return [c for c in n.childNodes if c.nodeType == Node.ELEMENT_NODE]\n+\n+        def _has_nonempty_text(n):\n+            return any((c.nodeType == Node.TEXT_NODE and getattr(c, \"data\", \"\").strip()) for c in n.childNodes)\n+\n+        def _unwrap_invalid_mi(node):\n+            # Post-order traversal so children are handled first.\n+            for c in list(_element_children(node)):\n+                _unwrap_invalid_mi(c)\n+\n+            if node.nodeType != Node.ELEMENT_NODE or node.tagName != 'mi':\n+                return node\n+\n+            elems = _element_children(node)\n+            if _has_nonempty_text(node):\n+                return node\n+\n+            if len(elems) != 1:\n+                return node\n+\n+            child = elems[0]\n+            if child.tagName not in ('msub', 'msup', 'msubsup'):\n+                return node\n+\n+            # Preserve mathvariant by moving it to the base <mi> inside the script element.\n+            if node.hasAttribute('mathvariant'):\n+                variant = node.getAttribute('mathvariant')\n+                base_elems = _element_children(child)\n+                if base_elems and base_elems[0].tagName == 'mi' and not base_elems[0].hasAttribute('mathvariant'):\n+                    base_elems[0].setAttribute('mathvariant', variant)\n+\n+            if node.parentNode is None:\n+                return child\n+            node.parentNode.replaceChild(child, node)\n+            return child\n+\n+        mathML = _unwrap_invalid_mi(mathML)\n+\n         unistr = mathML.toxml()\n         xmlbstr = unistr.encode('ascii', 'xmlcharrefreplace')\n         res = xmlbstr.decode()\n@@ -741,7 +788,6 @@ def _print_Sum(self, e):\n             mrow.appendChild(fence)\n \n         return mrow\n-\n     def _print_Symbol(self, sym, style='plain'):\n         x = self.dom.createElement('mi')\n \n",
+      "timestamp": 1765479093.589661
+    }
+  ],
+  "trajectory_format": "mini-swe-agent-1",
+  "instance_id": "sympy__sympy-15976"
+}

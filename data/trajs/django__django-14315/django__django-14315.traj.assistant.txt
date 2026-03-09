@@ -1,0 +1,60 @@
+THOUGHT: I need to locate the database client runshell implementation and the recent change mentioned in the PR description. First I’ll inspect the repository structure and search for the relevant database client code (likely under django/db/backends/*/client.py), then identify where env handling returns `{}` vs `None`.
+
+```bash
+cd /testbed && ls -ლა && rg -n "runshell|DatabaseClient|env\s*=" django/db/backends -S
+```
+
+THOUGHT: The previous `ls` failed due to an invalid flag (likely a non-ASCII character). I’ll rerun with standard `-la` and keep the ripgrep search to find where `runshell`/`DatabaseClient` and `env` are handled in backend client code.
+
+```bash
+cd /testbed && ls -la && rg -n "runshell|DatabaseClient|env\s*=" django/db/backends -S
+```
+
+THOUGHT: `rg` isn’t available in this environment, so I’ll use `grep -R` to find the `runshell` implementation and any `env=` handling in Django’s database backend client modules, especially PostgreSQL.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='.git' -E "def runshell|class DatabaseClient|env\s*=" django/db/backends
+```
+
+THOUGHT: The grep results show PostgreSQL’s client explicitly sets `env = {}` which is likely the regression: an empty dict is falsy so the base client won’t merge `os.environ`, but it still passes `{}` to `subprocess.run`, wiping the environment. Next I’ll inspect `django/db/backends/postgresql/client.py` and the base client to confirm the control flow and decide the minimal fix (probably use `None` instead of `{}` when there are no env overrides).
+
+```bash
+cd /testbed && nl -ba django/db/backends/postgresql/client.py | sed -n '1,140p'
+```
+
+THOUGHT: I’ve confirmed PostgreSQL returns an empty dict for `env`. In `BaseDatabaseClient.runshell()`, an empty dict won’t trigger merging with `os.environ`, but it will still be passed to `subprocess.run(env=...)`, resulting in a wiped environment. Next I’ll inspect the base implementation to ensure this is the exact behavior and then adjust PostgreSQL to return `None` when no env overrides exist (or `env or None`), matching other backends.
+
+```bash
+cd /testbed && nl -ba django/db/backends/base/client.py | sed -n '1,120p'
+```
+
+Need to keep one command. We'll view other clients maybe in one command using sed.
+THOUGHT: To implement a fix consistent with the rest of the codebase, I want to see how other backends structure `settings_to_cmd_args_env()`—especially how they return `env` as `None` when there are no overrides. I’ll inspect the MySQL, SQLite, and Oracle client implementations before making the PostgreSQL change.
+
+```bash
+cd /testbed && nl -ba django/db/backends/mysql/client.py | sed -n '1,120p' && echo "----" && nl -ba django/db/backends/sqlite3/client.py | sed -n '1,120p' && echo "----" && nl -ba django/db/backends/oracle/client.py | sed -n '1,160p'
+```
+
+THOUGHT: The bug is that PostgreSQL’s `settings_to_cmd_args_env()` always returns an empty dict for `env`. In `BaseDatabaseClient.runshell()`, only truthy `env` values are merged with `os.environ`, but the empty dict is still passed through to `subprocess.run(env=env)`, resulting in an empty environment. The minimal, consistent fix (matching other backends) is to return `None` when no environment overrides are needed, i.e., `return args, env or None`.
+
+```bash
+cd /testbed && sed -i 's/return args, env$/return args, env or None/' django/db/backends/postgresql/client.py
+```
+
+THOUGHT: Now I need to confirm the change applied correctly and didn’t introduce formatting issues. I’ll display the relevant portion of the PostgreSQL client file around the return statement.
+
+```bash
+cd /testbed && nl -ba django/db/backends/postgresql/client.py | sed -n '30,80p'
+```
+
+THOUGHT: I should sanity-check that PostgreSQL’s `settings_to_cmd_args_env()` now returns `None` (not `{}`) when no env overrides are set, and still returns a dict when e.g. a password is provided. I’ll run a small Python snippet to exercise the method directly.
+
+```bash
+cd /testbed && python -c "from django.db.backends.postgresql.client import DatabaseClient as C; s={'NAME':'db','USER':'','PASSWORD':'','HOST':'','PORT':'','OPTIONS':{}}; print(C.settings_to_cmd_args_env(s, [])[1]); s['PASSWORD']='secret'; print(C.settings_to_cmd_args_env(s, [])[1])"
+```
+
+THOUGHT: The fix is implemented and verified with a quick runtime check. Next I’ll stage the change and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

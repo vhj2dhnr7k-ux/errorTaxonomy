@@ -1,0 +1,199 @@
+THOUGHT: I need to inspect the repository structure to locate the relevant xarray source files (likely under xarray/core/dataset.py) and set up a small repro script. First I’ll list the contents of the working directory to confirm where the code lives.
+
+```bash
+ls -la
+```
+
+THOUGHT: The failure is reported in xarray/core/dataset.py around where `DataVariables` computes its length/representation based on `_variables` and `_coord_names`. I’ll open that area with line numbers to understand the current assumptions and locate the buggy `__len__` logic.
+
+```bash
+nl -ba xarray/core/dataset.py | sed -n '320,420p'
+```
+
+THOUGHT: The crash comes from `DataVariables.__len__` returning a negative number when `len(_coord_names) > len(_variables)`, which violates Python’s `__len__` contract and triggers `ValueError: __len__() should return >= 0`. `__len__` should instead count only those keys in `_variables` that are not coordinates (consistent with `__iter__`). I’ll patch `__len__` in `xarray/core/dataset.py` to compute the length via the keys-view set difference, which is correct even if `_coord_names` contains names not present in `_variables`.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("xarray/core/dataset.py")
+text = path.read_text()
+
+pattern = r"""
+def\ __len__\(self\)\ ->\ int:\n
+(\s+)return\ len\(self\._dataset\._variables\)\ -\ len\(self\._dataset\._coord_names\)\n
+"""
+replacement = r"""
+def __len__(self) -> int:
+\1# Count only variables that are not coordinates. _coord_names may include
+\1# names that are not present in _variables (e.g., after index operations),
+\1# so we cannot subtract lengths directly.
+\1return len(self._dataset._variables.keys() - self._dataset._coord_names)
+"""
+
+new_text, n = re.subn(pattern, replacement, text, flags=re.VERBOSE)
+if n != 1:
+    raise SystemExit(f"Expected to replace 1 occurrence, replaced {n}")
+path.write_text(new_text)
+print("Patched DataVariables.__len__")
+PY
+```
+
+THOUGHT: Now that `__len__` no longer returns a negative value, I should reproduce the original MVCE to ensure the error is gone and that repr/operations work. I’ll run the provided snippet against the local checkout.
+
+```bash
+python - <<'PY'
+import xarray as xr
+
+ds = xr.Dataset(coords={"a": ("x", [1, 2, 3]), "b": ("x", ["a", "b", "c"])})
+out = ds.set_index(z=["a", "b"]).reset_index("z", drop=True)
+
+print(out)
+print("data_vars len:", len(out.data_vars))
+print("coord_names:", sorted(out._coord_names))
+print("variables:", sorted(out._variables))
+PY
+```
+
+THOUGHT: My regex-based patch likely introduced inconsistent indentation (e.g., mixing spaces or misaligned block), causing an `IndentationError` at the next method definition. I need to inspect the exact lines around `DataVariables.__len__` to correct indentation to match surrounding code.
+
+```bash
+nl -ba xarray/core/dataset.py | sed -n '350,390p'
+```
+
+THOUGHT: The `def __len__` got dedented to column 0, breaking the class indentation. I’ll fix this by reindenting lines 367-373 to align with other methods (4 spaces for method def, 8 for body). I’ll use a small Python edit to replace the malformed block with the correctly indented one.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("xarray/core/dataset.py")
+lines = path.read_text().splitlines(True)
+
+start = None
+end = None
+for i, line in enumerate(lines):
+    if line.strip() == "def __len__(self) -> int:" and (i == 0 or not lines[i-1].startswith("    ")):
+        start = i
+        # find end at next method def with 4-space indent
+        for j in range(i+1, len(lines)):
+            if lines[j].startswith("    def __contains__"):
+                end = j
+                break
+        break
+
+if start is None or end is None:
+    raise SystemExit("Could not locate malformed __len__ block")
+
+replacement = [
+    "    def __len__(self) -> int:\n",
+    "        # Count only variables that are not coordinates. _coord_names may include\n",
+    "        # names that are not present in _variables (e.g., after index operations),\n",
+    "        # so we cannot subtract lengths directly.\n",
+    "        return len(self._dataset._variables.keys() - self._dataset._coord_names)\n",
+    "\n",
+]
+
+lines[start:end] = replacement
+path.write_text("".join(lines))
+print("Fixed indentation for DataVariables.__len__")
+PY
+```
+
+THOUGHT: My previous fixer didn’t find the malformed block because the line before `def __len__` is whitespace that still starts with spaces, so my heuristic failed. I’ll now directly search for a line that starts at column 0 with `def __len__` and replace everything up to the properly-indented `def __contains__` with a correctly indented `__len__` method.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+
+path = Path("xarray/core/dataset.py")
+lines = path.read_text().splitlines(True)
+
+start = None
+end = None
+for i, line in enumerate(lines):
+    if line.startswith("def __len__(self) -> int:"):
+        start = i
+        for j in range(i + 1, len(lines)):
+            if lines[j].startswith("    def __contains__"):
+                end = j
+                break
+        break
+
+if start is None or end is None:
+    raise SystemExit(f"Could not locate malformed __len__ block (start={start}, end={end})")
+
+replacement = [
+    "    def __len__(self) -> int:\n",
+    "        # Count only variables that are not coordinates. _coord_names may include\n",
+    "        # names that are not present in _variables (e.g., after index operations),\n",
+    "        # so we cannot subtract lengths directly.\n",
+    "        return len(self._dataset._variables.keys() - self._dataset._coord_names)\n",
+    "\n",
+]
+
+lines[start:end] = replacement
+path.write_text("".join(lines))
+print("Rewrote malformed DataVariables.__len__ block")
+PY
+```
+
+THOUGHT: With indentation repaired, I’ll re-run the MVCE to confirm the original `ValueError` is gone and that `len(data_vars)` is sensible even when coord names exceed variables.
+
+```bash
+python - <<'PY'
+import xarray as xr
+
+ds = xr.Dataset(coords={"a": ("x", [1, 2, 3]), "b": ("x", ["a", "b", "c"])})
+out = ds.set_index(z=["a", "b"]).reset_index("z", drop=True)
+
+print(out)
+print("data_vars len:", len(out.data_vars))
+print("data_vars keys:", list(out.data_vars))
+print("coord_names:", sorted(out._coord_names))
+print("variables:", sorted(out._variables))
+PY
+```
+
+THOUGHT: The MVCE now works and shows the problematic state: `_coord_names` includes 'z' even though `_variables` does not. Our new `__len__` returns 0 correctly. I should quickly ensure `len(data_vars)` is still correct for normal datasets and doesn’t regress performance too badly. A simple sanity check: dataset with 2 data vars and 1 coord -> len should be 2. I’ll run a quick snippet.
+
+```bash
+python - <<'PY'
+import xarray as xr
+ds = xr.Dataset(data_vars={"u": ("x", [1,2]), "v": ("x", [3,4])}, coords={"x": [0,1]})
+print("len(data_vars) =", len(ds.data_vars))
+print("keys =", list(ds.data_vars))
+PY
+```
+
+THOUGHT: Before submitting, I want to inspect the final `DataVariables` section to ensure indentation and formatting are clean and that only the intended `__len__` change remains.
+
+```bash
+nl -ba xarray/core/dataset.py | sed -n '354,390p'
+```
+
+THOUGHT: There’s an extra whitespace-only line inside `DataVariables` (line 367) that could be left from the earlier indentation mishap. I’ll clean it up by replacing that whitespace-only blank line with a true blank line, keeping the diff minimal and the formatting consistent.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+path = Path("xarray/core/dataset.py")
+text = path.read_text()
+text2 = text.replace("\n\t    \n", "\n\n").replace("\n    \n    def __len__", "\n\n    def __len__")
+path.write_text(text2)
+print("Cleaned whitespace around DataVariables.__len__")
+PY
+```
+
+THOUGHT: Now I’ll check the same section again to confirm the whitespace is clean and indentation is correct, then I’ll be ready to stage and submit the change.
+
+```bash
+nl -ba xarray/core/dataset.py | sed -n '360,378p'
+```
+
+THOUGHT: The code now looks correct. I’ll prepare the final submission by staging all changes and showing the diff so it’s clear only the intended non-test change was made.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

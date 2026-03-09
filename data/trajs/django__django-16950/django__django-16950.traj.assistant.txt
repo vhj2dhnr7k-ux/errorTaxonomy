@@ -1,0 +1,128 @@
+THOUGHT: I need to inspect the codebase to find where Django’s admin inline formsets handle `to_field` (especially when the parent has a non-PK field named `id` with a default). First I’ll look at the repository structure under `/testbed` to confirm we’re working in a Django source checkout and locate the relevant modules (likely `django/forms/models.py` and/or `django/contrib/admin/*`).
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: To fix this generally, I first need to locate the Django source code path responsible for admin inline formset handling of `ForeignKey(to_field=...)` and any assumptions about `.id` vs `.pk`. I’ll search the Django codebase for inline/`to_field` related logic, especially `InlineForeignKeyField`, which is commonly involved in admin inlines.
+
+```bash
+cd /testbed && rg -n "InlineForeignKeyField|to_field" django/contrib/admin django/forms
+```
+
+THOUGHT: `ripgrep` isn’t available here, so I’ll use `grep -RIn` to find where Django defines/uses `InlineForeignKeyField` and handles `to_field`. That should lead to the code path that sets the parent key value during inline formset validation/saving.
+
+```bash
+cd /testbed && grep -RInE "InlineForeignKeyField|to_field" django/contrib/admin django/forms | head -n 200
+```
+
+THOUGHT: The grep results point to a suspicious block in `django/forms/models.py` where inline formsets set `to_field` and then, if that field has a default, explicitly set it to `None` on the parent instance. That matches the reported symptom (UUID `id` default becomes `NULL` when saving with inlines). Next I’ll open that section of the file to understand the intent and determine the correct fix.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1120,1225p'
+```
+
+THOUGHT: I need to understand why `BaseInlineFormSet.add_fields()` is clearing a parent field with a default when adding a new object, and how `InlineForeignKeyField` uses the parent instance’s attribute as its initial value. I’ll inspect the `InlineForeignKeyField` implementation to confirm what assumptions it makes and what behavior we need to preserve while avoiding nulling non-auto-generated defaults like UUIDs.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1320,1415p'
+```
+THOUGHT: I need to understand why `BaseInlineFormSet.add_fields()` is clearing a parent field with a default when adding a new object, and how `InlineForeignKeyField` uses the parent instance’s attribute as its initial value. I’ll inspect the `InlineForeignKeyField` implementation to confirm what assumptions it makes and what behavior we need to preserve while avoiding nulling non-auto-generated defaults like UUIDs.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1320,1415p'
+```
+THOUGHT: The problematic behavior likely stems from `BaseInlineFormSet.add_fields()` clearing the parent’s key field when it has a default, which breaks UUID defaults used as `to_field` targets for inlines. To craft a correct fix, I need to see how `InlineForeignKeyField` reads the parent instance and uses `to_field` to set `initial`, and what it validates against. I’ll inspect the `InlineForeignKeyField` implementation next.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1320,1415p'
+```
+
+THOUGHT: The bug appears to come from `BaseInlineFormSet.add_fields()` clearing the parent instance’s `to_field` attribute when the parent is being added and that field “has_default()”. For UUID defaults, that wipes the value and later causes a NULL to be used for the inline FK. To fix this properly, I need to read `InlineForeignKeyField` to see how it uses `to_field` for `initial` and validation.
+
+```bash
+cd /testbed && nl -ba django/forms/models.py | sed -n '1320,1415p'
+```
+
+THOUGHT: The inline formset currently clears the parent’s `to_field` value (line 1180+) when the parent is being added and that field has a default. For non-editable UUID defaults used as `to_field`, that wipes the value and leads to NULL FKs (or mismatches across GET/POST). I’ll patch `BaseInlineFormSet.add_fields()` in `django/forms/models.py` to stop nulling the field and instead, on bound POST requests, reuse the submitted inline hidden value to set the parent instance’s `to_field` attribute when it’s a non-editable field with a default. This keeps the parent’s generated value stable and lets inlines validate/save correctly.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/forms/models.py")
+s = path.read_text()
+
+old = """        # If we're adding a new object, ignore a parent's auto-generated key
+        # as it will be regenerated on the save request.
+        if self.instance._state.adding:
+            if kwargs.get("to_field") is not None:
+                to_field = self.instance._meta.get_field(kwargs["to_field"])
+            else:
+                to_field = self.instance._meta.pk
+            if to_field.has_default():
+                setattr(self.instance, to_field.attname, None)
+"""
+
+new = """        # If we're adding a new object and the parent relation uses a non-editable
+        # field with a default (e.g. a UUIDField), preserve the same value across
+        # requests. Otherwise, the parent instance may receive a new default on
+        # each POST and the inline's hidden field value won't match (or the FK
+        # value may be set to NULL).
+        if self.instance._state.adding:
+            if kwargs.get("to_field") is not None:
+                to_field = self.instance._meta.get_field(kwargs["to_field"])
+            else:
+                to_field = self.instance._meta.pk
+            if self.is_bound and to_field.has_default() and not to_field.editable:
+                raw_value = form.data.get(form.add_prefix(name))
+                if raw_value not in (None, ""):
+                    try:
+                        setattr(self.instance, to_field.attname, to_field.to_python(raw_value))
+                    except Exception:
+                        # If conversion fails, leave the instance value unchanged
+                        # and let normal validation handle the mismatch.
+                        pass
+"""
+
+if old not in s:
+    raise SystemExit("Expected block not found; file may have changed.")
+path.write_text(s.replace(old, new))
+print("Patched", path)
+PY
+```
+
+THOUGHT: I should verify the change didn’t introduce syntax errors and that `django/forms/models.py` still compiles. The fastest sanity check is to byte-compile the modified file.
+
+```bash
+cd /testbed && python -m py_compile django/forms/models.py
+```
+
+THOUGHT: To gain confidence and ensure the change aligns with existing expectations, I’ll search the test suite for coverage around `BaseInlineFormSet.add_fields()` / `InlineForeignKeyField` and especially `to_field`, so I can run the most relevant tests next.
+
+```bash
+cd /testbed && grep -RInE "BaseInlineFormSet|InlineForeignKeyField|to_field.*Inline|inline.*to_field" tests | head -n 200
+```
+
+THOUGHT: There are existing tests for inline model formsets with `to_field` in `tests/model_formsets_regress/tests.py`. I’ll run just that test module to ensure my change doesn’t break current behavior and ideally covers the scenario (or at least is close).
+
+```bash
+cd /testbed && python -m pytest -q tests/model_formsets_regress/tests.py
+```
+
+THOUGHT: Pytest isn’t available in this environment. Django’s own test runner should be used instead. I’ll run the targeted Django test label for `model_formsets_regress` to validate that existing inline `to_field` behavior remains correct after the patch.
+
+```bash
+cd /testbed && python tests/runtests.py model_formsets_regress -v 2
+```
+
+THOUGHT: I’ve made a targeted change in `django/forms/models.py`. Now I should review and stage the modification to ensure it’s the only change, then provide the final diff for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff looks correct and limited to the intended fix. Now I’ll stage all changes (should just be this one file) and output the staged diff as required for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

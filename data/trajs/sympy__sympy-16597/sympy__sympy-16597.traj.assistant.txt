@@ -1,0 +1,117 @@
+THOUGHT: I need to locate where assumptions like `even=True` and queries like `.is_finite` are implemented in this codebase. First step is to inspect the repository structure and identify the SymPy assumptions-related modules to investigate.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because the flags included a non-ASCII character. I’ll rerun the directory listing with standard `-la` to inspect the repository structure and find where assumptions code lives.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the SymPy codebase. To fix “even does not imply finite”, I need to find where assumptions implications are defined (likely in the assumptions/logic handlers). I’ll search for the assumption key `even` and see where its inference rules are set up.
+
+```bash
+cd /testbed && rg -n "even" sympy/core/assumptions sympy/assumptions sympy/core | head -n 50
+```
+
+THOUGHT: `rg` (ripgrep) isn’t installed, so I’ll use `grep -R` to locate where `even` is handled in the assumptions system. That should point me to the inference/implication tables or handlers where we can add `even -> finite`.
+
+```bash
+cd /testbed && grep -RIn --line-number "even" sympy/core/assumptions sympy/assumptions sympy/core | head -n 80
+```
+
+THOUGHT: The implication rules for assumptions are likely auto-generated in `sympy/assumptions/ask_generated.py` (it already contains relationships like `Q.integer | ~Q.even`). To make `even=True` imply `finite=True`, I need to inspect that file and see whether `Q.even` currently implies `Q.finite` (or something equivalent like `Q.real` + not infinite). I’ll view the relevant section where `Q.even`’s implied facts are listed.
+
+```bash
+cd /testbed && nl -ba sympy/assumptions/ask_generated.py | sed -n '1,220p'
+```
+
+THOUGHT: `ask_generated.py` is auto-generated and currently shows `Q.even` implies `Q.integer` etc but not `Q.finite`, explaining why `Symbol(..., even=True).is_finite` stays `None`. The fix should be made in the source of known-facts generation (likely `sympy/assumptions/ask.py` where the base facts are listed), not by editing the generated file. Next I’ll inspect `sympy/assumptions/ask.py` around where `Implies(Q.even, ...)` and related implications are defined so I can add a general implication like `Implies(Q.integer, Q.finite)` (or directly `Implies(Q.even, Q.finite)` if that’s the design).
+
+```bash
+cd /testbed && nl -ba sympy/assumptions/ask.py | sed -n '1450,1545p'
+```
+
+THOUGHT: The core implications are defined in `sympy/assumptions/ask.py:get_known_facts()`. To make `even=True` imply `finite=True`, the most general and consistent rule is likely `Implies(Q.integer, Q.finite)` (since `even -> integer`). However, runtime inference is largely driven by the auto-generated `ask_generated.py`, so after updating `get_known_facts()` we should regenerate `ask_generated.py` using `./bin/ask_update.py`. First I’ll inspect that script to confirm how regeneration works and what it touches.
+
+```bash
+cd /testbed && nl -ba bin/ask_update.py | sed -n '1,220p'
+```
+
+THOUGHT: The implication rules for assumptions are defined in `sympy/assumptions/ask.py:get_known_facts()`, and the fast inference tables used by `Symbol(...).is_*` are auto-generated into `sympy/assumptions/ask_generated.py`. Right now `even -> integer` exists, but nothing implies `finite`, so `Symbol('m', even=True).is_finite` stays `None`. The logically consistent general fix is to add `Implies(Q.integer, Q.finite)` (since integers cannot be infinite), then regenerate `ask_generated.py` using the provided `bin/ask_update.py` script.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/assumptions/ask.py")
+s = path.read_text(encoding="utf-8")
+
+old = "        Implies(Q.integer, Q.rational),\n"
+new = "        Implies(Q.integer, Q.finite),\n        Implies(Q.integer, Q.rational),\n"
+
+if new in s:
+    raise SystemExit("Patch already applied")
+if old not in s:
+    raise SystemExit("Target text not found; cannot apply patch safely")
+
+path.write_text(s.replace(old, new, 1), encoding="utf-8")
+PY
+&& python bin/ask_update.py
+```
+
+THOUGHT: The previous attempt failed due to a shell parsing issue around the heredoc terminator and `&&`. I’ll reapply the same change using a single `python -c` one-liner to safely insert `Implies(Q.integer, Q.finite)` into `get_known_facts()` and then regenerate `sympy/assumptions/ask_generated.py` via `bin/ask_update.py`, which is required for the inference tables to reflect the new implication.
+
+```bash
+cd /testbed && python -c "from pathlib import Path; p=Path('sympy/assumptions/ask.py'); s=p.read_text(encoding='utf-8'); old='        Implies(Q.integer, Q.rational),\n'; new='        Implies(Q.integer, Q.finite),\n        Implies(Q.integer, Q.rational),\n'; (new in s) and (_ for _ in ()).throw(SystemExit('Patch already applied')); (old in s) or (_ for _ in ()).throw(SystemExit('Target text not found')); p.write_text(s.replace(old,new,1), encoding='utf-8')" && python bin/ask_update.py
+```
+
+THOUGHT: The code change in `ask.py` is already present, but because the previous combined command exited early, `ask_generated.py` was not regenerated. I need to run `bin/ask_update.py` now so the derived implication tables include `integer -> finite`, which should make `Symbol(..., even=True).is_finite` evaluate to `True`.
+
+```bash
+cd /testbed && python bin/ask_update.py
+```
+
+THOUGHT: Now that the generated assumptions tables have been rebuilt, I should reproduce the original report in a small SymPy session: create a Symbol with `even=True` and check `.is_finite`. This validates that `even -> integer -> finite` inference works and that `.is_finite` is no longer `None`.
+
+```bash
+cd /testbed && python -c "from sympy import Symbol; m=Symbol('m', even=True); print('m.is_even =', m.is_even); print('m.is_finite =', m.is_finite)"
+```
+
+THOUGHT: The change to the `ask` system didn’t affect `Symbol(...).is_finite`, which suggests `.is_finite` is driven by SymPy’s core “old assumptions” inference (not `sympy.assumptions.ask_generated`). Next I need to locate the core assumptions implication tables used by `Symbol.is_finite` and see where `even` implications are encoded so we can add `even -> finite` (or more generally `integer -> finite`) there.
+
+```bash
+cd /testbed && ls -la sympy/core | grep -i assumptions
+```
+
+THOUGHT: The old assumptions system likely lives in `sympy/core/assumptions.py`, which governs `Symbol(...).is_finite`. I’ll inspect that file to find implication logic for properties like `even`, `integer`, and `finite`, then adjust it so `even=True` implies `finite=True` (probably via `integer -> finite`).
+
+```bash
+cd /testbed && nl -ba sympy/core/assumptions.py | sed -n '1,260p'
+```
+
+THOUGHT: `Symbol(...).is_finite` uses SymPy’s core (old) assumptions system in `sympy/core/assumptions.py`, not the `ask` inference tables we regenerated earlier. In that file, `even == integer & !odd` is present, but there is no rule making `integer` (and hence `even`) imply `finite`. The most general and mathematically correct fix is to add `integer -> finite` to `_assume_rules`, which will make even/odd/prime/etc imply finiteness as well.
+
+```bash
+cd /testbed && python -c "from pathlib import Path; p=Path('sympy/core/assumptions.py'); s=p.read_text(encoding='utf-8'); needle=\"    'integer        ->  rational',\\n\"; ins=\"    'integer        ->  finite',\\n\"; (ins in s) and (_ for _ in ()).throw(SystemExit('already patched')); (needle in s) or (_ for _ in ()).throw(SystemExit('anchor not found')); p.write_text(s.replace(needle, needle+\"\\n\"+ins, 1), encoding='utf-8')"
+```
+
+THOUGHT: Now I need to verify the reported behavior: creating a Symbol with `even=True` should deduce `is_finite=True` via `even -> integer -> finite`. I’ll run a quick Python snippet to confirm.
+
+```bash
+cd /testbed && python -c "from sympy import Symbol; m=Symbol('m', even=True); print(m.is_even, m.is_integer, m.is_finite)"
+```
+
+THOUGHT: Before submitting, I want to confirm the new core-assumptions rule is in the expected place and formatted consistently within `_assume_rules`. I’ll print the surrounding lines in `sympy/core/assumptions.py` to ensure `integer -> finite` is present alongside the other implication rules.
+
+```bash
+cd /testbed && nl -ba sympy/core/assumptions.py | sed -n '155,210p'
+```
+
+THOUGHT: I’ve fixed the old assumptions system so that `even=True` implies `finite=True` by adding the general rule `integer -> finite`. Now I should submit the changes. The staged diff will show edits to `sympy/core/assumptions.py` (core fix) and also the earlier `sympy/assumptions/ask.py` plus regenerated `sympy/assumptions/ask_generated.py` (consistency for the newer assumptions/ask system). Time to stage and present the final diff.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

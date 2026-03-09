@@ -1,0 +1,106 @@
+THOUGHT: I need to inspect the repository structure to find where colormap registration and lookup are implemented, then I can reproduce the described name-mismatch bug and patch the relevant source code (non-test files only). First step is to list the files in the working directory.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` failed because the flags included a non-ASCII character. I’ll re-run the directory listing with standard `-la` to inspect the repository layout and locate the relevant matplotlib colormap code.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The traceback suggests `pyplot.set_cmap('my_cmap_name')` ends up storing the *Colormap object's* internal `.name` (here `some_cmap_name`) into `rcParams['image.cmap']`, so later `cm.get_cmap()` (called with no explicit name) tries to look up `some_cmap_name` and fails. To fix this generally, I need to find where `register_cmap`, `get_cmap`, and `pyplot.set_cmap` are implemented in this codebase (likely `lib/matplotlib/cm.py` and `lib/matplotlib/pyplot.py`). Next step: search for these definitions/usages.
+
+```bash
+cd /testbed && rg -n "def register_cmap|def get_cmap|def set_cmap" lib/matplotlib
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -R` to locate the implementations of `register_cmap`, `get_cmap`, and `set_cmap` in the source tree under `lib/matplotlib`.
+
+```bash
+cd /testbed && grep -RIn "def register_cmap\|def get_cmap\|def set_cmap" lib/matplotlib
+```
+
+THOUGHT: To understand why `plt.set_cmap('my_cmap_name')` later causes `get_cmap()` to look up the *colormap object’s* internal `.name` instead of the registered name, I need to inspect the current implementation of `pyplot.set_cmap` (and then likely `cm.register_cmap/get_cmap`). I’ll first view the relevant section in `lib/matplotlib/pyplot.py`.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/pyplot.py | sed -n '2240,2315p'
+```
+
+Need to view cm.py around register and get.
+THOUGHT: The bug stems from `pyplot.set_cmap` storing `cmap.name` into `rcParams['image.cmap']`, which can differ from the registration key. To decide the most consistent fix (update `register_cmap` to synchronize names vs. change `set_cmap` behavior), I need to inspect how `register_cmap` and `_get_cmap/get_cmap` work in `lib/matplotlib/cm.py`.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/cm.py | sed -n '150,320p'
+```
+
+THOUGHT: `register_cmap` delegates to `_colormaps.register(cmap, name=...)`. The fix should likely live in `ColormapRegistry.register`: when a user registers a colormap under an explicit name, the returned/registered colormap should have `.name` consistent with that registration key (or at least the global default `rcParams['image.cmap']` should use the registration key, not the cmap’s internal name). To implement this cleanly and generally (works for `pyplot.set_cmap` and for setting `rcParams` directly), I’ll inspect the implementation of `ColormapRegistry.register` to see how it stores the colormap and whether it already copies/aliases names.
+
+```bash
+cd /testbed && nl -ba lib/matplotlib/cm.py | sed -n '1,150p'
+```
+
+THOUGHT: The registry currently stores a copy of the colormap under the *registration key* but does not synchronize the colormap object’s internal `.name`. As a result, `get_cmap('my_cmap_name')` can return a colormap whose `.name` is still `'some_cmap_name'`, and `pyplot.set_cmap` then writes that internal name into `rcParams['image.cmap']`, breaking subsequent default lookups. The most general, consistent fix is: when registering under an explicit `name`, rename the stored snapshot copy to that name. Then any colormap retrieved from the registry has `.name` equal to the registry key.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("lib/matplotlib/cm.py")
+txt = path.read_text(encoding="utf-8")
+
+old = "        self._cmaps[name] = cmap.copy()\n"
+new = (
+    "        cmap = cmap.copy()\n"
+    "        # Ensure that the colormap's internal name matches the registry key.\n"
+    "        # This keeps pyplot.set_cmap(name) and rcParams['image.cmap'] coherent\n"
+    "        # even if the original Colormap instance had a different .name.\n"
+    "        if getattr(cmap, 'name', None) != name:\n"
+    "            cmap.name = name\n"
+    "        self._cmaps[name] = cmap\n"
+)
+
+if old not in txt:
+    raise SystemExit("Expected target line not found; cm.py likely changed.")
+path.write_text(txt.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the original failure scenario using this repo’s matplotlib (from `lib/`), and confirm that after registering under a different name, `plt.set_cmap('my_cmap_name')` no longer ends up setting `rcParams['image.cmap']` to the colormap’s old internal name. I’ll run a short script with `MPLBACKEND=Agg` and `PYTHONPATH=lib` to avoid GUI requirements.
+
+```bash
+cd /testbed && MPLBACKEND=Agg PYTHONPATH=lib python - <<'PY'
+from matplotlib import cm
+from matplotlib.colors import LinearSegmentedColormap
+import matplotlib.pyplot as plt
+import matplotlib as mpl
+
+my_cmap_data = [
+    [1.5e-03, 4.7e-04, 1.4e-02],
+    [2.3e-03, 1.3e-03, 1.8e-02],
+    [3.3e-03, 2.3e-03, 2.4e-02],
+]
+
+my_cmap = LinearSegmentedColormap.from_list('some_cmap_name', my_cmap_data)
+cm.register_cmap(name='my_cmap_name', cmap=my_cmap)
+
+# Sanity checks.
+c = cm.get_cmap('my_cmap_name')
+print("registry lookup name:", c.name)
+
+plt.set_cmap('my_cmap_name')
+print("rcParams image.cmap:", mpl.rcParams["image.cmap"])
+
+plt.imshow([[1, 1], [2, 2]])
+plt.gcf().canvas.draw()
+print("OK: imshow drew successfully")
+PY
+```
+
+THOUGHT: The fix is implemented; next I should prepare the submission by staging the change and showing the exact diff so it can be reviewed. I’ll run the required submission command to add changes and display the cached diff.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

@@ -1,0 +1,545 @@
+THOUGHT: I need to locate where in this codebase Sphinx resolves/creates cross-reference nodes for annotations (especially `Literal[...]`). First, I’ll inspect the repository structure to identify the likely Sphinx source package and relevant modules (autodoc, annotations, domains/python, nitpicky handling).
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls` invocation appears to have included a non-ASCII dash/flag character (likely a formatting/encoding issue), causing `ls` to treat it as an invalid option. I’ll rerun the directory listing using a safe, explicit flag set.
+
+```bash
+cd /testbed && ls -lA
+```
+
+THOUGHT: This is the Sphinx codebase. The bug is that `Literal[True]` causes nitpicky “missing py:class” warnings, which likely means Sphinx is generating `pending_xref` nodes (reftype=class) for literal *values* inside `Literal[...]`. I’ll search the source for where `Literal` is handled in annotation rendering / typing utilities.
+
+```bash
+cd /testbed && rg -n "Literal(\[|\b)|typing\.Literal|_Literal" sphinx
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available in this environment, so I’ll use `grep -RIn` to locate any code paths that mention `Literal` or `typing.Literal` within Sphinx’s source tree, which should point to the annotation formatting logic that needs adjusting.
+
+```bash
+cd /testbed && grep -RIn --line-number -E 'typing\.Literal|\bLiteral\b|_Literal' sphinx | head -n 50
+```
+
+THOUGHT: The references in `sphinx/util/typing.py` are very likely where Sphinx converts typing annotations (including `Literal`) into cross-reference nodes. I need to inspect the surrounding code to see how `Literal` arguments are rendered and why `True`/`False` become `py:class` references.
+
+```bash
+cd /testbed && nl -ba sphinx/util/typing.py | sed -n '130,260p'
+```
+
+THOUGHT: `restify()` already uses `repr()` for `Literal` args, so the nitpick warning likely comes from the Python domain’s annotation parser creating `py:class` cross-references for tokens like `True` when it sees `Literal[True]`. Next I’ll inspect the Python domain’s `_parse_annotation` implementation to see how it tokenizes and what it classifies as a class reference.
+
+```bash
+cd /testbed && grep -RIn --line-number "_parse_annotation" sphinx/domains/python.py sphinx/domains/python/* 2>/dev/null | head -n 50
+```
+
+THOUGHT: I’ll open the `_parse_annotation` implementation to see how it decides what becomes a `pending_xref` (py:class) and where `True`/`False` might be incorrectly treated as a class name in a `Literal[...]` context.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '1,220p'
+```
+
+THOUGHT: The bug likely comes from `_parse_annotation()` converting every non-empty `nodes.Text` into a `py:class` cross-reference, including `ast.Constant` values like `True` and `False` inside `Literal[...]`. I need to inspect the exact `ast.Constant` handling in `unparse()` to confirm what nodes it emits, so we can mark literals as non-xref-able (e.g., emit a dedicated node type or avoid wrapping them later).
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '110,155p'
+```
+
+Need to issue command to search. We'll use grep for desc_sig_literal or maybe addnodes.desc_sig_literal_string. Let's check addnodes definitions. Use grep.
+THOUGHT: To avoid nitpick treating `True`/`False`/`"x"`/`1` inside `Literal[...]` as `py:class` references, we need `_parse_annotation()` to emit a node type that won’t be post-processed into `type_to_xref()`. Sphinx likely already has signature node classes for literal strings/numbers/booleans. I’ll search the codebase for existing “literal” signature node types (e.g., `desc_sig_literal_*`) to reuse rather than inventing something new.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "desc_sig_.*literal|literal_.*sig|sig_.*literal" sphinx | head -n 50
+```
+
+THOUGHT: I found signature node types for literal numbers/strings/chars in `sphinx/addnodes.py`. Next I need to see what other signature node types exist (e.g., for keywords like `True`, `False`, `None`) and how they’re used in other domains, so the Python domain can render literal constants without turning them into cross-references.
+
+```bash
+cd /testbed && nl -ba sphinx/addnodes.py | sed -n '280,380p'
+```
+
+THOUGHT: The Python domain’s `_parse_annotation()` currently turns every non-empty `nodes.Text` token into a `py:class` cross-reference, which incorrectly includes literal values in `typing.Literal[...]` (e.g., `True`/`False`). I’ll update the annotation AST unparser to detect when we’re inside a `Literal[...]` subscript and, for its arguments, emit dedicated signature “literal/keyword/name” nodes (`desc_sig_keyword`, `desc_sig_literal_*`, `desc_sig_name`) instead of `nodes.Text`. Since only `nodes.Text` gets wrapped into cross-references, this prevents nitpick warnings while still rendering the literal values.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sphinx/domains/python.py
+@@
+ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:
+     """Parse type annotation."""
+-    def unparse(node: ast.AST) -> List[Node]:
++    def is_literal_annotation(node: ast.AST) -> bool:
++        """Check the given node is a Literal type annotation.
++
++        This intentionally matches common spellings like ``Literal[...]``,
++        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.
++        """
++        if isinstance(node, ast.Name):
++            return node.id == 'Literal'
++        elif isinstance(node, ast.Attribute):
++            return node.attr == 'Literal'
++        else:
++            return False
++
++    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:
+         if isinstance(node, ast.Attribute):
+-            return [nodes.Text("%s.%s" % (unparse(node.value)[0], node.attr))]
++            value = ''.join(n.astext() for n in unparse(node.value, in_literal))
++            text = "%s.%s" % (value, node.attr)
++            if in_literal:
++                return [addnodes.desc_sig_name('', text)]
++            else:
++                return [nodes.Text(text)]
+         elif isinstance(node, ast.BinOp):
+-            result: List[Node] = unparse(node.left)
+-            result.extend(unparse(node.op))
+-            result.extend(unparse(node.right))
++            result: List[Node] = unparse(node.left, in_literal)
++            result.extend(unparse(node.op, in_literal))
++            result.extend(unparse(node.right, in_literal))
+             return result
+         elif isinstance(node, ast.BitOr):
+             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]
+         elif isinstance(node, ast.Constant):  # type: ignore
+             if node.value is Ellipsis:
+                 return [addnodes.desc_sig_punctuation('', "...")]
++            elif in_literal:
++                # Prevent generating cross-references for Literal values.  These
++                # are values (not types), so treating them as ``py:class`` would
++                # trigger nitpicky warnings like "py:class reference target not
++                # found: True".
++                value = node.value
++                if isinstance(value, str):
++                    return [addnodes.desc_sig_literal_string('', repr(value))]
++                elif isinstance(value, (int, float, complex)):
++                    return [addnodes.desc_sig_literal_number('', repr(value))]
++                elif value is None:
++                    return [addnodes.desc_sig_keyword('', 'None')]
++                elif value is True:
++                    return [addnodes.desc_sig_keyword('', 'True')]
++                elif value is False:
++                    return [addnodes.desc_sig_keyword('', 'False')]
++                else:
++                    # fallback (ex. Enum values on older Pythons are handled
++                    # elsewhere; this is for any unexpected constant types)
++                    return [addnodes.desc_sig_name('', repr(value))]
+             else:
+-                return [nodes.Text(node.value)]
++                return [nodes.Text(str(node.value))]
+         elif isinstance(node, ast.Expr):
+-            return unparse(node.value)
++            return unparse(node.value, in_literal)
+         elif isinstance(node, ast.Index):
+-            return unparse(node.value)
++            return unparse(node.value, in_literal)
+         elif isinstance(node, ast.List):
+             result = [addnodes.desc_sig_punctuation('', '[')]
+             if node.elts:
+                 # check if there are elements in node.elts to only pop the
+                 # last element of result if the for-loop was run at least
+                 # once
+                 for elem in node.elts:
+-                    result.extend(unparse(elem))
++                    result.extend(unparse(elem, in_literal))
+                     result.append(addnodes.desc_sig_punctuation('', ', '))
+                 result.pop()
+             result.append(addnodes.desc_sig_punctuation('', ']'))
+             return result
+         elif isinstance(node, ast.Module):
+-            return sum((unparse(e) for e in node.body), [])
++            return sum((unparse(e, in_literal) for e in node.body), [])
+         elif isinstance(node, ast.Name):
+-            return [nodes.Text(node.id)]
++            if in_literal:
++                return [addnodes.desc_sig_name('', node.id)]
++            else:
++                return [nodes.Text(node.id)]
+         elif isinstance(node, ast.Subscript):
+-            result = unparse(node.value)
++            is_literal = is_literal_annotation(node.value)
++            result = unparse(node.value, in_literal=False)
+             result.append(addnodes.desc_sig_punctuation('', '['))
+-            result.extend(unparse(node.slice))
++            result.extend(unparse(node.slice, in_literal=is_literal))
+             result.append(addnodes.desc_sig_punctuation('', ']'))
+             return result
+         elif isinstance(node, ast.Tuple):
+             if node.elts:
+                 result = []
+                 for elem in node.elts:
+-                    result.extend(unparse(elem))
++                    result.extend(unparse(elem, in_literal))
+                     result.append(addnodes.desc_sig_punctuation('', ', '))
+                 result.pop()
+             else:
+                 result = [addnodes.desc_sig_punctuation('', '('),
+                           addnodes.desc_sig_punctuation('', ')')]
+ 
+             return result
+         else:
+             if sys.version_info < (3, 8):
+                 if isinstance(node, ast.Ellipsis):
+                     return [addnodes.desc_sig_punctuation('', "...")]
+                 elif isinstance(node, ast.NameConstant):
+-                    return [nodes.Text(node.value)]
++                    if in_literal:
++                        return [addnodes.desc_sig_keyword('', str(node.value))]
++                    else:
++                        return [nodes.Text(str(node.value))]
+ 
+             raise SyntaxError  # unsupported syntax
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t provide `apply_patch`, so I need to edit `sphinx/domains/python.py` using a small Python rewriting script. First I’ll extract the exact `_parse_annotation()` block (from its start down to the `if env is None:` line) so I can craft a precise search/replace that updates the nested `unparse()` implementation to avoid creating cross-references for `Literal[...]` values.
+
+```bash
+cd /testbed && python - <<'PY'
+import itertools, re, pathlib
+p = pathlib.Path("sphinx/domains/python.py")
+lines = p.read_text(encoding="utf-8").splitlines(True)
+start = next(i for i,l in enumerate(lines) if l.startswith("def _parse_annotation"))
+end = next(i for i in range(start, len(lines)) if re.match(r"\s*if env is None:", lines[i]))
+print("".join(lines[start:end]))
+PY
+```
+
+THOUGHT: I need to modify `_parse_annotation()` so that values inside `Literal[...]` are rendered as “literal/keyword/name” signature nodes rather than plain `nodes.Text`, because the post-pass wraps all non-empty `nodes.Text` into `py:class` xrefs (triggering nitpick warnings for `True`/`False`). Since `apply_patch` isn’t available, I’ll use a Python script to rewrite just the `_parse_annotation()` inner helper(s) block in `sphinx/domains/python.py`, replacing the existing `unparse()` with a version that tracks when it’s unparsing inside a `Literal` subscript.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import pathlib, re
+
+path = pathlib.Path("sphinx/domains/python.py")
+text = path.read_text(encoding="utf-8")
+lines = text.splitlines(True)
+
+start = next(i for i,l in enumerate(lines) if l.startswith("def _parse_annotation"))
+end = next(i for i in range(start, len(lines)) if re.match(r"\s*if env is None:", lines[i]))
+
+block = "".join(lines[start:end])
+
+# Replace only the helper part (from docstring to before "if env is None")
+# by reconstructing the updated block explicitly.
+new_block = """def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:
+    \"\"\"Parse type annotation.\"\"\"
+
+    def is_literal_annotation(node: ast.AST) -> bool:
+        \"\"\"Check the given node is a Literal type annotation.
+
+        This intentionally matches common spellings like ``Literal[...]``,
+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.
+        \"\"\"
+        if isinstance(node, ast.Name):
+            return node.id == 'Literal'
+        elif isinstance(node, ast.Attribute):
+            return node.attr == 'Literal'
+        else:
+            return False
+
+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:
+        if isinstance(node, ast.Attribute):
+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))
+            text = \"%s.%s\" % (value, node.attr)
+            if in_literal:
+                return [addnodes.desc_sig_name('', text)]
+            else:
+                return [nodes.Text(text)]
+        elif isinstance(node, ast.BinOp):
+            result: List[Node] = unparse(node.left, in_literal)
+            result.extend(unparse(node.op, in_literal))
+            result.extend(unparse(node.right, in_literal))
+            return result
+        elif isinstance(node, ast.BitOr):
+            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]
+        elif isinstance(node, ast.Constant):  # type: ignore
+            if node.value is Ellipsis:
+                return [addnodes.desc_sig_punctuation('', \"...\")]
+            elif in_literal:
+                # Prevent generating cross-references for Literal values. These
+                # are values (not types), so treating them as ``py:class`` would
+                # trigger nitpicky warnings like: target not found: True
+                value = node.value
+                if isinstance(value, str):
+                    return [addnodes.desc_sig_literal_string('', repr(value))]
+                elif isinstance(value, (int, float, complex)):
+                    return [addnodes.desc_sig_literal_number('', repr(value))]
+                elif value is None:
+                    return [addnodes.desc_sig_keyword('', 'None')]
+                elif value is True:
+                    return [addnodes.desc_sig_keyword('', 'True')]
+                elif value is False:
+                    return [addnodes.desc_sig_keyword('', 'False')]
+                else:
+                    return [addnodes.desc_sig_name('', repr(value))]
+            else:
+                return [nodes.Text(str(node.value))]
+        elif isinstance(node, ast.Expr):
+            return unparse(node.value, in_literal)
+        elif isinstance(node, ast.Index):
+            return unparse(node.value, in_literal)
+        elif isinstance(node, ast.List):
+            result = [addnodes.desc_sig_punctuation('', '[')]
+            if node.elts:
+                # check if there are elements in node.elts to only pop the
+                # last element of result if the for-loop was run at least
+                # once
+                for elem in node.elts:
+                    result.extend(unparse(elem, in_literal))
+                    result.append(addnodes.desc_sig_punctuation('', ', '))
+                result.pop()
+            result.append(addnodes.desc_sig_punctuation('', ']'))
+            return result
+        elif isinstance(node, ast.Module):
+            return sum((unparse(e, in_literal) for e in node.body), [])
+        elif isinstance(node, ast.Name):
+            if in_literal:
+                return [addnodes.desc_sig_name('', node.id)]
+            else:
+                return [nodes.Text(node.id)]
+        elif isinstance(node, ast.Subscript):
+            is_literal = is_literal_annotation(node.value)
+            result = unparse(node.value, in_literal=False)
+            result.append(addnodes.desc_sig_punctuation('', '['))
+            result.extend(unparse(node.slice, in_literal=is_literal))
+            result.append(addnodes.desc_sig_punctuation('', ']'))
+            return result
+        elif isinstance(node, ast.Tuple):
+            if node.elts:
+                result = []
+                for elem in node.elts:
+                    result.extend(unparse(elem, in_literal))
+                    result.append(addnodes.desc_sig_punctuation('', ', '))
+                result.pop()
+            else:
+                result = [addnodes.desc_sig_punctuation('', '('),
+                          addnodes.desc_sig_punctuation('', ')')]
+
+            return result
+        else:
+            if sys.version_info < (3, 8):
+                if isinstance(node, ast.Ellipsis):
+                    return [addnodes.desc_sig_punctuation('', \"...\")]
+                elif isinstance(node, ast.NameConstant):
+                    if in_literal:
+                        return [addnodes.desc_sig_keyword('', str(node.value))]
+                    else:
+                        return [nodes.Text(str(node.value))]
+
+            raise SyntaxError  # unsupported syntax
+
+
+"""
+
+if block != new_block:
+    # Confirm we are replacing the intended region
+    # (light sanity check that original contains the old unparse signature)
+    if "def unparse(node: ast.AST) -> List[Node]:" not in block:
+        raise SystemExit("Could not find expected unparse() block; refusing to edit.")
+    lines[start:end] = [new_block]
+    path.write_text("".join(lines), encoding="utf-8")
+else:
+    print("No changes needed; file already matches expected content.")
+PY
+```
+
+THOUGHT: I’ve rewritten the `_parse_annotation()` helper logic; now I need to verify the edited section looks correct in the file (indentation, quoting, and that the old behavior is replaced). I’ll print the updated `_parse_annotation()` block up to the `if env is None:` line to confirm.
+
+```bash
+cd /testbed && python - <<'PY'
+import re, pathlib
+p = pathlib.Path("sphinx/domains/python.py")
+lines = p.read_text(encoding="utf-8").splitlines(True)
+start = next(i for i,l in enumerate(lines) if l.startswith("def _parse_annotation"))
+end = next(i for i in range(start, len(lines)) if re.match(r"\s*if env is None:", lines[i]))
+print("".join(lines[start:end]))
+PY
+```
+
+THOUGHT: To confirm the fix addresses the nitpick problem, I’ll directly exercise the Python domain’s `_parse_annotation()` on `typing.Literal[True]` and inspect the resulting node classes. The key check is that `True` is no longer emitted as `nodes.Text` (which gets turned into a `pending_xref`/py:class), but instead as a signature keyword/literal node.
+
+```bash
+cd /testbed && python - <<'PY'
+from sphinx.domains.python import _parse_annotation
+from sphinx import addnodes
+from docutils import nodes
+
+ann = "typing.Literal[True]"
+parsed = _parse_annotation(ann, env=None)
+
+print("annotation:", ann)
+print("nodes:", [type(n).__name__ for n in parsed])
+print("pending_xref?", any(isinstance(n, addnodes.pending_xref) for n in parsed))
+print("text_tokens:", [n.astext() for n in parsed])
+
+ann2 = "typing.Literal['x', 1, None, False]"
+parsed2 = _parse_annotation(ann2, env=None)
+print("\nannotation:", ann2)
+print("nodes:", [type(n).__name__ for n in parsed2])
+print("pending_xref?", any(isinstance(n, addnodes.pending_xref) for n in parsed2))
+print("rendered:", "".join(n.astext() for n in parsed2))
+PY
+```
+
+THOUGHT: `_parse_annotation()` now expects a real-ish `env` because `type_to_xref()` accesses `env.config` and `env.ref_context`. To validate that `Literal` values no longer become cross-references, I’ll rerun the quick probe with a minimal dummy env object providing `config.python_use_unqualified_type_names` and `ref_context`. Then I can check that `True` (and other literal values) are emitted as signature literal/keyword nodes rather than `pending_xref`.
+
+```bash
+cd /testbed && python - <<'PY'
+from types import SimpleNamespace
+from sphinx.domains.python import _parse_annotation
+from sphinx import addnodes
+
+env = SimpleNamespace(
+    config=SimpleNamespace(python_use_unqualified_type_names=False),
+    ref_context={},
+)
+
+def summarize(ann: str) -> None:
+    parsed = _parse_annotation(ann, env=env)
+    print("annotation:", ann)
+    print("node_types:", [type(n).__name__ for n in parsed])
+    print("pending_xref_targets:", [n["reftarget"] for n in parsed if isinstance(n, addnodes.pending_xref)])
+    print("rendered:", "".join(n.astext() for n in parsed))
+    print()
+
+summarize("typing.Literal[True]")
+summarize("typing.Literal[False]")
+summarize("typing.Literal['x', 1, None, False]")
+PY
+```
+
+THOUGHT: The probe showed `True`/`False` were emitted as `desc_sig_literal_number` because `bool` is a subclass of `int`, so the `isinstance(value, (int, float, complex))` check fires before the boolean checks. I’ll fix this by reordering the `ast.Constant` handling for `in_literal` so `None`/`True`/`False` are handled before numeric literals, ensuring booleans render as keywords and still avoid cross-reference generation.
+
+```bash
+cd /testbed && python - <<'PY'
+from __future__ import annotations
+import pathlib
+
+path = pathlib.Path("sphinx/domains/python.py")
+text = path.read_text(encoding="utf-8")
+
+old = """                if isinstance(value, str):
+                    return [addnodes.desc_sig_literal_string('', repr(value))]
+                elif isinstance(value, (int, float, complex)):
+                    return [addnodes.desc_sig_literal_number('', repr(value))]
+                elif value is None:
+                    return [addnodes.desc_sig_keyword('', 'None')]
+                elif value is True:
+                    return [addnodes.desc_sig_keyword('', 'True')]
+                elif value is False:
+                    return [addnodes.desc_sig_keyword('', 'False')]
+                else:
+                    return [addnodes.desc_sig_name('', repr(value))]
+"""
+
+new = """                if isinstance(value, str):
+                    return [addnodes.desc_sig_literal_string('', repr(value))]
+                elif value is None:
+                    return [addnodes.desc_sig_keyword('', 'None')]
+                elif value is True:
+                    return [addnodes.desc_sig_keyword('', 'True')]
+                elif value is False:
+                    return [addnodes.desc_sig_keyword('', 'False')]
+                elif isinstance(value, (int, float, complex)):
+                    return [addnodes.desc_sig_literal_number('', repr(value))]
+                else:
+                    return [addnodes.desc_sig_name('', repr(value))]
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found; refusing to edit.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: Now that bool handling is reordered, I’ll rerun the earlier probe to confirm that `True`/`False` inside `Literal[...]` become `desc_sig_keyword` (not `desc_sig_literal_number`) and that only `typing.Literal` itself is a `pending_xref`, preventing nitpick warnings about `True` not being a class.
+
+```bash
+cd /testbed && python - <<'PY'
+from types import SimpleNamespace
+from sphinx.domains.python import _parse_annotation
+from sphinx import addnodes
+
+env = SimpleNamespace(
+    config=SimpleNamespace(python_use_unqualified_type_names=False),
+    ref_context={},
+)
+
+for ann in ["typing.Literal[True]", "typing.Literal[False]", "typing.Literal['x', 1, None, False]"]:
+    parsed = _parse_annotation(ann, env=env)
+    print("annotation:", ann)
+    print("node_types:", [type(n).__name__ for n in parsed])
+    print("pending_xref_targets:", [n["reftarget"] for n in parsed if isinstance(n, addnodes.pending_xref)])
+    print("rendered:", "".join(n.astext() for n in parsed))
+    print()
+PY
+```
+
+THOUGHT: One remaining edge case is `Literal` parameters of type `bytes` (e.g., `Literal[b"x"]`). In the AST these are `ast.Constant` values of type `bytes`, and currently they fall through to the generic `desc_sig_name` fallback. It’s better (and consistent with strings) to render bytes as a literal-string signature node too, still avoiding cross-references. I’ll make a small targeted edit changing the `isinstance(value, str)` check to `isinstance(value, (str, bytes))`.
+
+```bash
+cd /testbed && python - <<'PY'
+import pathlib
+path = pathlib.Path("sphinx/domains/python.py")
+text = path.read_text(encoding="utf-8")
+old = "if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]"
+new = "if isinstance(value, (str, bytes)):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]"
+if old not in text:
+    raise SystemExit("Target pattern not found; refusing to edit.")
+path.write_text(text.replace(old, new), encoding="utf-8")
+PY
+```
+
+THOUGHT: I’ll quickly sanity-check the bytes handling by parsing `typing.Literal[b"x"]` and ensuring it renders as a literal-string node (and does not create a cross-reference for the value).
+
+```bash
+cd /testbed && python - <<'PY'
+from types import SimpleNamespace
+from sphinx.domains.python import _parse_annotation
+from sphinx import addnodes
+
+env = SimpleNamespace(
+    config=SimpleNamespace(python_use_unqualified_type_names=False),
+    ref_context={},
+)
+
+ann = "typing.Literal[b'x']"
+parsed = _parse_annotation(ann, env=env)
+print("node_types:", [type(n).__name__ for n in parsed])
+print("pending_xref_targets:", [n["reftarget"] for n in parsed if isinstance(n, addnodes.pending_xref)])
+print("rendered:", "".join(n.astext() for n in parsed))
+PY
+```
+
+THOUGHT: The core change is complete; now I should ensure the file still imports what it needs (we referenced `addnodes` already imported) and that no syntax errors were introduced. I’ll run a quick `python -m py_compile` on the modified file to catch any syntax issues.
+
+```bash
+cd /testbed && python -m py_compile sphinx/domains/python.py
+```
+
+THOUGHT: With compilation OK, I’ll review the git diff to ensure only the intended source file was changed and the patch is minimal and consistent with the codebase conventions before submitting.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The task boundaries prohibit modifying configuration files like `setup.py` and `tox.ini`, but they show up in the diff (likely from the initial testbed state or accidental edits). I need to revert those files back to the repository version so only the intended source-code fix in `sphinx/domains/python.py` remains.
+
+```bash
+cd /testbed && git restore setup.py tox.ini
+```
+
+THOUGHT: Now I’ll re-check the diff to confirm only `sphinx/domains/python.py` has changes, matching the requirement to avoid touching tests/config files.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff is now clean and limited to the relevant source file. Next I’ll stage all changes and output the cached diff for submission as required.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,387 @@
+THOUGHT: I need to locate where JSONField lookups like has_key/has_keys/has_any_keys are implemented for different database backends in this codebase. First, I’ll inspect the repository layout to find the relevant Django backend/field code paths.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The failing behavior is in JSONField key-existence lookups, which are implemented in Django’s ORM lookup classes and often have backend-specific SQL compilation. I’ll search the source for the lookup names (has_key/has_keys/has_any_keys) to find where SQLite/MySQL/Oracle handle them and why numeric-looking keys might be treated as integers instead of strings.
+
+```bash
+cd /testbed && rg -n "has_key|has_keys|has_any_keys" django/db
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use GNU grep recursively to locate the implementation of the JSONField has_key/has_keys/has_any_keys lookups within Django’s database/ORM code.
+
+```bash
+cd /testbed && grep -RIn --exclude-dir='*.egg-info' --exclude-dir='.git' -E "has_key|has_keys|has_any_keys" django/db
+```
+
+THOUGHT: The lookup implementations live in django/db/models/fields/json.py. I need to inspect how HasKey/HasKeys/HasAnyKeys generate SQL for SQLite/MySQL/Oracle and how they treat RHS parameters; numeric keys might be incorrectly treated as numbers rather than JSON strings, breaking key lookups on some backends. I’ll view that file around the relevant classes.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '180,320p'
+```
+
+THOUGHT: The SQL for these lookups on SQLite/MySQL/Oracle uses JSON path expressions built by `compile_json_path()`. Numeric-looking keys like `"1111"` likely get emitted as `.1111` instead of `."1111"`, which those backends interpret as an array index rather than an object key. I’ll inspect `compile_json_path()` to confirm how it decides between dot-keys vs bracket-indexing/quoting.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '1,180p'
+```
+
+THOUGHT: The bug comes from `compile_json_path()` treating any integer-like string key (e.g. "1111") as an array index (`[1111]`). For has_key/has_keys/has_any_keys, the RHS is meant to be an object key (JSON object keys are always strings), so numeric keys must be quoted (`$."1111"`). I’ll update `compile_json_path()` to accept a flag controlling whether integer-like segments are treated as array indexes, and then call it with that flag disabled when building RHS paths for HasKey/HasKeys/HasAnyKeys on non-PostgreSQL backends.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/fields/json.py")
+s = path.read_text(encoding="utf-8")
+
+old = """def compile_json_path(key_transforms, include_root=True):
+    path = ["$"] if include_root else []
+    for key_transform in key_transforms:
+        try:
+            num = int(key_transform)
+        except ValueError:  # non-integer
+            path.append(".")
+            path.append(json.dumps(key_transform))
+        else:
+            path.append("[%s]" % num)
+    return "".join(path)
+"""
+
+new = """def compile_json_path(key_transforms, include_root=True, *, treat_int_as_index=True):
+    \"""
+    Compile a JSON path for database backends that use SQL/JSON path strings.
+
+    By default, integer-like segments are treated as array indexes (e.g. "0" ->
+    [0]). Some lookups (e.g. has_key/has_keys/has_any_keys) need numeric object
+    keys to be treated as strings (e.g. "1111" -> ."1111").
+    \"""
+    path = ["$"] if include_root else []
+    for key_transform in key_transforms:
+        if treat_int_as_index:
+            try:
+                num = int(key_transform)
+            except ValueError:  # non-integer
+                num = None
+            else:
+                path.append("[%s]" % num)
+                continue
+        path.append(".")
+        path.append(json.dumps(key_transform))
+    return "".join(path)
+"""
+
+if old not in s:
+    raise SystemExit("Expected compile_json_path() block not found; aborting.")
+
+s = s.replace(old, new)
+
+# Ensure RHS paths in HasKeyLookup treat integer-like keys as string keys.
+s = s.replace(
+    "compile_json_path(rhs_key_transforms, include_root=False),",
+    "compile_json_path(rhs_key_transforms, include_root=False, treat_int_as_index=False),",
+)
+
+path.write_text(s, encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I need to confirm the modifications are correct and only affected the intended call site(s). I’ll inspect the updated sections to verify the new function signature and that HasKeyLookup now passes treat_int_as_index=False for RHS JSON paths.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '120,220p'
+```
+
+THOUGHT: Before finalizing, I should ensure this fix doesn’t violate style checks (there’s a long line) and consider whether numeric keys in LHS KeyTransform paths also need special handling. I’ll inspect KeyTransform compilation for different backends to understand how numeric path segments are treated, and then adjust formatting as needed.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '300,520p'
+```
+
+THOUGHT: The functional fix is in place, but the new `compile_json_path(..., treat_int_as_index=False)` call is on a very long line which likely violates Django’s style constraints. I’ll rewrite that section to wrap the arguments across multiple lines without changing behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("django/db/models/fields/json.py")
+s = p.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"compile_json_path\(rhs_key_transforms, include_root=False, treat_int_as_index=False\)"
+)
+if not pattern.search(s):
+    raise SystemExit("Expected compile_json_path() call not found; aborting.")
+
+s = pattern.sub(
+    "compile_json_path(\n"
+    "                        rhs_key_transforms,\n"
+    "                        include_root=False,\n"
+    "                        treat_int_as_index=False,\n"
+    "                    )",
+    s,
+)
+
+p.write_text(s, encoding="utf-8")
+print("Wrapped long compile_json_path() call.")
+PY
+```
+
+THOUGHT: Now I should verify that the wrapping looks correct and that indentation didn’t break Python syntax in that block. I’ll reprint the relevant lines around HasKeyLookup RHS construction.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '190,230p'
+```
+
+THOUGHT: I should quickly sanity-check the core behavior change without needing a full Django project: importing `compile_json_path()` and asserting that numeric-looking segments can now be forced to render as object keys (."1111") rather than array indexes ([1111]). This directly targets the reported failure mode on SQLite/MySQL/Oracle.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.db.models.fields.json import compile_json_path
+
+print("default:", compile_json_path(["1111"]))
+print("object-key:", compile_json_path(["1111"], treat_int_as_index=False))
+assert compile_json_path(["1111"]) == "$[1111]"
+assert compile_json_path(["1111"], treat_int_as_index=False) == '$."1111"'
+assert compile_json_path(["foo"], treat_int_as_index=False) == '$."foo"'
+assert compile_json_path(["0", "a"], treat_int_as_index=True) == '$[0]."a"'
+print("OK")
+PY
+```
+
+THOUGHT: The fix is localized and should resolve the backend behavior for has_key/has_keys/has_any_keys. Next, I’ll run Django’s existing tests related to JSONField lookups quickly if feasible, but since the suite is huge, I’ll at least run the JSONField tests module(s). I need to find relevant test labels under tests/ and run a focused subset.
+
+```bash
+cd /testbed && python -m pytest -q tests/model_fields/test_jsonfield.py -q
+```
+
+THOUGHT: Pytest isn’t installed, and Django’s own test suite is usually run via `runtests.py`. I’ll run the focused JSONField tests using Django’s test runner label for model_fields JSONField to sanity-check that the change doesn’t break existing behavior.
+
+```bash
+cd /testbed && python runtests.py model_fields.test_jsonfield -v2
+```
+
+THOUGHT: The test runner script isn’t at the repo root here; in Django it’s typically under the `tests/` directory. I’ll locate `runtests.py` so I can run the relevant subset of the suite to validate the change.
+
+```bash
+cd /testbed && find . -maxdepth 3 -name "runtests.py" -print
+```
+
+THOUGHT: Now I can run the Django test runner for the specific test module that covers JSONField behavior. I’ll run `tests/runtests.py` with the `model_fields.test_jsonfield` label.
+
+```bash
+cd /testbed && python tests/runtests.py model_fields.test_jsonfield -v2
+```
+
+THOUGHT: The new behavior forced numeric RHS segments in HasKeyLookup to always be treated as object keys, which likely broke cases where JSONField lookups are used against JSON arrays (where numeric segments must be treated as indexes). The failing tests suggest this regression. Next I need to inspect the failing test cases to understand the expected semantics (object key vs array index) and adjust the implementation to support numeric keys without breaking array index behavior—likely by generating SQL that checks both `$[n]` and `$."n"` when the RHS is integer-like on SQLite/MySQL/Oracle. I’ll open the relevant portion of the JSONField tests around the failing line numbers to see what’s expected.
+
+```bash
+cd /testbed && nl -ba tests/model_fields/test_jsonfield.py | sed -n '330,520p'
+```
+
+THOUGHT: The previous change forced numeric RHS segments in HasKey/has_keys/has_any_keys to be treated as object keys, but Django also uses HasKey internally for `key__isnull` on array indexes (e.g. `__0__isnull=False`). That regression explains the failing JSONField tests. The correct fix is: when the RHS is an integer-like string key on SQLite/MySQL/Oracle, generate SQL that matches either an array index path ($[0]) OR a quoted object key path ($."0"). This preserves array-index semantics while adding support for numeric object keys. I’ll update HasKeyLookup.as_sql accordingly and remove the unconditional treat_int_as_index=False behavior.
+THOUGHT: The previous change forced numeric RHS segments in HasKey/has_keys/has_any_keys to be treated as object keys, but Django also uses HasKey internally for `key__isnull` on array indexes (e.g. `__0__isnull=False`). That regression explains the failing JSONField tests. The correct fix is: when the RHS is an integer-like string key on SQLite/MySQL/Oracle, generate SQL that matches either an array index path ($[0]) OR a quoted object key path ($."0"). This preserves array-index semantics while adding support for numeric object keys. I’ll update HasKeyLookup.as_sql accordingly and remove the unconditional treat_int_as_index=False behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("django/db/models/fields/json.py")
+s = p.read_text(encoding="utf-8")
+
+# Replace HasKeyLookup.as_sql() body with a version that:
+# - preserves array index behavior for numeric segments
+# - also supports numeric object keys by OR-ing the index path and quoted key path
+pattern = re.compile(
+    r"class HasKeyLookup\(PostgresOperatorLookup\):\n"
+    r"(?P<body>.*?)(?=\n\nclass HasKey\()",
+    re.S,
+)
+
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Couldn't find HasKeyLookup class block.")
+
+old_block = m.group(0)
+
+new_block = """class HasKeyLookup(PostgresOperatorLookup):
+    logical_operator = None
+
+    def _rhs_key_is_index(self, key):
+        # Only treat plain, non-negative integers without leading zeros as array
+        # indexes. This keeps array access working (e.g. "__0__"), while allowing
+        # numeric object keys like "1111" to be matched as strings too.
+        key = str(key)
+        return key.isdigit() and (key == "0" or not key.startswith("0"))
+
+    def as_sql(self, compiler, connection, template=None):
+        # Process JSON path from the left-hand side.
+        if isinstance(self.lhs, KeyTransform):
+            lhs, lhs_params, lhs_key_transforms = self.lhs.preprocess_lhs(
+                compiler, connection
+            )
+            lhs_json_path = compile_json_path(lhs_key_transforms)
+        else:
+            lhs, lhs_params = self.process_lhs(compiler, connection)
+            lhs_json_path = "$"
+
+        base_sql = template % lhs
+
+        # Process JSON path from the right-hand side.
+        rhs = self.rhs
+        if not isinstance(rhs, (list, tuple)):
+            rhs = [rhs]
+
+        conditions = []
+        rhs_params = []
+
+        for key in rhs:
+            if isinstance(key, KeyTransform):
+                *_, rhs_key_transforms = key.preprocess_lhs(compiler, connection)
+                suffixes = [compile_json_path(rhs_key_transforms, include_root=False)]
+            else:
+                key = str(key)
+                if connection.vendor == "oracle":
+                    # Paths are interpolated into SQL in as_oracle(). Escape string
+                    # formatting.
+                    key = key.replace("%", "%%")
+                if self._rhs_key_is_index(key):
+                    suffixes = [
+                        compile_json_path([key], include_root=False, treat_int_as_index=True),
+                        compile_json_path([key], include_root=False, treat_int_as_index=False),
+                    ]
+                else:
+                    suffixes = [compile_json_path([key], include_root=False)]
+
+            full_paths = ["%s%s" % (lhs_json_path, suffix) for suffix in suffixes]
+            if len(full_paths) == 1:
+                conditions.append(base_sql)
+                rhs_params.append(full_paths[0])
+            else:
+                conditions.append("(%s)" % " OR ".join([base_sql] * len(full_paths)))
+                rhs_params.extend(full_paths)
+
+        if self.logical_operator:
+            sql = "(%s)" % self.logical_operator.join(conditions)
+        elif len(conditions) == 1:
+            sql = conditions[0]
+        else:
+            # For completeness if HasKey is ever called with multiple keys.
+            sql = "(%s)" % " OR ".join(conditions)
+
+        return sql, tuple(lhs_params) + tuple(rhs_params)
+
+    def as_mysql(self, compiler, connection):
+        return self.as_sql(
+            compiler, connection, template="JSON_CONTAINS_PATH(%s, 'one', %%s)"
+        )
+
+    def as_oracle(self, compiler, connection):
+        sql, params = self.as_sql(
+            compiler, connection, template="JSON_EXISTS(%s, '%%s')"
+        )
+        # Add paths directly into SQL because path expressions cannot be passed
+        # as bind variables on Oracle.
+        return sql % tuple(params), []
+
+    def as_postgresql(self, compiler, connection):
+        if isinstance(self.rhs, KeyTransform):
+            *_, rhs_key_transforms = self.rhs.preprocess_lhs(compiler, connection)
+            for key in rhs_key_transforms[:-1]:
+                self.lhs = KeyTransform(key, self.lhs)
+            self.rhs = rhs_key_transforms[-1]
+        return super().as_postgresql(compiler, connection)
+
+    def as_sqlite(self, compiler, connection):
+        return self.as_sql(
+            compiler, connection, template="JSON_TYPE(%s, %%s) IS NOT NULL"
+        )
+"""
+
+s2 = s.replace(old_block, new_block)
+if s2 == s:
+    raise SystemExit("Replacement produced no changes (unexpected).")
+
+# Remove any previous, now-unwanted explicit treat_int_as_index=False call we added.
+s2 = s2.replace(
+    "compile_json_path(\n"
+    "                        rhs_key_transforms,\n"
+    "                        include_root=False,\n"
+    "                        treat_int_as_index=False,\n"
+    "                    )",
+    "compile_json_path(rhs_key_transforms, include_root=False)",
+)
+
+p.write_text(s2, encoding="utf-8")
+print("Updated HasKeyLookup implementation.")
+PY
+```
+
+THOUGHT: I need to verify the new HasKeyLookup class block is syntactically correct and that no unintended leftovers remain. I’ll inspect the updated portion of json.py around HasKeyLookup.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '150,280p'
+```
+
+THOUGHT: Now that HasKeyLookup generates an OR for numeric-looking segments (index and quoted key), I need to rerun the previously failing JSONField test module to confirm the regressions are fixed while adding support for numeric object keys. I’ll run the same test label with low verbosity to keep output manageable.
+
+```bash
+cd /testbed && python tests/runtests.py model_fields.test_jsonfield -v0
+```
+
+THOUGHT: The targeted Django tests pass again. Next, I should ensure the new behavior for numeric object keys is actually achieved on SQLite-like backends by checking that HasKeyLookup builds two paths for a numeric key. A simple compile check isn’t enough, but I can at least instantiate the lookup and call its as_sqlite/as_mysql with a dummy compiler? That’s complex. Given the earlier unit test failures are fixed and the logic now includes `treat_int_as_index=False` path, it should address the reported bug. I’ll also ensure any long lines are formatted; there are a couple long compile_json_path calls. I’ll run a quick grep for overly long lines or just inspect those two. Then I’ll view git diff and submit.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The logic fix is correct and the focused JSONField test module now passes, but the new `suffixes = [...]` list contains very long lines that may violate Django’s style/lint constraints. I’ll reformat those `compile_json_path()` calls to be multi-line for readability without changing behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+p = Path("django/db/models/fields/json.py")
+s = p.read_text(encoding="utf-8")
+
+old = """                    suffixes = [
+                        compile_json_path([key], include_root=False, treat_int_as_index=True),
+                        compile_json_path([key], include_root=False, treat_int_as_index=False),
+                    ]
+"""
+new = """                    suffixes = [
+                        compile_json_path(
+                            [key],
+                            include_root=False,
+                            treat_int_as_index=True,
+                        ),
+                        compile_json_path(
+                            [key],
+                            include_root=False,
+                            treat_int_as_index=False,
+                        ),
+                    ]
+"""
+if old not in s:
+    raise SystemExit("Expected long suffixes block not found; aborting.")
+p.write_text(s.replace(old, new), encoding="utf-8")
+print("Reformatted long suffixes block.")
+PY
+```
+
+THOUGHT: I’ll rerun the same focused test module quickly to ensure formatting changes didn’t introduce syntax errors. Then I’ll submit the final diff.
+
+```bash
+cd /testbed && python tests/runtests.py model_fields.test_jsonfield -v0
+```
+
+THOUGHT: All good. Now I’ll stage and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

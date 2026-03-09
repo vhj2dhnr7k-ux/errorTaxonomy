@@ -1,0 +1,121 @@
+diff --git a/django/forms/models.py b/django/forms/models.py
+index 7effb202e3..9e762f10f2 100644
+--- a/django/forms/models.py
++++ b/django/forms/models.py
+@@ -9,13 +9,13 @@ from django.core.exceptions import (
+ )
+ from django.forms.fields import ChoiceField, Field
+ from django.forms.forms import BaseForm, DeclarativeFieldsMetaclass
+-from django.forms.formsets import BaseFormSet, formset_factory
++from django.forms.formsets import BaseFormSet, formset_factory, TOTAL_FORM_COUNT
+ from django.forms.utils import ErrorList
+ from django.forms.widgets import (
+     HiddenInput, MultipleHiddenInput, RadioSelect, SelectMultiple,
+ )
+ from django.utils.text import capfirst, get_text_list
+-from django.utils.translation import gettext, gettext_lazy as _
++from django.utils.translation import gettext, gettext_lazy as _, ngettext
+ 
+ __all__ = (
+     'ModelForm', 'BaseModelForm', 'model_to_dict', 'fields_for_model',
+@@ -569,6 +569,8 @@ class BaseModelFormSet(BaseFormSet):
+     """
+     model = None
+ 
++    can_create = True
++
+     # Set of fields that must be unique among forms of this set.
+     unique_fields = set()
+ 
+@@ -580,10 +582,20 @@ class BaseModelFormSet(BaseFormSet):
+ 
+     def initial_form_count(self):
+         """Return the number of forms that are required in this FormSet."""
++        if not self.can_create:
++            return len(self.get_queryset())
+         if not self.is_bound:
+             return len(self.get_queryset())
+         return super().initial_form_count()
+ 
++    def total_form_count(self):
++        if not self.can_create:
++            existing_count = len(self.get_queryset())
++            if self.is_bound:
++                return min(super().total_form_count(), existing_count)
++            return existing_count
++        return super().total_form_count()
++
+     def _existing_object(self, pk):
+         if not hasattr(self, '_object_dict'):
+             self._object_dict = {o.pk: o for o in self.get_queryset()}
+@@ -599,7 +611,7 @@ class BaseModelFormSet(BaseFormSet):
+         return field.to_python
+ 
+     def _construct_form(self, i, **kwargs):
+-        pk_required = i < self.initial_form_count()
++        pk_required = (not self.can_create) or i < self.initial_form_count()
+         if pk_required:
+             if self.is_bound:
+                 pk_key = '%s-%s' % (self.add_prefix(i), self.model._meta.pk.name)
+@@ -681,6 +693,18 @@ class BaseModelFormSet(BaseFormSet):
+     save.alters_data = True
+ 
+     def clean(self):
++        if not self.can_create and self.is_bound and self.management_form.is_valid():
++            existing_count = len(self.get_queryset())
++            submitted_total = self.management_form.cleaned_data[TOTAL_FORM_COUNT]
++            if submitted_total > existing_count:
++                raise ValidationError(
++                    ngettext(
++                        "Please submit at most %d form.",
++                        "Please submit at most %d forms.",
++                        existing_count,
++                    ) % existing_count,
++                    code='too_many_forms',
++                )
+         self.validate_unique()
+ 
+     def validate_unique(self):
+@@ -813,6 +837,8 @@ class BaseModelFormSet(BaseFormSet):
+ 
+     def save_new_objects(self, commit=True):
+         self.new_objects = []
++        if not self.can_create:
++            return []
+         for form in self.extra_forms:
+             if not form.has_changed():
+                 continue
+@@ -875,7 +901,7 @@ def modelformset_factory(model, form=ModelForm, formfield_callback=None,
+                          widgets=None, validate_max=False, localized_fields=None,
+                          labels=None, help_texts=None, error_messages=None,
+                          min_num=None, validate_min=False, field_classes=None,
+-                         absolute_max=None, can_delete_extra=True, renderer=None):
++                         absolute_max=None, can_delete_extra=True, renderer=None, can_create=True):
+     """Return a FormSet class for the given Django model class."""
+     meta = getattr(form, 'Meta', None)
+     if (getattr(meta, 'fields', fields) is None and
+@@ -896,6 +922,7 @@ def modelformset_factory(model, form=ModelForm, formfield_callback=None,
+                               absolute_max=absolute_max, can_delete_extra=can_delete_extra,
+                               renderer=renderer)
+     FormSet.model = model
++    FormSet.can_create = can_create
+     return FormSet
+ 
+ 
+@@ -1076,7 +1103,7 @@ def inlineformset_factory(parent_model, model, form=ModelForm,
+                           widgets=None, validate_max=False, localized_fields=None,
+                           labels=None, help_texts=None, error_messages=None,
+                           min_num=None, validate_min=False, field_classes=None,
+-                          absolute_max=None, can_delete_extra=True, renderer=None):
++                          absolute_max=None, can_delete_extra=True, renderer=None, can_create=True):
+     """
+     Return an ``InlineFormSet`` for the given kwargs.
+ 
+@@ -1091,6 +1118,7 @@ def inlineformset_factory(parent_model, model, form=ModelForm,
+         'form': form,
+         'formfield_callback': formfield_callback,
+         'formset': formset,
++        'can_create': can_create,
+         'extra': extra,
+         'can_delete': can_delete,
+         'can_order': can_order,

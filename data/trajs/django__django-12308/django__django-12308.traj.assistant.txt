@@ -1,0 +1,181 @@
+THOUGHT: I need to locate where Django’s admin display logic lives in this repository so I can identify the function to change (likely `django/contrib/admin/utils.py` and `display_for_field`). First I’ll list the tree to confirm this is a Django codebase and find the relevant path.
+
+```bash
+cd /testbed && ls
+```
+
+THOUGHT: The issue mentions `django.contrib.admin.utils.display_for_field`, so I’ll open that file and locate the function to see how it currently formats different field types and where JSONField should be handled.
+
+```bash
+cd /testbed && python -c "import pathlib; p=pathlib.Path('django/contrib/admin/utils.py'); print(p); print(p.exists());" && rg -n \"def display_for_field\" -n django/contrib/admin/utils.py && nl -ba django/contrib/admin/utils.py | sed -n '200,340p'
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep` to find the `display_for_field` definition and then print the surrounding section with line numbers to inspect existing logic and where to add JSONField handling.
+
+```bash
+cd /testbed && grep -n "def display_for_field" -n django/contrib/admin/utils.py && nl -ba django/contrib/admin/utils.py | sed -n '200,360p'
+```
+
+THOUGHT: I’ve located where `display_for_field()` is defined but haven’t yet viewed its implementation. Next I need to inspect that function’s logic (especially type checks/formatting) to see how readonly JSONField values are currently rendered and where to add a JSONField-specific case calling `JSONField.prepare_value()`.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/utils.py | sed -n '360,480p'
+```
+
+THOUGHT: `display_for_field()` falls back to `display_for_value()`, which stringifies dicts using Python repr (single quotes). For `JSONField`, the Python value is typically a dict/list, so readonly admin ends up showing invalid JSON. The PR suggests special-casing `JSONField` to use `JSONField.prepare_value()` (which handles JSON serialization and invalid input cases) rather than `str()`/`repr`. Next I’ll inspect Django’s `JSONField` implementation to confirm `prepare_value()` behavior and ensure the correct import/class to check against.
+
+```bash
+cd /testbed && python -c "import inspect; from django.db import models; import django.db.models.fields.json as jf; print('models.JSONField:', models.JSONField); print('json.JSONField:', jf.JSONField); print('prepare_value source:'); print(inspect.getsource(jf.JSONField.prepare_value))"
+```
+
+THOUGHT: The model `JSONField` here apparently doesn’t define `prepare_value()`, so the PR description likely refers to the *form* JSONField’s `prepare_value()`. I need to inspect the model JSONField implementation to find the appropriate serialization method (possibly `value_to_string()`, `get_prep_value()`, or another helper) that outputs valid JSON for display. I’ll open the JSONField source file.
+
+```bash
+cd /testbed && nl -ba django/db/models/fields/json.py | sed -n '1,260p'
+```
+
+THOUGHT: The model `JSONField` here doesn’t implement `prepare_value()`, so the PR’s suggestion likely refers to the *form* `forms.JSONField.prepare_value()`. To implement a robust admin display, I need to inspect the form JSONField’s `prepare_value()` behavior (especially how it handles dict/list vs already-a-string/invalid JSON). Next I’ll locate and view `forms.JSONField` in the codebase.
+
+```bash
+cd /testbed && python -c "import inspect; from django import forms; import django.forms.fields as f; print(forms.JSONField); print(inspect.getsource(forms.JSONField))" | sed -n '1,220p'
+```
+
+THOUGHT: Now that I’ve confirmed `forms.JSONField.prepare_value()` does the right JSON serialization (and preserves `InvalidJSONInput`), I need to see how `display_for_field()` is used in the admin for readonly values and whether it receives a model field or a form field value. I’ll search for call sites of `display_for_field(` in the admin code to understand what value types can reach it and where best to add a JSONField special-case.
+
+```bash
+cd /testbed && grep -RIn "display_for_field(" django/contrib/admin | head -n 50
+```
+
+THOUGHT: To ensure the fix is correct and doesn’t break other uses, I need to inspect how readonly fields are rendered in `django/contrib/admin/helpers.py` and `admin_list.py`. These call `display_for_field(value, f, ...)` where `f` is likely a model field instance, and `value` is the Python value (dict/list for JSONField). I’ll view the surrounding code in helpers.py first.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/helpers.py | sed -n '160,280p'
+```
+
+THOUGHT: Before modifying `display_for_field()`, I need to see what imports already exist in `django/contrib/admin/utils.py` so I can add any required imports (e.g., `forms`) in the right style and avoid circular imports. I’ll view the top portion of the file.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/utils.py | sed -n '1,120p'
+```
+
+THOUGHT: To implement the PR suggestion correctly, I need to understand what `InvalidJSONInput` is and how it stringifies, since the proposed fix relies on `forms.JSONField.prepare_value()` handling it. I’ll locate the definition of `InvalidJSONInput` in the Django forms code.
+
+```bash
+cd /testbed && grep -RIn "class InvalidJSONInput" django/forms | head -n 50
+```
+
+THOUGHT: Now I’ll inspect the `InvalidJSONInput` class to confirm it’s a `str` subclass and how it behaves for rendering, ensuring that returning it from `display_for_field()` is safe and will show the raw invalid JSON input instead of Python dict repr.
+
+```bash
+cd /testbed && nl -ba django/forms/fields.py | sed -n '1200,1245p'
+```
+
+THOUGHT: The readonly admin path uses `display_for_field()` which currently falls back to `display_for_value()` and ends up using `str(dict)` (Python repr with single quotes). To ensure JSONField values are displayed as valid JSON, I’ll add a JSONField special-case in `display_for_field()` that delegates formatting to the *form* JSONField’s `prepare_value()`, as suggested in the PR. This keeps consistent behavior (including the `InvalidJSONInput` escape hatch) without directly calling `json.dumps` here.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/contrib/admin/utils.py
+@@
+ def display_for_field(value, field, empty_value_display):
+     from django.contrib.admin.templatetags.admin_list import _boolean_icon
+ 
+     if getattr(field, 'flatchoices', None):
+         return dict(field.flatchoices).get(value, empty_value_display)
+     # BooleanField needs special-case null-handling, so it comes before the
+     # general null test.
+     elif isinstance(field, models.BooleanField):
+         return _boolean_icon(value)
+     elif value is None:
+         return empty_value_display
+     elif isinstance(field, models.DateTimeField):
+         return formats.localize(timezone.template_localtime(value))
+     elif isinstance(field, (models.DateField, models.TimeField)):
+         return formats.localize(value)
+     elif isinstance(field, models.DecimalField):
+         return formats.number_format(value, field.decimal_places)
+     elif isinstance(field, (models.IntegerField, models.FloatField)):
+         return formats.number_format(value)
++    elif isinstance(field, models.JSONField):
++        # JSONField values are typically Python types (dict/list/etc.). Use the
++        # corresponding form field's prepare_value() to get a valid JSON
++        # representation and handle InvalidJSONInput.
++        return field.formfield().prepare_value(value)
+     elif isinstance(field, models.FileField) and value:
+         return format_html('<a href="{}">{}</a>', value.url, value)
+     else:
+         return display_for_value(value, empty_value_display)
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available, so I’ll patch the file by doing a precise text replacement with a short Python script. I’ll insert a `models.JSONField` branch into `display_for_field()` right after the numeric formatting branch, using `field.formfield().prepare_value(value)` so readonly admin renders valid JSON and preserves `InvalidJSONInput` behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/admin/utils.py")
+src = path.read_text(encoding="utf-8")
+
+old = """\
+    elif isinstance(field, (models.IntegerField, models.FloatField)):
+        return formats.number_format(value)
+    elif isinstance(field, models.FileField) and value:
+        return format_html('<a href="{}">{}</a>', value.url, value)
+"""
+
+new = """\
+    elif isinstance(field, (models.IntegerField, models.FloatField)):
+        return formats.number_format(value)
+    elif isinstance(field, models.JSONField):
+        # JSONField values are typically Python types (dict/list/etc.). Use the
+        # corresponding form field's prepare_value() to get a valid JSON
+        # representation and handle InvalidJSONInput.
+        return field.formfield().prepare_value(value)
+    elif isinstance(field, models.FileField) and value:
+        return format_html('<a href="{}">{}</a>', value.url, value)
+"""
+
+if old not in src:
+    raise SystemExit("Expected block not found; aborting without changes.")
+
+path.write_text(src.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I should confirm the code change landed in the correct location and has proper indentation/syntax. I’ll print the relevant section of `display_for_field()`.
+
+```bash
+cd /testbed && nl -ba django/contrib/admin/utils.py | sed -n '372,420p'
+```
+
+THOUGHT: I’ve added the JSONField special case; now I should quickly sanity-check behavior by calling `display_for_field()` directly with a `models.JSONField()` instance and values that previously rendered incorrectly (dict, list, and plain string). This verifies we now get JSON output (double quotes) rather than Python repr.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="x",
+        USE_TZ=True,
+        INSTALLED_APPS=[],
+    )
+
+from django.db import models
+from django.contrib.admin.utils import display_for_field
+
+f = models.JSONField()
+for v in ({"foo": "bar"}, [1, 2], "plain", 1, None):
+    out = display_for_field(v, f, empty_value_display="(empty)")
+    print(type(v).__name__, "->", out)
+PY
+```
+
+THOUGHT: The fix is implemented and a quick runtime check shows JSONField values now render as valid JSON (double quotes) in `display_for_field()`. Next I’ll stage the change and show the diff to submit.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

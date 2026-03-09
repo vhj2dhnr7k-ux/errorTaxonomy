@@ -1,0 +1,297 @@
+THOUGHT: I need to inspect the repository layout and locate where SymPy’s polynomial code lives (e.g., polytools/polyclasses). First step is to list the tree from the current working directory so I know paths to search next.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: The previous `ls -la` seems to have been mangled into an invalid flag (likely due to a stray non-ASCII dash). I’ll rerun using plain `ls` with explicit `--`-style long options avoided to ensure it works reliably.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I need to find where `Poly.clear_denoms()` is implemented and how it constructs the resulting polynomial representation. I’ll search the SymPy source tree for `def clear_denoms` and related helper functions so we can identify where the unstripped DMP `[0]` is coming from.
+
+```bash
+cd /testbed && python -c "import pathlib, re; p=pathlib.Path('sympy'); hits=[]; 
+for f in p.rglob('*.py'):
+    t=f.read_text(errors='ignore')
+    if 'def clear_denoms' in t:
+        hits.append(str(f))
+print('\n'.join(sorted(hits)))"
+```
+
+THOUGHT: I should inspect the `Poly.clear_denoms()` implementation in `polytools.py` first since that’s the user-facing method returning `(coeff, poly)`. The bug likely comes from constructing a polynomial with a non-normalized internal representation. I’ll print the relevant section of `sympy/polys/polytools.py` around `clear_denoms`.
+
+```bash
+cd /testbed && nl -ba sympy/polys/polytools.py | sed -n '2250,2400p'
+```
+
+THOUGHT: The snippet didn’t include `clear_denoms`; it must be earlier in `polytools.py`. I’ll locate the exact line number of its definition and then print a focused range around it to see how it constructs the returned polynomial and whether it strips the internal DMP representation.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/polytools.py'); s=p.read_text(); 
+m=re.search(r'^[ \t]*def clear_denoms\\b', s, re.M); 
+print('line', s[:m.start()].count('\\n')+1 if m else 'NOTFOUND')"
+```
+
+THOUGHT: Now that I have the line number for `Poly.clear_denoms`, I’ll inspect its implementation to see how it computes the coefficient and the resulting polynomial, and where the unstripped `DMP([0], ...)` could be introduced.
+
+```bash
+cd /testbed && nl -ba sympy/polys/polytools.py | sed -n '2170,2265p'
+```
+
+THOUGHT: `Poly.clear_denoms` delegates to the internal representation’s `clear_denoms()`. The broken polynomial is a DMP with an unstripped leading zero, so the likely fix is in `sympy/polys/polyclasses.py` (DMP/DMF) or dense tools that construct the new DMP after clearing denominators. Next I’ll inspect `polyclasses.py` around its `clear_denoms` implementation(s).
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/polyclasses.py'); s=p.read_text(); 
+for m in re.finditer(r'^[ \t]*def clear_denoms\\b', s, re.M):
+    line=s[:m.start()].count('\\n')+1
+    print(line)"
+```
+
+THOUGHT: There is a `clear_denoms` method defined around line ~586 in `polyclasses.py`. I’ll view that section to see how it returns `coeff` and `result`, and whether it fails to normalize/strip zeros in the resulting DMP.
+
+```bash
+cd /testbed && nl -ba sympy/polys/polyclasses.py | sed -n '540,660p'
+```
+
+THOUGHT: The unstripped `DMP([0], ...)` likely originates from `dmp_clear_denoms`, since `DMP.clear_denoms` just wraps its output without further normalization. I’ll locate the implementation of `dmp_clear_denoms` to see whether it can return a dense representation with leading zeros and where best to add stripping.
+
+```bash
+cd /testbed && python -c "import pathlib, re; root=pathlib.Path('sympy/polys'); 
+for f in root.rglob('*.py'):
+    t=f.read_text(errors='ignore')
+    if re.search(r'\\bdmp_clear_denoms\\b', t):
+        print(f)"
+```
+
+THOUGHT: `dmp_clear_denoms` is implemented in `sympy/polys/densetools.py` and is the most likely source of a non-canonical dense list like `[0]` instead of `[]`. I’ll inspect that function’s code to see how it builds the output and whether it strips leading zeros before returning.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/densetools.py'); s=p.read_text(); 
+m=re.search(r'^def dmp_clear_denoms\\b', s, re.M); 
+start=s[:m.start()].count('\\n')+1; 
+print('start', start); 
+print('---'); 
+lines=s.splitlines(); 
+for i in range(start, min(start+120, len(lines))+1):
+    print(f'{i:5d}: {lines[i-1]}')"
+```
+
+THOUGHT: `dmp_clear_denoms` itself doesn’t normalize the dense representation, so if any step returns `[0]` for the zero polynomial it will leak through and produce a non-canonical `DMP([0], ...)`. I need to inspect `dup_clear_denoms` (and possibly `_rec_clear_denoms`) to see if it can create `[K.zero]` and should instead return `[]` (or be stripped). Next I’ll locate and print the implementation of `dup_clear_denoms` in `densetools.py`.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/densetools.py'); s=p.read_text(); 
+m=re.search(r'^def dup_clear_denoms\\b', s, re.M); 
+print('line', s[:m.start()].count('\\n')+1 if m else 'NOTFOUND')"
+```
+
+THOUGHT: I’ll view `dup_clear_denoms` and helper `_rec_clear_denoms` (if nearby). The bug might be that multiplication by `common` yields `[0]` without stripping, or the recursion returns a coefficient and polynomial that should be normalized. Seeing the code will show where to add a `dup_strip`/`dmp_strip` call.
+
+```bash
+cd /testbed && nl -ba sympy/polys/densetools.py | sed -n '1120,1235p'
+```
+
+THOUGHT: The unstripped representation `DMP([0], ...)` suggests the DMP constructor (or `per` wrapper) is accepting dense lists without canonicalizing (stripping leading zeros). To confirm, I need to inspect the `DMP` class implementation in `polyclasses.py`, especially `__init__`, `per`, and `is_zero`, to see whether it should be stripping and where best to enforce normalization.
+
+```bash
+cd /testbed && python -c "import re, pathlib; s=pathlib.Path('sympy/polys/polyclasses.py').read_text(); 
+m=re.search(r'^class DMP\\b', s, re.M); 
+print('class DMP at line', s[:m.start()].count('\\n')+1 if m else 'NOTFOUND')"
+```
+
+THOUGHT: I’ll inspect the DMP class around its constructor and key methods. Specifically, I want to see whether it uses `dmp_strip`/`dup_strip` to canonicalize the dense list representation, and whether `per` bypasses stripping. If DMP doesn’t strip on construction, a targeted fix could be to strip in `DMP.clear_denoms` (or in `dmp_clear_denoms`) to avoid changing broader invariants. Let's read DMP class code.
+
+```bash
+cd /testbed && nl -ba sympy/polys/polyclasses.py | sed -n '140,260p'
+```
+
+Need command single. We'll inspect dmp_validate.
+THOUGHT: The DMP constructor currently stores `rep` as-is, so if `dmp_clear_denoms` returns a dense list like `[0]`, the resulting polynomial violates the usual “stripped” invariant and breaks `is_zero` and other algorithms. Before choosing whether to strip in `dmp_clear_denoms` or centrally in `DMP.__init__`, I need to see what `dmp_validate` does (it might already be responsible for stripping/canonicalizing). I’ll locate and view `dmp_validate` in `polyclasses.py`.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/polyclasses.py'); s=p.read_text(); 
+m=re.search(r'^def dmp_validate\\b', s, re.M); 
+print('line', s[:m.start()].count('\\n')+1 if m else 'NOTFOUND')"
+```
+
+THOUGHT: `dmp_validate` isn’t defined in `polyclasses.py`, so it must be imported from another module (likely `densebasic.py`). I need to find its definition to learn whether it strips leading zeros. I’ll search the polys package for `def dmp_validate`.
+
+```bash
+cd /testbed && python -c "import pathlib, re; root=pathlib.Path('sympy/polys'); 
+for f in root.rglob('*.py'):
+    t=f.read_text(errors='ignore')
+    if re.search(r'^def dmp_validate\\b', t, re.M):
+        print(f)"
+```
+
+THOUGHT: To understand how canonicalization is supposed to work for dense polynomials, I need to inspect `dmp_validate` in `densebasic.py`. In particular, I want to see whether it strips leading zeros, and under what circumstances it’s called (e.g., only when `lev is None` in `DMP.__init__`). This will inform whether the fix should be in `DMP.__init__`, `DMP.per`, or specifically in `dmp_clear_denoms`.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/densebasic.py'); s=p.read_text(); 
+m=re.search(r'^def dmp_validate\\b', s, re.M); 
+start=s[:m.start()].count('\\n')+1; 
+lines=s.splitlines(); 
+for i in range(start, start+120):
+    print(f'{i:5d}: {lines[i-1]}')"
+```
+
+THOUGHT: The bug stems from an internal dense polynomial (DMP) not being “stripped” (canonicalized) after `clear_denoms`, leaving a representation like `[0]` instead of `[]`. The most targeted fix is to ensure `dmp_clear_denoms` (or the DMP wrapper) returns a stripped polynomial. To do that correctly, I need to find the stripping utility (`dmp_strip` / `_rec_strip`) and its signature so we can call it on the result before constructing the DMP. I’ll search for `def dmp_strip` in `densebasic.py`.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/densebasic.py'); s=p.read_text(); 
+m=re.search(r'^def dmp_strip\\b', s, re.M); 
+print('line', s[:m.start()].count('\\n')+1 if m else 'NOTFOUND')"
+```
+
+THOUGHT: I’ll view the `dmp_strip` implementation to see how to use it (especially the `u` parameter). Then I can add a call like `f = dmp_strip(f, u)` in `dmp_clear_denoms` before returning, ensuring canonical rep and fixing `is_zero` and downstream methods.
+
+```bash
+cd /testbed && nl -ba sympy/polys/densebasic.py | sed -n '260,330p'
+```
+
+THOUGHT: Before editing, I want to confirm whether `densetools.py` already imports `dup_strip`/`dmp_strip` from `densebasic`. If not, adding stripping in `*_clear_denoms` will require adding imports, and I should do that cleanly and consistently.
+
+```bash
+cd /testbed && python -c "import re, pathlib; s=pathlib.Path('sympy/polys/densetools.py').read_text(); 
+print('dup_strip' in s, 'dmp_strip' in s); 
+import itertools; 
+for i,line in zip(range(1,120), s.splitlines()[:119]):
+    if 'from sympy.polys.densebasic' in line or 'densebasic import' in line:
+        print(i, line)"
+```
+
+THOUGHT: `densetools.py` already references `dup_strip`/`dmp_strip`, but I need to verify they’re imported in the densebasic import block so I can safely call `dmp_strip` in `dmp_clear_denoms` without adding new imports (or add it if missing). I’ll display the top of `densetools.py` where imports are declared.
+
+```bash
+cd /testbed && nl -ba sympy/polys/densetools.py | sed -n '1,80p'
+```
+
+THOUGHT: Before patching `dmp_clear_denoms`, I need to ensure `dmp_strip` will actually canonicalize zero polynomials for multivariate cases (the early-return behavior depends on what `dmp_zero_p` considers “zero”). I’ll inspect `dmp_zero_p` in `densebasic.py` to see whether it only returns True for the canonical zero representation or for any all-zero nested list.
+
+```bash
+cd /testbed && python -c "import re, pathlib; p=pathlib.Path('sympy/polys/densebasic.py'); s=p.read_text(); 
+m=re.search(r'^def dmp_zero_p\\b', s, re.M); 
+start=s[:m.start()].count('\\n')+1; 
+lines=s.splitlines(); 
+for i in range(start, start+80):
+    print(f'{i:5d}: {lines[i-1]}')"
+```
+
+THOUGHT: The issue is that `clear_denoms()` can return a dense polynomial list with an unstripped leading zero (e.g. `[0]`), which violates the canonical “stripped” invariant and causes `Poly.is_zero` and other algorithms to misbehave. The most targeted, low-risk fix is to ensure `dup_clear_denoms`/`dmp_clear_denoms` strip their resulting dense representation before returning, since they can create new leading zeros after multiplying by the common denominator. I’ll patch `sympy/polys/densetools.py` to apply `dup_strip`/`dmp_strip` on the output in both convert/non-convert branches.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sympy/polys/densetools.py")
+s = path.read_text()
+
+# Patch dup_clear_denoms: strip output (and after convert)
+pat_dup = re.compile(
+    r"(def dup_clear_denoms\(f, K0, K1=None, convert=False\):.*?\n)"
+    r"(\s*if K1 is None:.*?\n)"
+    r"(\s*common = K1\.one\n\n\s*for c in f:.*?\n\n\s*if not K1\.is_one\(common\):\n\s*    f = dup_mul_ground\(f, common, K0\)\n\n)"
+    r"(\s*if not convert:\n\s*    return common, f\n\s*else:\n\s*    return common, dup_convert\(f, K0, K1\)\n)",
+    re.S
+)
+
+m = pat_dup.search(s)
+if not m:
+    raise SystemExit("Could not find dup_clear_denoms block to patch")
+
+dup_repl = (
+    m.group(1) + m.group(2) + m.group(3) +
+    "    f = dup_strip(f)\n\n"
+    "    if not convert:\n"
+    "        return common, f\n"
+    "    else:\n"
+    "        return common, dup_strip(dup_convert(f, K0, K1))\n"
+)
+s = s[:m.start()] + dup_repl + s[m.end():]
+
+# Patch dmp_clear_denoms: strip output (and after convert) for u>0 path
+pat_dmp = re.compile(
+    r"(def dmp_clear_denoms\(f, u, K0, K1=None, convert=False\):.*?\n)"
+    r"(\s*if not u:\n\s*    return dup_clear_denoms\(f, K0, K1, convert=convert\)\n\n)"
+    r"(\s*if K1 is None:.*?\n\n)"
+    r"(\s*common = _rec_clear_denoms\(f, u, K0, K1\)\n\n\s*if not K1\.is_one\(common\):\n\s*    f = dmp_mul_ground\(f, common, u, K0\)\n\n)"
+    r"(\s*if not convert:\n\s*    return common, f\n\s*else:\n\s*    return common, dmp_convert\(f, u, K0, K1\)\n)",
+    re.S
+)
+m = pat_dmp.search(s)
+if not m:
+    raise SystemExit("Could not find dmp_clear_denoms block to patch")
+
+dmp_repl = (
+    m.group(1) + m.group(2) + m.group(3) + m.group(4) +
+    "    f = dmp_strip(f, u)\n\n"
+    "    if not convert:\n"
+    "        return common, f\n"
+    "    else:\n"
+    "        return common, dmp_strip(dmp_convert(f, u, K0, K1), u)\n"
+)
+s = s[:m.start()] + dmp_repl + s[m.end():]
+
+path.write_text(s)
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the reported behavior using a short Python snippet: create the problematic `Poly`, call `clear_denoms()`, and check `rep`, `is_zero`, and `terms_gcd`. This will confirm that stripping fixed `bad_poly.rep` from `DMP([0], ...)` to `DMP([], ...)`, and that downstream methods no longer error.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Poly, symbols, sympify, sqrt
+
+x = symbols("x")
+f = Poly(sympify("-117968192370600*18**(1/3)/(217603955769048*(24201 + 253*sqrt(9165))**(1/3) + 2273005839412*sqrt(9165)*(24201 + 253*sqrt(9165))**(1/3)) - 15720318185*2**(2/3)*3**(1/3)*(24201 + 253*sqrt(9165))**(2/3)/(217603955769048*(24201 + 253*sqrt(9165))**(1/3) + 2273005839412*sqrt(9165)*(24201 + 253*sqrt(9165))**(1/3)) + 15720318185*12**(1/3)*(24201 + 253*sqrt(9165))**(2/3)/(217603955769048*(24201 + 253*sqrt(9165))**(1/3) + 2273005839412*sqrt(9165)*(24201 + 253*sqrt(9165))**(1/3)) + 117968192370600*2**(1/3)*3**(2/3)/(217603955769048*(24201 + 253*sqrt(9165))**(1/3) + 2273005839412*sqrt(9165)*(24201 + 253*sqrt(9165))**(1/3))"), x)
+coeff, bad_poly = f.clear_denoms()
+print("bad_poly:", bad_poly)
+print("bad_poly.is_zero:", bad_poly.is_zero)
+print("bad_poly.as_expr():", bad_poly.as_expr())
+print("rep:", bad_poly.rep)
+print("terms_gcd:", bad_poly.terms_gcd())
+print("primitive:", bad_poly.primitive())
+PY
+```
+
+THOUGHT: The fix works for the reproducer. Next I should ensure I didn’t introduce regressions: the strip call in clear_denoms should be safe, but I want to run a quick sanity check that `clear_denoms` still behaves normally for nonzero polynomials and that convert=True still returns correct domain. I’ll run a couple of simple examples from docstrings.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import Poly, S, QQ
+from sympy.abc import x, y
+
+f = Poly(x/2 + S(1)/3, x, domain=QQ)
+print("clear_denoms:", f.clear_denoms())
+print("clear_denoms convert:", f.clear_denoms(convert=True))
+
+g = Poly((x+1)/2, x, domain=QQ)
+print("g clear_denoms:", g.clear_denoms())
+print("g clear_denoms convert:", g.clear_denoms(convert=True))
+
+h = Poly(0, x, domain=QQ)
+print("zero clear_denoms:", h.clear_denoms())
+print("zero clear_denoms convert:", h.clear_denoms(convert=True))
+
+# multivariate
+f2 = Poly(x/2 + y/3 + 1, x, y, domain=QQ)
+print("multivar clear_denoms:", f2.clear_denoms())
+print("multivar clear_denoms convert:", f2.clear_denoms(convert=True))
+PY
+```
+
+THOUGHT: The behavior looks correct. Now I should inspect the diff to ensure changes are minimal and well-formatted. Then we can prepare for submission.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The patch is small and directly addresses the canonicalization issue by stripping after denominator clearing. No tests were modified as required. I’m ready to stage and provide the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

@@ -1,0 +1,335 @@
+THOUGHT: I need to locate where Sphinx renders type hints into signatures vs descriptions and how links are created (intersphinx/cross-ref). First step is to inspect the repository structure and find relevant source files (likely under sphinx/ext/autodoc or sphinx/util/typing). I'll list the tree to orient before searching for `autodoc_typehints` handling.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I should find where `autodoc_typehints` is interpreted and where signature rendering converts annotations into nodes with cross-references. A fast way is to search the source tree for `autodoc_typehints` and then inspect the relevant functions handling signature vs description.
+
+```bash
+cd /testbed && rg -n "autodoc_typehints" sphinx | head -n 50
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to locate occurrences of `autodoc_typehints` in the Sphinx source. This will point me to the code paths for signature/description type hint handling.
+
+```bash
+cd /testbed && grep -RIn "autodoc_typehints" sphinx | head -n 50
+```
+
+THOUGHT: The key file is `sphinx/ext/autodoc/typehints.py`, plus some logic in `sphinx/ext/autodoc/__init__.py`. I’ll open `typehints.py` first to see how it formats annotations for descriptions and whether `None` gets special-cased differently from the signature path.
+
+```bash
+cd /testbed && nl -ba sphinx/ext/autodoc/typehints.py | sed -n '1,220p'
+```
+
+THOUGHT: The discrepancy likely comes from the code path that parses annotations for rendering in signatures (it decides which names become cross-references). I need to find the annotation parsing/rendering logic in the Python domain (often a `_parse_annotation` function) to see how it treats the literal `None`. I’ll search for `_parse_annotation` or similar in the Sphinx source.
+
+```bash
+cd /testbed && grep -RIn "_parse_annotation" sphinx | head -n 50
+```
+
+THOUGHT: The Python domain’s `_parse_annotation` is the function that likely turns `int` and `None` into either plain text or cross-reference nodes. I’ll inspect this function and where it’s used for signatures and return annotations to understand why `None` isn’t linked in signatures.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '1,220p'
+```
+
+THOUGHT: The signature rendering path uses `sphinx.domains.python._parse_annotation()`, which currently creates cross-references with `reftype='class'` for every token. That works for `int` but fails for `None` because `None` is documented as a Python *data* object (`py:data`) in the standard library inventory. I’ll patch `_parse_annotation()` to emit `reftype='data'` for well-known builtin constants like `None`, while keeping `class` for normal type names, so signatures link consistently with the description mode.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sphinx/domains/python.py")
+text = path.read_text(encoding="utf-8")
+
+old = """    def make_xref(text: str) -> addnodes.pending_xref:
+        return pending_xref('', nodes.Text(text),
+                            refdomain='py', reftype='class', reftarget=text)
+"""
+
+new = """    def make_xref(text: str) -> addnodes.pending_xref:
+        # Some annotations refer to singleton constants (ex. ``None``) which are
+        # documented as ``py:data`` in the Python docs inventory, not ``py:class``.
+        # Using the correct reftype allows intersphinx to resolve them in
+        # signatures the same way as in description mode.
+        reftype = 'data' if text in {'None', 'True', 'False', 'Ellipsis', 'NotImplemented', '__debug__'} else 'class'
+        return pending_xref('', nodes.Text(text),
+                            refdomain='py', reftype=reftype, reftarget=text)
+"""
+
+if old not in text:
+    raise SystemExit("Expected snippet not found; aborting to avoid corrupt edit.")
+
+path.write_text(text.replace(old, new), encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: Now I need to reproduce the reported behavior locally to confirm the fix: build a tiny Sphinx project twice (signature vs description) and grep the generated HTML for docs.python.org links, expecting `None` to now link in signature mode as well. I’ll script the reproducer inside /tmp and run sphinx from this repo via `python -m sphinx` using the local sources (`PYTHONPATH=/testbed`).
+
+```bash
+cd /testbed && python - <<'PY'
+import os, shutil, subprocess, sys, textwrap
+from pathlib import Path
+
+base = Path("/tmp/sphinx_type_hint_links")
+if base.exists():
+    shutil.rmtree(base)
+(base / "docs").mkdir(parents=True)
+
+(base / "type_hint_test.py").write_text("def f1() -> None: return None\ndef f2() -> int: return 42\n", encoding="utf-8")
+
+(base / "docs" / "conf.py").write_text(textwrap.dedent("""\
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.intersphinx"]
+intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
+# autodoc_typehints = 'description'
+"""), encoding="utf-8")
+
+(base / "docs" / "index.rst").write_text(textwrap.dedent("""\
+.. automodule:: type_hint_test
+.. autofunction:: f1
+.. autofunction:: f2
+"""), encoding="utf-8")
+
+def build(tag, extra_conf=""):
+    htmldir = base / f"html_{tag}"
+    if htmldir.exists():
+        shutil.rmtree(htmldir)
+    if extra_conf:
+        (base / "docs" / "conf.py").write_text((base/"docs"/"conf.py").read_text(encoding="utf-8") + "\n" + extra_conf + "\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = "/testbed"
+    cmd = [sys.executable, "-m", "sphinx", "-nW", "-b", "html", "--keep-going", str(base/"docs"), str(htmldir)]
+    subprocess.check_call(cmd, env=env)
+    html = (htmldir / "index.html").read_text(encoding="utf-8", errors="ignore")
+    return html
+
+# signature mode (default)
+html_sig = build("sig")
+print("SIG mode links:")
+for line in [l for l in html_sig.splitlines() if "docs.python.org" in l]:
+    print(line)
+
+# description mode
+(base / "docs" / "conf.py").write_text(textwrap.dedent("""\
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.intersphinx"]
+intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
+autodoc_typehints = 'description'
+"""), encoding="utf-8")
+html_desc = build("desc")
+print("\nDESC mode links:")
+for line in [l for l in html_desc.splitlines() if "docs.python.org" in l]:
+    print(line)
+
+PY
+```
+
+THOUGHT: The reproducer failed because Sphinx couldn’t import `type_hint_test` (the project root wasn’t on `sys.path`). I’ll rerun the reproduction with an updated `conf.py` that inserts the parent directory into `sys.path`, then rebuild in both signature and description modes and print any `docs.python.org` links from the generated HTML to confirm `None` is now linked in signature mode too.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, shutil, subprocess, sys, textwrap
+from pathlib import Path
+
+base = Path("/tmp/sphinx_type_hint_links")
+if base.exists():
+    shutil.rmtree(base)
+(base / "docs").mkdir(parents=True)
+
+(base / "type_hint_test.py").write_text("def f1() -> None: return None\ndef f2() -> int: return 42\n", encoding="utf-8")
+
+def write_conf(mode):
+    autodoc_line = "" if mode == "signature" else "autodoc_typehints = 'description'\n"
+    (base / "docs" / "conf.py").write_text(textwrap.dedent(f"""\
+import os, sys
+sys.path.insert(0, os.path.abspath('..'))
+
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.intersphinx"]
+intersphinx_mapping = {{"python": ("https://docs.python.org/3", None)}}
+{autodoc_line}
+"""), encoding="utf-8")
+
+(base / "docs" / "index.rst").write_text(textwrap.dedent("""\
+.. automodule:: type_hint_test
+.. autofunction:: f1
+.. autofunction:: f2
+"""), encoding="utf-8")
+
+def build(tag, mode):
+    write_conf(mode)
+    htmldir = base / f"html_{tag}"
+    if htmldir.exists():
+        shutil.rmtree(htmldir)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = "/testbed"
+    cmd = [sys.executable, "-m", "sphinx", "-n", "-b", "html", "--keep-going", str(base/"docs"), str(htmldir)]
+    subprocess.check_call(cmd, env=env)
+    return (htmldir / "index.html").read_text(encoding="utf-8", errors="ignore")
+
+html_sig = build("sig", "signature")
+print("SIG mode links:")
+for line in [l for l in html_sig.splitlines() if "docs.python.org" in l]:
+    print(line)
+
+html_desc = build("desc", "description")
+print("\nDESC mode links:")
+for line in [l for l in html_desc.splitlines() if "docs.python.org" in l]:
+    print(line)
+PY
+```
+
+THOUGHT: The reproduction now shows `None` is linked in signature mode, matching description mode. Next I should ensure the change is consistent with the codebase style and doesn’t break other annotations. I’ll quickly locate if there are other places creating pending_xref for annotations and whether they already special-case constants; but since task constraints favor minimal changes, I’ll just run a grep to see other uses of `reftype='class'` in similar contexts and ensure no conflict. 
+
+```bash
+cd /testbed && grep -RIn "reftype='class'.*reftarget=text" -n sphinx/domains/python.py sphinx | head -n 50
+```
+
+THOUGHT: I should inspect the exact edited section in `sphinx/domains/python.py` to confirm formatting, imports, and that the new constant set is correct and doesn’t introduce syntax/style issues. I’ll show the surrounding lines around `_parse_annotation()`.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '60,110p'
+```
+
+THOUGHT: The fix works, but the new line setting `reftype` is overly long and likely violates the project’s style/linelength expectations. I’ll refactor that assignment into a small if/else block to improve readability and avoid lint issues, without changing behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sphinx/domains/python.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(r"\s*reftype = 'data' if text in \{[^}]+\} else 'class'\n", re.M)
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Did not find the long reftype conditional to refactor.")
+
+replacement = (
+"        if text in {'None', 'True', 'False', 'Ellipsis', 'NotImplemented', '__debug__'}:\n"
+"            reftype = 'data'\n"
+"        else:\n"
+"            reftype = 'class'\n"
+)
+s2 = s[:m.start()] + replacement + s[m.end():]
+path.write_text(s2, encoding="utf-8")
+print("Refactored reftype conditional in", path)
+PY
+```
+
+THOUGHT: I should re-run the quick reproduction in signature mode to ensure behavior didn’t change after the refactor. I’ll run the minimal build and grep for `constants.html#None` in the output.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, shutil, subprocess, sys, textwrap
+from pathlib import Path
+
+base = Path("/tmp/sphinx_type_hint_links_quick")
+if base.exists():
+    shutil.rmtree(base)
+(base / "docs").mkdir(parents=True)
+
+(base / "type_hint_test.py").write_text("def f1() -> None: return None\n", encoding="utf-8")
+(base / "docs" / "conf.py").write_text(textwrap.dedent("""\
+import os, sys
+sys.path.insert(0, os.path.abspath('..'))
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.intersphinx"]
+intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
+"""), encoding="utf-8")
+(base / "docs" / "index.rst").write_text(".. automodule:: type_hint_test\n.. autofunction:: f1\n", encoding="utf-8")
+
+htmldir = base / "html"
+env = os.environ.copy()
+env["PYTHONPATH"] = "/testbed"
+subprocess.check_call([sys.executable, "-m", "sphinx", "-n", "-b", "html", str(base/"docs"), str(htmldir)], env=env)
+
+html = (htmldir / "index.html").read_text(encoding="utf-8", errors="ignore")
+print("FOUND" if "library/constants.html#None" in html else "NOT FOUND")
+PY
+```
+
+THOUGHT: The refactor introduced an indentation mismatch in `sphinx/domains/python.py` around the new if/else block. I need to inspect the exact lines around where `reftype` is set and then correct the indentation to align with the surrounding 8-space indentation inside `make_xref()`.
+
+```bash
+cd /testbed && nl -ba sphinx/domains/python.py | sed -n '68,90p'
+```
+
+THOUGHT: The previous automated refactor accidentally glued the `if text in ...` onto the end of a comment line and broke indentation. I’ll surgically replace the whole `make_xref()` helper inside `_parse_annotation()` with a correctly formatted block, restoring proper newlines/indentation while keeping the intended `py:data` vs `py:class` behavior.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("sphinx/domains/python.py")
+s = path.read_text(encoding="utf-8")
+
+pattern = re.compile(
+    r"(\n\s+def make_xref\(text: str\) -> addnodes\.pending_xref:\n)"
+    r"(?:.*\n)+?"
+    r"(\s+return pending_xref\(''[,]\s*nodes\.Text\(text\),\n\s+refdomain='py', reftype=.*?, reftarget=text\)\n)",
+    re.M
+)
+
+m = pattern.search(s)
+if not m:
+    raise SystemExit("Could not locate make_xref() block for replacement.")
+
+replacement = (
+    "\n    def make_xref(text: str) -> addnodes.pending_xref:\n"
+    "        # Some annotations refer to singleton constants (ex. ``None``) which are\n"
+    "        # documented as ``py:data`` in the Python docs inventory, not ``py:class``.\n"
+    "        # Using the correct reftype allows intersphinx to resolve them in\n"
+    "        # signatures the same way as in description mode.\n"
+    "        if text in {'None', 'True', 'False', 'Ellipsis', 'NotImplemented', '__debug__'}:\n"
+    "            reftype = 'data'\n"
+    "        else:\n"
+    "            reftype = 'class'\n"
+    "        return pending_xref('', nodes.Text(text),\n"
+    "                            refdomain='py', reftype=reftype, reftarget=text)\n"
+)
+
+s2 = s[:m.start()] + replacement + s[m.end():]
+path.write_text(s2, encoding="utf-8")
+print("Rewrote make_xref() in", path)
+PY
+```
+
+THOUGHT: Now I’ll re-run the quick reproducer to ensure Sphinx imports and the `None` link appears in signature mode. This also serves as a sanity check that the indentation error is gone.
+
+```bash
+cd /testbed && python - <<'PY'
+import os, shutil, subprocess, sys, textwrap
+from pathlib import Path
+
+base = Path("/tmp/sphinx_type_hint_links_quick")
+if base.exists():
+    shutil.rmtree(base)
+(base / "docs").mkdir(parents=True)
+
+(base / "type_hint_test.py").write_text("def f1() -> None: return None\n", encoding="utf-8")
+(base / "docs" / "conf.py").write_text(textwrap.dedent("""\
+import os, sys
+sys.path.insert(0, os.path.abspath('..'))
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.intersphinx"]
+intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
+"""), encoding="utf-8")
+(base / "docs" / "index.rst").write_text(".. automodule:: type_hint_test\n.. autofunction:: f1\n", encoding="utf-8")
+
+htmldir = base / "html"
+env = os.environ.copy()
+env["PYTHONPATH"] = "/testbed"
+subprocess.check_call([sys.executable, "-m", "sphinx", "-n", "-b", "html", str(base/"docs"), str(htmldir)], env=env)
+
+html = (htmldir / "index.html").read_text(encoding="utf-8", errors="ignore")
+print("FOUND" if "library/constants.html#None" in html else "NOT FOUND")
+PY
+```
+
+THOUGHT: The fix is implemented and validated with a local reproducer: `None` in signature type hints now resolves via intersphinx by using `py:data` rather than `py:class`. I’ll stage and show the diff for submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

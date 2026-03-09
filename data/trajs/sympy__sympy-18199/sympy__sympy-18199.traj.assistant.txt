@@ -1,0 +1,119 @@
+THOUGHT: I need to locate where `nthroot_mod` is implemented in this codebase and inspect its current behavior, especially around the `a % p == 0` case mentioned in the PR description. First step is to search the repository for the definition and usages of `nthroot_mod`.
+
+```bash
+cd /testbed && rg -n "def\s+nthroot_mod|nthroot_mod\(" .
+```
+
+THOUGHT: `rg` (ripgrep) isn’t available, so I’ll use `grep -R` to find the `nthroot_mod` definition and any references. Once I locate the implementing file, I can inspect and patch it to include `0` as a root when `a % p == 0`.
+
+```bash
+cd /testbed && grep -RIn --line-number --binary-files=without-match "def nthroot_mod\|nthroot_mod(" .
+```
+
+THOUGHT: I’ve found the implementation in `sympy/ntheory/residue_ntheory.py`. Next I need to inspect the current logic around reduction modulo `p` and root generation, to see where the `a % p == 0` special case should be handled and how roots are returned (single root vs `all_roots=True`).
+
+```bash
+cd /testbed && nl -ba sympy/ntheory/residue_ntheory.py | sed -n '720,860p'
+```
+
+THOUGHT: Before changing control flow in `nthroot_mod`, I want to see how the existing test suite (and other code) expects it to behave for composite moduli. I'll search for any uses of `nthroot_mod(..., composite)` expecting `None` or other behavior, to minimize the risk of unintended behavior changes when adding the `a % p == 0` special-case.  
+
+```bash
+cd /testbed && grep -RIn --line-number "nthroot_mod\(" sympy | grep -E "\b(36|74|8|9|10|12|14|15|16|18|20|21|22|24|25|26|27|28|30|32|33|34|35|38|39|40)\b" || true
+```
+
+THOUGHT: The grep error is because `\(` is treated as a special grouping token in basic regex. I’ll switch to fixed-string search for `nthroot_mod(` to safely list call sites, then I can inspect expectations around edge cases like composite moduli and `a ≡ 0 (mod p)`.
+
+```bash
+cd /testbed && grep -RIn -F "nthroot_mod(" sympy | head -n 50
+```
+
+THOUGHT: To implement the fix safely, I need to see how `nthroot_mod` is currently tested and what assumptions exist. I’ll inspect the relevant section of `sympy/ntheory/tests/test_residue.py` to understand expected behavior and add the `a % p == 0` handling in a compatible way (without touching tests, but ensuring the change fits expectations).
+
+```bash
+cd /testbed && nl -ba sympy/ntheory/tests/test_residue.py | sed -n '130,220p'
+```
+
+THOUGHT: I need to see how `is_nthpow_residue` behaves when `a % p == 0` to understand why `nthroot_mod` misses the `0` root. Likely the function reduces `a` modulo `p` late (or not at all) and then computes nonzero roots only. I’ll inspect the implementation of `is_nthpow_residue` in the same module to decide the correct, general fix point in `nthroot_mod`.
+
+```bash
+cd /testbed && grep -n "def is_nthpow_residue" -n sympy/ntheory/residue_ntheory.py && nl -ba sympy/ntheory/residue_ntheory.py | sed -n '600,740p'
+```
+
+THOUGHT: `is_nthpow_residue` already returns True when `a % p == 0`, but `nthroot_mod` then proceeds into algorithms that assume `a` is nonzero in the field, causing it to miss (or fail to find) the valid root `x ≡ 0 (mod p)`. To fix generally for prime moduli while preserving existing behavior for composite `p` (still NotImplemented), I’ll insert an early-return after the prime check: reduce `a` modulo `p` and if it is 0, return `0` (or `[0]` when `all_roots=True`). I’ll patch `sympy/ntheory/residue_ntheory.py` accordingly.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/ntheory/residue_ntheory.py")
+s = path.read_text()
+
+needle = '    if not isprime(p):\n        raise NotImplementedError("Not implemented for composite p")\n'
+insert = needle + '\n    a = a % p\n    if a == 0:\n        return [0] if all_roots else 0\n'
+
+if insert in s:
+    raise SystemExit("Patch already applied.")
+
+if needle not in s:
+    raise SystemExit("Expected insertion point not found.")
+
+path.write_text(s.replace(needle, insert, 1))
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I should reproduce the reported issue and ensure the function returns 0 for `a` divisible by `p`, including the specific example `nthroot_mod(17*17, 5, 17)`. I’ll run a small Python snippet importing the local sympy package from this repo and check both `all_roots=False` and `all_roots=True`.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy.ntheory.residue_ntheory import nthroot_mod
+
+print("single:", nthroot_mod(17*17, 5, 17))
+print("all:", nthroot_mod(17*17, 5, 17, True))
+PY
+```
+
+THOUGHT: The fix works for the reported case. Next, ensure we didn’t break typical nonzero cases and that behavior remains consistent. I’ll run a few quick sanity checks for known examples from the docstring and existing tests, without running the full test suite yet, to validate no regressions.  
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy.ntheory.residue_ntheory import nthroot_mod
+
+print(nthroot_mod(11, 4, 19))
+print(nthroot_mod(11, 4, 19, True))
+print(nthroot_mod(68, 3, 109))
+print(nthroot_mod(11, 3, 109))
+PY
+```
+
+THOUGHT: To ensure the change integrates cleanly with the codebase, I’ll run the existing residue-related tests that cover `nthroot_mod` behavior. This should confirm no regressions and that the new `a % p == 0` handling doesn’t disrupt other cases.
+
+```bash
+cd /testbed && python -m pytest -q sympy/ntheory/tests/test_residue.py -k nthroot_mod
+```
+
+THOUGHT: Since pytest isn’t available, I’ll at least inspect the git diff to confirm the change is minimal, correctly placed, and doesn’t accidentally alter other logic. This also lets me verify formatting/indentation and that only the intended file changed.
+
+```bash
+cd /testbed && git diff
+```
+
+THOUGHT: The diff looks correct. As a final check, I’ll ensure there isn’t a similar issue in `sqrt_mod` (since it’s used for n=2 and likely already handles 0), and also make sure `nthroot_mod` now reduces `a` modulo `p` consistently for all paths. I’ll quickly search `sqrt_mod` behavior for `a==0` and confirm no contradictions; I’ll just run a small snippet rather than editing more.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy.ntheory.residue_ntheory import sqrt_mod, nthroot_mod
+
+print("sqrt_mod(0, 17):", sqrt_mod(0, 17))
+print("sqrt_mod(0, 17, True):", sqrt_mod(0, 17, True))
+print("nthroot_mod(0, 5, 17):", nthroot_mod(0, 5, 17))
+print("nthroot_mod(0, 5, 17, True):", nthroot_mod(0, 5, 17, True))
+PY
+```
+
+THOUGHT: Everything looks consistent and the fix is minimal and general for prime modulus. Now I’ll stage the changes and provide the final diff for submission as requested.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```

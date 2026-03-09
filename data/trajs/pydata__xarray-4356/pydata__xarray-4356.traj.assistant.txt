@@ -1,0 +1,312 @@
+THOUGHT: I need to locate the xarray implementation of reductions with `min_count` (likely in `xarray/core/nanops.py`) and inspect how it computes valid element counts. First I’ll explore the repository structure and confirm the relevant file locations.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The bug likely lives in `xarray/core/nanops.py` where `min_count` uses `mask.shape[axis]` and fails when `axis` is a tuple/list (multiple dims). I’ll open that file around the referenced logic to understand current behavior and how best to generalize it for multi-axis reductions.
+
+```bash
+cd /testbed && nl -ba xarray/core/nanops.py | sed -n '1,120p'
+```
+
+THOUGHT: I’ll implement support for `min_count` when `axis` is a tuple/list by removing the hard error and computing the total number of elements reduced as the product of sizes along the reduced axes. Before editing, I’ll search for other uses/assumptions about `_maybe_null_out` and `min_count` to ensure a consistent fix.
+
+```bash
+cd /testbed && rg "_maybe_null_out" -n
+```
+
+THOUGHT: `rg` isn’t available, so I’ll use `grep -R` to find all call sites of `_maybe_null_out` and understand what shapes/axis types it may receive (including dask arrays). This will help implement a general fix for tuple axes without breaking other reductions.
+
+```bash
+cd /testbed && grep -R --line-number "_maybe_null_out" xarray/core
+```
+
+THOUGHT: There’s another reduction using `_maybe_null_out` (likely `nanprod` or similar). I’ll inspect the surrounding code to confirm expected behavior and ensure the multi-axis fix is appropriate for all call sites.
+
+```bash
+cd /testbed && nl -ba xarray/core/nanops.py | sed -n '150,220p'
+```
+
+THOUGHT: I’ll update `_maybe_null_out` in `xarray/core/nanops.py` to support `axis` being a tuple/list by computing the reduced element count as the product of the sizes along the reduced axes (instead of raising). I’ll apply an in-place edit via a small Python script to precisely rewrite that function block while keeping the rest of the file unchanged.
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("xarray/core/nanops.py")
+text = path.read_text()
+
+pattern = re.compile(
+    r"def _maybe_null_out\(result, axis, mask, min_count=1\):\n"
+    r"    \"\"\"\n"
+    r"    xarray version of pandas\.core\.nanops\._maybe_null_out\n"
+    r"    \"\"\"\n"
+    r"    if hasattr\(axis, \"__len__\"\):  # if tuple or list\n"
+    r"        raise ValueError\(\n"
+    r"            \"min_count is not available for reduction with more than one dimensions\.\"\n"
+    r"        \)\n\n"
+    r"    if axis is not None and getattr\(result, \"ndim\", False\):\n"
+    r"        null_mask = \(mask\.shape\[axis\] - mask\.sum\(axis\) - min_count\) < 0\n"
+    r"        if null_mask\.any\(\):\n"
+    r"            dtype, fill_value = dtypes\.maybe_promote\(result\.dtype\)\n"
+    r"            result = result\.astype\(dtype\)\n"
+    r"            result\[null_mask\] = fill_value\n\n"
+    r"    elif getattr\(result, \"dtype\", None\) not in dtypes\.NAT_TYPES:\n"
+    r"        null_mask = mask\.size - mask\.sum\(\)\n"
+    r"        if null_mask < min_count:\n"
+    r"            result = np\.nan\n\n"
+    r"    return result\n",
+    re.M,
+)
+
+replacement = (
+    "def _maybe_null_out(result, axis, mask, min_count=1):\n"
+    "    \"\"\"\n"
+    "    xarray version of pandas.core.nanops._maybe_null_out\n"
+    "    \"\"\"\n"
+    "\n"
+    "    if axis is not None and getattr(result, \"ndim\", False):\n"
+    "        if hasattr(axis, \"__len__\"):  # if tuple or list\n"
+    "            # total number of elements reduced over each remaining position\n"
+    "            n = int(np.prod(np.take(mask.shape, axis)))\n"
+    "        else:\n"
+    "            n = mask.shape[axis]\n"
+    "        null_mask = (n - mask.sum(axis) - min_count) < 0\n"
+    "        if null_mask.any():\n"
+    "            dtype, fill_value = dtypes.maybe_promote(result.dtype)\n"
+    "            result = result.astype(dtype)\n"
+    "            result[null_mask] = fill_value\n"
+    "\n"
+    "    elif getattr(result, \"dtype\", None) not in dtypes.NAT_TYPES:\n"
+    "        null_mask = mask.size - mask.sum()\n"
+    "        if null_mask < min_count:\n"
+    "            result = np.nan\n"
+    "\n"
+    "    return result\n"
+)
+
+new_text, nsubs = pattern.subn(replacement, text)
+if nsubs != 1:
+    raise SystemExit(f"Expected to patch 1 block, patched {nsubs}")
+
+path.write_text(new_text)
+PY
+```
+
+THOUGHT: Now I need to confirm the edit looks correct and is syntactically valid, then reproduce the reported failure (sum with multiple dims and min_count) to ensure it no longer errors and returns expected results (NaN/nulling behavior). I’ll view the updated function to verify the patch.
+
+```bash
+cd /testbed && nl -ba xarray/core/nanops.py | sed -n '15,70p'
+```
+
+THOUGHT: Next I’ll reproduce the original failing example using the local checkout (ensuring `import xarray` uses `/testbed`) to confirm that `sum(..., min_count=1)` over multiple dimensions no longer raises and returns the expected scalar result.
+
+```bash
+cd /testbed && python -c "import sys; sys.path.insert(0, '.'); import xarray as xr; da = xr.DataArray([[1., 2, 3], [4, 5, 6]]); print(da.sum(['dim_0','dim_1'], min_count=1).values)"
+```
+
+THOUGHT: The basic case works. I should validate `min_count` behavior with NaNs and multi-axis reductions: if not enough non-NaN values, result should be NaN. I’ll run a few quick checks: (1) all NaN with min_count=1 -> NaN; (2) one valid value with min_count=2 -> NaN; (3) one valid value with min_count=1 -> value; all reduced over two dims.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import numpy as np
+import xarray as xr
+
+da_allnan = xr.DataArray([[np.nan, np.nan],[np.nan, np.nan]])
+print("allnan min_count=1:", da_allnan.sum(["dim_0","dim_1"], min_count=1).values)
+
+da_one = xr.DataArray([[1.0, np.nan],[np.nan, np.nan]])
+print("one valid min_count=2:", da_one.sum(["dim_0","dim_1"], min_count=2).values)
+print("one valid min_count=1:", da_one.sum(["dim_0","dim_1"], min_count=1).values)
+PY
+```
+
+THOUGHT: The observed behavior suggests `min_count` is being accepted but the nulling logic isn’t actually producing NaNs (all-NaN summed to 0, etc.). I need to trace how `min_count` flows into `nanops.nansum/_maybe_null_out` and inspect other call paths. First I’ll search the codebase for `min_count` handling and where `nansum` is called, using `grep` since ripgrep isn’t available.
+
+```bash
+cd /testbed && grep -R --line-number "min_count" xarray/core | head -n 50
+```
+
+THOUGHT: The multi-axis error is gone, but `min_count` semantics appear broken (all-NaN sum returning 0). That suggests `_maybe_null_out` isn’t being reached or its scalar/nulling branch isn’t behaving as expected in the actual reduction path. I’ll inspect the reduction implementation in `xarray/core/duck_array_ops.py` (where `sum` is defined) to see how `min_count` and `axis` are passed through to `nanops.nansum` and whether reductions are done in one shot or iteratively.
+
+```bash
+cd /testbed && nl -ba xarray/core/duck_array_ops.py | sed -n '300,420p'
+```
+
+THOUGHT: My quick DataArray checks suggest `min_count` nulling didn’t happen, so I need to isolate whether the core helper `nanops.nansum` behaves correctly for multi-axis reductions. If `nanops.nansum` returns NaN as expected, the issue is higher up in xarray’s reduction plumbing; if not, `_maybe_null_out` still has a logic bug. I’ll run a small Python snippet calling `xarray.core.nanops.nansum` directly.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import numpy as np
+from xarray.core import nanops
+
+a_allnan = np.array([[np.nan, np.nan],[np.nan, np.nan]])
+print("nanops.nansum allnan axis=(0,1) min_count=1:", nanops.nansum(a_allnan, axis=(0,1), min_count=1))
+
+a_one = np.array([[1.0, np.nan],[np.nan, np.nan]])
+print("nanops.nansum one axis=(0,1) min_count=2:", nanops.nansum(a_one, axis=(0,1), min_count=2))
+print("nanops.nansum one axis=(0,1) min_count=1:", nanops.nansum(a_one, axis=(0,1), min_count=1))
+PY
+```
+
+THOUGHT: Since `_maybe_null_out` should set scalar results to `np.nan` when valid_count < min_count but it didn’t, I need to inspect what `dtypes.NAT_TYPES` contains and how the dtype check behaves for numpy scalars. I’ll open `xarray/core/dtypes.py` around the definition of `NAT_TYPES` to understand why the scalar branch might be skipped or mis-evaluated.
+
+```bash
+cd /testbed && nl -ba xarray/core/dtypes.py | grep -n "NAT_TYPES" -n -C 3
+```
+
+Need run command to inspect where_method and isnull.
+THOUGHT: `_maybe_null_out` should turn an all-NaN reduction into NaN when `min_count=1`, but it’s not happening. That suggests either (a) the mask from `_replace_nan` isn’t actually `True` for NaNs, or (b) `where_method` / `isnull` semantics are different than assumed. I’ll inspect the implementations of `isnull` and `where_method` in `xarray/core/duck_array_ops.py` to verify mask meaning and how `_replace_nan` builds it.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+text = Path("xarray/core/duck_array_ops.py").read_text().splitlines()
+
+def show(name, n_context=5):
+    # naive: find "def name" line number
+    for i, line in enumerate(text):
+        if re.match(rf"def {re.escape(name)}\(", line):
+            start = max(0, i - n_context)
+            end = min(len(text), i + 60)
+            print(f"\n--- {name} (around line {i+1}) ---")
+            for j in range(start, end):
+                print(f"{j+1:5d} {text[j]}")
+            return
+    print(f"not found: {name}")
+
+show("isnull")
+show("where_method")
+PY
+```
+
+THOUGHT: The logic says an all-NaN reduction with `min_count=1` should become `np.nan`, but it’s returning `0.0`. I’ll debug by reproducing the internal steps of `nanops.nansum`: compute the mask, the filled array, the raw sum result, and then call `_maybe_null_out` directly to see where the behavior diverges (e.g., whether `mask.sum()` is unexpected or `min_count` isn’t applied).
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import numpy as np
+from xarray.core import nanops
+
+a = np.array([[np.nan, np.nan],[np.nan, np.nan]])
+filled, mask = nanops._replace_nan(a, 0)
+raw = np.sum(filled, axis=(0,1))
+print("mask:\n", mask)
+print("mask.size:", mask.size, "mask.sum():", mask.sum())
+print("filled:\n", filled)
+print("raw sum:", raw, type(raw), "has dtype:", getattr(raw, "dtype", None), "has ndim:", getattr(raw, "ndim", None))
+out = nanops._maybe_null_out(raw, axis=(0,1), mask=mask, min_count=1)
+print("maybe_null_out:", out, type(out), "isnan:", (np.isnan(out) if isinstance(out, (float, np.floating)) else None))
+print("nanops.nansum:", nanops.nansum(a, axis=(0,1), min_count=1))
+PY
+```
+
+THOUGHT: `_maybe_null_out` should set scalar results to `np.nan` when the number of valid (non-null) elements is below `min_count`, but in our debug run it didn’t. I need to confirm we’re importing the patched `nanops.py` and then directly evaluate the exact condition guarding the scalar nulling branch to see why it’s skipped. This will tell me whether the dtype/NAT_TYPES check is wrong or if something else is happening.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import numpy as np
+from xarray.core import nanops, dtypes
+
+print("nanops file:", nanops.__file__)
+
+result = np.float64(0.0)
+print("result:", result, "type:", type(result), "dtype:", getattr(result, "dtype", None), "ndim:", getattr(result, "ndim", None))
+
+cond1 = ( (0,1) is not None and getattr(result, "ndim", False) )
+cond2 = ( getattr(result, "dtype", None) not in dtypes.NAT_TYPES )
+print("cond1 (axis not None and result.ndim truthy):", cond1)
+print("dtypes.NAT_TYPES:", dtypes.NAT_TYPES)
+print("cond2 (result.dtype not in NAT_TYPES):", cond2)
+
+mask = np.array([[True, True],[True, True]])
+null_mask_scalar = mask.size - mask.sum()
+print("null_mask_scalar:", null_mask_scalar, "null_mask_scalar < 1:", null_mask_scalar < 1)
+
+print("maybe_null_out:", nanops._maybe_null_out(result, axis=(0,1), mask=mask, min_count=1))
+PY
+```
+
+THOUGHT: Now that multi-axis reductions reach the scalar/nulling branch of `_maybe_null_out`, we’re seeing that it never nulls out because the dtype check is wrong: it compares a `np.dtype` (e.g., float64) against `NAT_TYPES` (NaT scalar values), which can behave unexpectedly. I’ll fix this by explicitly detecting datetime/timedelta dtypes via `dtype.kind in "mM"` and only skipping nulling for those; otherwise, apply the `min_count` scalar logic. Then we can re-run the reproduction to confirm all-NaN becomes `np.nan` and insufficient valid values also become `np.nan`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+import re
+
+path = Path("xarray/core/nanops.py")
+text = path.read_text()
+
+old = r"""    elif getattr(result, "dtype", None) not in dtypes.NAT_TYPES:
+        null_mask = mask.size - mask.sum()
+        if null_mask < min_count:
+            result = np.nan
+"""
+
+new = r"""    elif not (getattr(getattr(result, "dtype", None), "kind", None) in "mM"):
+        null_mask = mask.size - mask.sum()
+        if null_mask < min_count:
+            result = np.nan
+"""
+
+if old not in text:
+    raise SystemExit("Expected block not found for replacement")
+
+path.write_text(text.replace(old, new, 1))
+PY
+```
+
+THOUGHT: I’ll re-run the earlier direct `nanops.nansum` checks to confirm `min_count` now behaves correctly for scalar results (all-NaN => NaN, one valid with min_count=2 => NaN). This verifies the fix in the core helper before checking `DataArray.sum` again.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import numpy as np
+from xarray.core import nanops
+
+a_allnan = np.array([[np.nan, np.nan],[np.nan, np.nan]])
+print("nanops.nansum allnan axis=(0,1) min_count=1:", nanops.nansum(a_allnan, axis=(0,1), min_count=1))
+
+a_one = np.array([[1.0, np.nan],[np.nan, np.nan]])
+print("nanops.nansum one axis=(0,1) min_count=2:", nanops.nansum(a_one, axis=(0,1), min_count=2))
+print("nanops.nansum one axis=(0,1) min_count=1:", nanops.nansum(a_one, axis=(0,1), min_count=1))
+PY
+```
+
+THOUGHT: Core behavior is now correct. I’ll re-run the original xarray `DataArray.sum` examples to ensure multi-dim `min_count` works and nulls out appropriately at the user API level.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import numpy as np
+import xarray as xr
+
+da = xr.DataArray([[1., 2, 3], [4, 5, 6]])
+print("sum dims min_count=1:", da.sum(["dim_0","dim_1"], min_count=1).values)
+
+da_allnan = xr.DataArray([[np.nan, np.nan],[np.nan, np.nan]])
+print("allnan min_count=1:", da_allnan.sum(["dim_0","dim_1"], min_count=1).values)
+
+da_one = xr.DataArray([[1.0, np.nan],[np.nan, np.nan]])
+print("one valid min_count=2:", da_one.sum(["dim_0","dim_1"], min_count=2).values)
+print("one valid min_count=1:", da_one.sum(["dim_0","dim_1"], min_count=1).values)
+PY
+```
+
+THOUGHT: The fix is implemented, but before submitting I should review the actual changes as a patch to ensure they’re minimal, correct, and only touch source files (no tests/config). I’ll stage everything and show the diff for final submission.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

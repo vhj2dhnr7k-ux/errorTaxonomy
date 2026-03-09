@@ -1,0 +1,1369 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/sphinx/domains/python.py b/sphinx/domains/python.py\nindex 9875a9f4b..6e3f3e4e3 100644\n--- a/sphinx/domains/python.py\n+++ b/sphinx/domains/python.py\n@@ -109,25 +109,61 @@ def type_to_xref(text: str, env: BuildEnvironment = None) -> addnodes.pending_xr\n \n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+\n+    def is_literal_annotation(node: ast.AST) -> bool:\n+        \"\"\"Check the given node is a Literal type annotation.\n+\n+        This intentionally matches common spellings like ``Literal[...]``,\n+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n+        \"\"\"\n+        if isinstance(node, ast.Name):\n+            return node.id == 'Literal'\n+        elif isinstance(node, ast.Attribute):\n+            return node.attr == 'Literal'\n+        else:\n+            return False\n+\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n-            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n+            text = \"%s.%s\" % (value, node.attr)\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', text)]\n+            else:\n+                return [nodes.Text(text)]\n         elif isinstance(node, ast.BinOp):\n-            result: List[Node] = unparse(node.left)\n-            result.extend(unparse(node.op))\n-            result.extend(unparse(node.right))\n+            result: List[Node] = unparse(node.left, in_literal)\n+            result.extend(unparse(node.op, in_literal))\n+            result.extend(unparse(node.right, in_literal))\n             return result\n         elif isinstance(node, ast.BitOr):\n             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n         elif isinstance(node, ast.Constant):  # type: ignore\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n+            elif in_literal:\n+                # Prevent generating cross-references for Literal values. These\n+                # are values (not types), so treating them as ``py:class`` would\n+                # trigger nitpicky warnings like: target not found: True\n+                value = node.value\n+                if isinstance(value, (str, bytes)):\n+                    return [addnodes.desc_sig_literal_string('', repr(value))]\n+                elif value is None:\n+                    return [addnodes.desc_sig_keyword('', 'None')]\n+                elif value is True:\n+                    return [addnodes.desc_sig_keyword('', 'True')]\n+                elif value is False:\n+                    return [addnodes.desc_sig_keyword('', 'False')]\n+                elif isinstance(value, (int, float, complex)):\n+                    return [addnodes.desc_sig_literal_number('', repr(value))]\n+                else:\n+                    return [addnodes.desc_sig_name('', repr(value))]\n             else:\n-                return [nodes.Text(node.value)]\n+                return [nodes.Text(str(node.value))]\n         elif isinstance(node, ast.Expr):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.Index):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.List):\n             result = [addnodes.desc_sig_punctuation('', '[')]\n             if node.elts:\n@@ -135,26 +171,30 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 # last element of result if the for-loop was run at least\n                 # once\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Module):\n-            return sum((unparse(e) for e in node.body), [])\n+            return sum((unparse(e, in_literal) for e in node.body), [])\n         elif isinstance(node, ast.Name):\n-            return [nodes.Text(node.id)]\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', node.id)]\n+            else:\n+                return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n-            result = unparse(node.value)\n+            is_literal = is_literal_annotation(node.value)\n+            result = unparse(node.value, in_literal=False)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n             if node.elts:\n                 result = []\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             else:\n@@ -167,10 +207,14 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 if isinstance(node, ast.Ellipsis):\n                     return [addnodes.desc_sig_punctuation('', \"...\")]\n                 elif isinstance(node, ast.NameConstant):\n-                    return [nodes.Text(node.value)]\n+                    if in_literal:\n+                        return [addnodes.desc_sig_keyword('', str(node.value))]\n+                    else:\n+                        return [nodes.Text(str(node.value))]\n \n             raise SyntaxError  # unsupported syntax\n \n+\n     if env is None:\n         warnings.warn(\"The env parameter for _parse_annotation becomes required now.\",\n                       RemovedInSphinx50Warning, stacklevel=2)\n",
+    "model_stats": {
+      "instance_cost": 0.40209994999999993,
+      "api_calls": 25
+    },
+    "mini_version": "1.17.2",
+    "config": {
+      "agent": {
+        "system_template": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n",
+        "instance_template": "<pr_description>\nConsider the following PR description:\n{{task}}\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>\n",
+        "timeout_template": "The last command <command>{{action['action']}}</command> timed out and has been killed.\nThe output of the command was:\n <output>\n{{output}}\n</output>\nPlease try another command and make sure to avoid those requiring interactive input.",
+        "format_error_template": "Please always provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions.\n\nPlease format your action in triple backticks as shown in <response_example>.\n\n<response_example>\nHere are some thoughts about why you want to perform the action.\n\n```bash\n<action>\n```\n</response_example>\n\nIf you have completed your assignment, please consult the first message about how to\nsubmit your solution (you will not be able to continue working on this task after that).\n",
+        "action_observation_template": "<returncode>{{output.returncode}}</returncode>\n{% if output.output | length < 10000 -%}\n<output>\n{{ output.output -}}\n</output>\n{%- else -%}\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning>\n{%- set elided_chars = output.output | length - 10000 -%}\n<output_head>\n{{ output.output[:5000] }}\n</output_head>\n<elided_chars>\n{{ elided_chars }} characters elided\n</elided_chars>\n<output_tail>\n{{ output.output[-5000:] }}\n</output_tail>\n{%- endif -%}\n",
+        "action_regex": "```bash\\s*\\n(.*?)\\n```",
+        "step_limit": 250,
+        "cost_limit": 3.0
+      },
+      "model": {
+        "model_name": "@openai/gpt-5.2-2025-12-11",
+        "model_kwargs": {
+          "reasoning_effort": "medium"
+        },
+        "litellm_model_registry": "/home/klieret/litellm_model_registry.json",
+        "litellm_model_name_override": "",
+        "set_cache_control": null,
+        "cost_tracking": "default"
+      },
+      "environment": {
+        "image": "docker.io/swebench/sweb.eval.x86_64.sphinx-doc_1776_sphinx-9602:latest",
+        "cwd": "/testbed",
+        "env": {
+          "PAGER": "cat",
+          "MANPAGER": "cat",
+          "LESS": "-R",
+          "PIP_PROGRESS_BAR": "off",
+          "TQDM_DISABLE": "1"
+        },
+        "forward_env": [],
+        "timeout": 60,
+        "executable": "docker",
+        "run_args": [
+          "--rm"
+        ],
+        "container_timeout": "2h",
+        "pull_timeout": 120
+      },
+      "agent_type": "minisweagent.run.extra.swebench.ProgressTrackingAgent",
+      "model_type": "minisweagent.models.portkey_model.PortkeyModel",
+      "environment_type": "minisweagent.environments.docker.DockerEnvironment"
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.",
+      "timestamp": 1765479293.046725
+    },
+    {
+      "role": "user",
+      "content": "<pr_description>\nConsider the following PR description:\nNitpick flags Literal annotation values as missing py:class\n### Describe the bug\n\nWhen a value is present in a type annotation as `Literal`, sphinx will treat the value as a `py:class`. With nitpick enabled, values like `Literal[True]` end up failing, because `True` is not a class.\r\n\r\nThis is a problem for builds which want to use `-n -W` to catch doc errors.\n\n### How to Reproduce\n\nSetup a simple function which uses Literal, then attempt to autodoc it. e.g.\r\n```python\r\nimport typing\r\n@typing.overload\r\ndef foo(x: \"typing.Literal[True]\") -> int: ...\r\n@typing.overload\r\ndef foo(x: \"typing.Literal[False]\") -> str: ...\r\ndef foo(x: bool):\r\n    \"\"\"a func\"\"\"\r\n    return 1 if x else \"foo\"\r\n```\r\n\r\nI've pushed an example [failing project](https://github.com/sirosen/repro/tree/master/sphinxdoc/literal) to [my repro repo](https://github.com/sirosen/repro). Just run `./doc.sh` with `sphinx-build` available to see the failing build.\n\n### Expected behavior\n\n`Literal[True]` (or whatever literal value) should be present in the type annotation but should not trigger the nitpick warning.\n\n### Your project\n\nhttps://github.com/sirosen/repro/tree/master/sphinxdoc/literal\n\n### Screenshots\n\n_No response_\n\n### OS\n\nLinux\n\n### Python version\n\n3.8, 3.9\n\n### Sphinx version\n\n4.1.2\n\n### Sphinx extensions\n\nautodoc\n\n### Extra tools\n\n_No response_\n\n### Additional context\n\n_No response_\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in /testbed (this is the working directory for all your subsequent commands)\n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your work (reading, editing, testing), and cannot make further progress\nissue exactly the following command:\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your work.\nYou cannot continue working (reading, editing, testing) in any way on this task after submitting.\n</instructions>",
+      "timestamp": 1765479293.0490367
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to locate where in this codebase Sphinx resolves/creates cross-reference nodes for annotations (especially `Literal[...]`). First, I\u2019ll inspect the repository structure to identify the likely Sphinx source package and relevant modules (autodoc, annotations, domains/python, nitpicky handling).\n\n```bash\ncd /testbed && ls -\u10da\u10d0\n```",
+      "timestamp": 1765479295.2065623,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6PMPE9tOItbmTqYgxyEfedpZAB",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to locate where in this codebase Sphinx resolves/creates cross-reference nodes for annotations (especially `Literal[...]`). First, I\u2019ll inspect the repository structure to identify the likely Sphinx source package and relevant modules (autodoc, annotations, domains/python, nitpicky handling).\n\n```bash\ncd /testbed && ls -\u10da\u10d0\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479293,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1557,
+            "completion_tokens": 102,
+            "total_tokens": 1659,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 17,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00296275
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>2</returncode>\n<output>\nls: invalid option -- '\ufffd'\nTry 'ls --help' for more information.\n</output>",
+      "timestamp": 1765479297.0153692
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The previous `ls` invocation appears to have included a non-ASCII dash/flag character (likely a formatting/encoding issue), causing `ls` to treat it as an invalid option. I\u2019ll rerun the directory listing using a safe, explicit flag set.\n\n```bash\ncd /testbed && ls -lA\n```",
+      "timestamp": 1765479300.7784805,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6TBvJjQVM7oLdeFZC6Z0TrYvCw",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The previous `ls` invocation appears to have included a non-ASCII dash/flag character (likely a formatting/encoding issue), causing `ls` to treat it as an invalid option. I\u2019ll rerun the directory listing using a safe, explicit flag set.\n\n```bash\ncd /testbed && ls -lA\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479297,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 1676,
+            "completion_tokens": 160,
+            "total_tokens": 1836,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 80,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.004052999999999999
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ntotal 520\ndrwxr-xr-x  2 root root   4096 Oct 24  2024 .circleci\n-rw-r--r--  1 root root    129 Oct 24  2024 .codecov.yml\ndrwxrwxrwx  8 root root   4096 Oct 24  2024 .git\ndrwxrwxrwx  4 root root   4096 Oct 24  2024 .github\n-rw-r--r--  1 root root    340 Oct 24  2024 .gitignore\n-rw-r--r--  1 root root    135 Oct 24  2024 .readthedocs.yml\n-rw-r--r--  1 root root   4057 Oct 24  2024 AUTHORS\n-rw-r--r--  1 root root 286640 Oct 24  2024 CHANGES\n-rw-r--r--  1 root root  42125 Oct 24  2024 CHANGES.old\n-rw-r--r--  1 root root   3530 Oct 24  2024 CODE_OF_CONDUCT\n-rw-r--r--  1 root root    591 Oct 24  2024 CONTRIBUTING.rst\n-rw-r--r--  1 root root  24798 Oct 24  2024 EXAMPLES\n-rw-r--r--  1 root root   8998 Oct 24  2024 LICENSE\n-rw-r--r--  1 root root    842 Oct 24  2024 MANIFEST.in\n-rw-r--r--  1 root root   1760 Oct 24  2024 Makefile\n-rw-r--r--  1 root root   4396 Oct 24  2024 README.rst\ndrwxr-xr-x  2 root root   4096 Oct 24  2024 Sphinx.egg-info\n-rw-r--r--  1 root root    874 Oct 24  2024 babel.cfg\n-rw-r--r--  1 root root    704 Oct 24  2024 bindep.txt\ndrwxrwxrwx 11 root root   4096 Oct 24  2024 doc\n-rw-r--r--  1 root root   1894 Oct 24  2024 karma.conf.js\n-rw-r--r--  1 root root  45178 Oct 24  2024 package-lock.json\n-rw-r--r--  1 root root    485 Oct 24  2024 package.json\n-rw-r--r--  1 root root   1717 Oct 24  2024 setup.cfg\n-rw-r--r--  1 root root   8591 Oct 24  2024 setup.py\ndrwxrwxrwx 20 root root   4096 Oct 24  2024 sphinx\ndrwxrwxrwx  5 root root   4096 Oct 24  2024 tests\n-rw-r--r--  1 root root   2143 Oct 24  2024 tox.ini\ndrwxrwxrwx  2 root root   4096 Oct 24  2024 utils\n</output>",
+      "timestamp": 1765479301.2636628
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: This is the Sphinx codebase. The bug is that `Literal[True]` causes nitpicky \u201cmissing py:class\u201d warnings, which likely means Sphinx is generating `pending_xref` nodes (reftype=class) for literal *values* inside `Literal[...]`. I\u2019ll search the source for where `Literal` is handled in annotation rendering / typing utilities.\n\n```bash\ncd /testbed && rg -n \"Literal(\\[|\\b)|typing\\.Literal|_Literal\" sphinx\n```",
+      "timestamp": 1765479305.4091868,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6XLvOadf3yPXCvYCiQH8H4Aqec",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: This is the Sphinx codebase. The bug is that `Literal[True]` causes nitpicky \u201cmissing py:class\u201d warnings, which likely means Sphinx is generating `pending_xref` nodes (reftype=class) for literal *values* inside `Literal[...]`. I\u2019ll search the source for where `Literal` is handled in annotation rendering / typing utilities.\n\n```bash\ncd /testbed && rg -n \"Literal(\\[|\\b)|typing\\.Literal|_Literal\" sphinx\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479301,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2506,
+            "completion_tokens": 204,
+            "total_tokens": 2710,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 83,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0055474999999999995
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>127</returncode>\n<output>\nbash: line 1: rg: command not found\n</output>",
+      "timestamp": 1765479305.6251628
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: `rg` (ripgrep) isn\u2019t available in this environment, so I\u2019ll use `grep -RIn` to locate any code paths that mention `Literal` or `typing.Literal` within Sphinx\u2019s source tree, which should point to the annotation formatting logic that needs adjusting.\n\n```bash\ncd /testbed && grep -RIn --line-number -E 'typing\\.Literal|\\bLiteral\\b|_Literal' sphinx | head -n 50\n```",
+      "timestamp": 1765479308.3938785,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6b4W0YD8tKiqwTOH2xwB5sAyom",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: `rg` (ripgrep) isn\u2019t available in this environment, so I\u2019ll use `grep -RIn` to locate any code paths that mention `Literal` or `typing.Literal` within Sphinx\u2019s source tree, which should point to the annotation formatting logic that needs adjusting.\n\n```bash\ncd /testbed && grep -RIn --line-number -E 'typing\\.Literal|\\bLiteral\\b|_Literal' sphinx | head -n 50\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479305,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2655,
+            "completion_tokens": 128,
+            "total_tokens": 2783,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 17,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.004884250000000001
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nsphinx/transforms/i18n.py:127:            # Avoid \"Literal block expected; none found.\" warnings.\nsphinx/transforms/i18n.py:249:            # Avoid \"Literal block expected; none found.\" warnings.\nsphinx/util/typing.py:179:        elif cls.__module__ == 'typing' and getattr(origin, '_name', None) == 'Literal':\nsphinx/util/typing.py:383:        elif qualname == 'Literal':\n</output>",
+      "timestamp": 1765479309.242725
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The references in `sphinx/util/typing.py` are very likely where Sphinx converts typing annotations (including `Literal`) into cross-reference nodes. I need to inspect the surrounding code to see how `Literal` arguments are rendered and why `True`/`False` become `py:class` references.\n\n```bash\ncd /testbed && nl -ba sphinx/util/typing.py | sed -n '130,260p'\n```",
+      "timestamp": 1765479311.4062254,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6ft67LvqIC77CIAjFu6bIS2LdM",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The references in `sphinx/util/typing.py` are very likely where Sphinx converts typing annotations (including `Literal`) into cross-reference nodes. I need to inspect the surrounding code to see how `Literal` arguments are rendered and why `True`/`False` become `py:class` references.\n\n```bash\ncd /testbed && nl -ba sphinx/util/typing.py | sed -n '130,260p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479309,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 2879,
+            "completion_tokens": 119,
+            "total_tokens": 2998,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 15,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 1408
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00303065
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   130\t                    ', '.join(restify(arg) for arg in cls.__args__),\n   131\t                )\n   132\t            else:\n   133\t                return ':class:`%s`' % cls.__name__\n   134\t        else:\n   135\t            if sys.version_info >= (3, 7):  # py37+\n   136\t                return _restify_py37(cls)\n   137\t            else:\n   138\t                return _restify_py36(cls)\n   139\t    except (AttributeError, TypeError):\n   140\t        return repr(cls)\n   141\t\n   142\t\n   143\tdef _restify_py37(cls: Optional[Type]) -> str:\n   144\t    \"\"\"Convert python class to a reST reference.\"\"\"\n   145\t    from sphinx.util import inspect  # lazy loading\n   146\t\n   147\t    if (inspect.isgenericalias(cls) and\n   148\t            cls.__module__ == 'typing' and cls.__origin__ is Union):\n   149\t        # Union\n   150\t        if len(cls.__args__) > 1 and cls.__args__[-1] is NoneType:\n   151\t            if len(cls.__args__) > 2:\n   152\t                args = ', '.join(restify(a) for a in cls.__args__[:-1])\n   153\t                return ':obj:`~typing.Optional`\\\\ [:obj:`~typing.Union`\\\\ [%s]]' % args\n   154\t            else:\n   155\t                return ':obj:`~typing.Optional`\\\\ [%s]' % restify(cls.__args__[0])\n   156\t        else:\n   157\t            args = ', '.join(restify(a) for a in cls.__args__)\n   158\t            return ':obj:`~typing.Union`\\\\ [%s]' % args\n   159\t    elif inspect.isgenericalias(cls):\n   160\t        if isinstance(cls.__origin__, typing._SpecialForm):\n   161\t            text = restify(cls.__origin__)  # type: ignore\n   162\t        elif getattr(cls, '_name', None):\n   163\t            if cls.__module__ == 'typing':\n   164\t                text = ':class:`~%s.%s`' % (cls.__module__, cls._name)\n   165\t            else:\n   166\t                text = ':class:`%s.%s`' % (cls.__module__, cls._name)\n   167\t        else:\n   168\t            text = restify(cls.__origin__)\n   169\t\n   170\t        origin = getattr(cls, '__origin__', None)\n   171\t        if not hasattr(cls, '__args__'):\n   172\t            pass\n   173\t        elif all(is_system_TypeVar(a) for a in cls.__args__):\n   174\t            # Suppress arguments if all system defined TypeVars (ex. Dict[KT, VT])\n   175\t            pass\n   176\t        elif cls.__module__ == 'typing' and cls._name == 'Callable':\n   177\t            args = ', '.join(restify(a) for a in cls.__args__[:-1])\n   178\t            text += r\"\\ [[%s], %s]\" % (args, restify(cls.__args__[-1]))\n   179\t        elif cls.__module__ == 'typing' and getattr(origin, '_name', None) == 'Literal':\n   180\t            text += r\"\\ [%s]\" % ', '.join(repr(a) for a in cls.__args__)\n   181\t        elif cls.__args__:\n   182\t            text += r\"\\ [%s]\" % \", \".join(restify(a) for a in cls.__args__)\n   183\t\n   184\t        return text\n   185\t    elif isinstance(cls, typing._SpecialForm):\n   186\t        return ':obj:`~%s.%s`' % (cls.__module__, cls._name)\n   187\t    elif hasattr(cls, '__qualname__'):\n   188\t        if cls.__module__ == 'typing':\n   189\t            return ':class:`~%s.%s`' % (cls.__module__, cls.__qualname__)\n   190\t        else:\n   191\t            return ':class:`%s.%s`' % (cls.__module__, cls.__qualname__)\n   192\t    elif isinstance(cls, ForwardRef):\n   193\t        return ':class:`%s`' % cls.__forward_arg__\n   194\t    else:\n   195\t        # not a class (ex. TypeVar)\n   196\t        if cls.__module__ == 'typing':\n   197\t            return ':obj:`~%s.%s`' % (cls.__module__, cls.__name__)\n   198\t        else:\n   199\t            return ':obj:`%s.%s`' % (cls.__module__, cls.__name__)\n   200\t\n   201\t\n   202\tdef _restify_py36(cls: Optional[Type]) -> str:\n   203\t    module = getattr(cls, '__module__', None)\n   204\t    if module == 'typing':\n   205\t        if getattr(cls, '_name', None):\n   206\t            qualname = cls._name\n   207\t        elif getattr(cls, '__qualname__', None):\n   208\t            qualname = cls.__qualname__\n   209\t        elif getattr(cls, '__forward_arg__', None):\n   210\t            qualname = cls.__forward_arg__\n   211\t        elif getattr(cls, '__origin__', None):\n   212\t            qualname = stringify(cls.__origin__)  # ex. Union\n   213\t        else:\n   214\t            qualname = repr(cls).replace('typing.', '')\n   215\t    elif hasattr(cls, '__qualname__'):\n   216\t        qualname = '%s.%s' % (module, cls.__qualname__)\n   217\t    else:\n   218\t        qualname = repr(cls)\n   219\t\n   220\t    if (isinstance(cls, typing.TupleMeta) and  # type: ignore\n   221\t            not hasattr(cls, '__tuple_params__')):\n   222\t        if module == 'typing':\n   223\t            reftext = ':class:`~typing.%s`' % qualname\n   224\t        else:\n   225\t            reftext = ':class:`%s`' % qualname\n   226\t\n   227\t        params = cls.__args__\n   228\t        if params:\n   229\t            param_str = ', '.join(restify(p) for p in params)\n   230\t            return reftext + '\\\\ [%s]' % param_str\n   231\t        else:\n   232\t            return reftext\n   233\t    elif isinstance(cls, typing.GenericMeta):\n   234\t        if module == 'typing':\n   235\t            reftext = ':class:`~typing.%s`' % qualname\n   236\t        else:\n   237\t            reftext = ':class:`%s`' % qualname\n   238\t\n   239\t        if cls.__args__ is None or len(cls.__args__) <= 2:\n   240\t            params = cls.__args__\n   241\t        elif cls.__origin__ == Generator:\n   242\t            params = cls.__args__\n   243\t        else:  # typing.Callable\n   244\t            args = ', '.join(restify(arg) for arg in cls.__args__[:-1])\n   245\t            result = restify(cls.__args__[-1])\n   246\t            return reftext + '\\\\ [[%s], %s]' % (args, result)\n   247\t\n   248\t        if params:\n   249\t            param_str = ', '.join(restify(p) for p in params)\n   250\t            return reftext + '\\\\ [%s]' % (param_str)\n   251\t        else:\n   252\t            return reftext\n   253\t    elif (hasattr(cls, '__origin__') and\n   254\t          cls.__origin__ is typing.Union):\n   255\t        params = cls.__args__\n   256\t        if params is not None:\n   257\t            if len(params) > 1 and params[-1] is NoneType:\n   258\t                if len(params) > 2:\n   259\t                    param_str = \", \".join(restify(p) for p in params[:-1])\n   260\t                    return (':obj:`~typing.Optional`\\\\ '\n</output>",
+      "timestamp": 1765479311.7764704
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: `restify()` already uses `repr()` for `Literal` args, so the nitpick warning likely comes from the Python domain\u2019s annotation parser creating `py:class` cross-references for tokens like `True` when it sees `Literal[True]`. Next I\u2019ll inspect the Python domain\u2019s `_parse_annotation` implementation to see how it tokenizes and what it classifies as a class reference.\n\n```bash\ncd /testbed && grep -RIn --line-number \"_parse_annotation\" sphinx/domains/python.py sphinx/domains/python/* 2>/dev/null | head -n 50\n```",
+      "timestamp": 1765479321.276799,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6hipfb6EFVunJiwD0MJxFaJhS9",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: `restify()` already uses `repr()` for `Literal` args, so the nitpick warning likely comes from the Python domain\u2019s annotation parser creating `py:class` cross-references for tokens like `True` when it sees `Literal[True]`. Next I\u2019ll inspect the Python domain\u2019s `_parse_annotation` implementation to see how it tokenizes and what it classifies as a class reference.\n\n```bash\ncd /testbed && grep -RIn --line-number \"_parse_annotation\" sphinx/domains/python.py sphinx/domains/python/* 2>/dev/null | head -n 50\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479311,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 4800,
+            "completion_tokens": 394,
+            "total_tokens": 5194,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 255,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 1664
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0093492
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nsphinx/domains/python.py:110:def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\nsphinx/domains/python.py:175:        warnings.warn(\"The env parameter for _parse_annotation becomes required now.\",\nsphinx/domains/python.py:215:            children = _parse_annotation(param.annotation, env)\nsphinx/domains/python.py:497:            children = _parse_annotation(retann, self.env)\nsphinx/domains/python.py:664:            annotations = _parse_annotation(typ, self.env)\nsphinx/domains/python.py:825:            annotations = _parse_annotation(typ, self.env)\nsphinx/domains/python.py:864:            annotations = _parse_annotation(typ, self.env)\n</output>",
+      "timestamp": 1765479321.931264
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I\u2019ll open the `_parse_annotation` implementation to see how it decides what becomes a `pending_xref` (py:class) and where `True`/`False` might be incorrectly treated as a class name in a `Literal[...]` context.\n\n```bash\ncd /testbed && nl -ba sphinx/domains/python.py | sed -n '1,220p'\n```",
+      "timestamp": 1765479324.3084607,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6sOdlraYGTCXTUpYKBoiSCkJLj",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I\u2019ll open the `_parse_annotation` implementation to see how it decides what becomes a `pending_xref` (py:class) and where `True`/`False` might be incorrectly treated as a class name in a `Literal[...]` context.\n\n```bash\ncd /testbed && nl -ba sphinx/domains/python.py | sed -n '1,220p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479322,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 5111,
+            "completion_tokens": 87,
+            "total_tokens": 5198,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 3712
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0043158499999999995
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning><output_head>\n     1\t\"\"\"\n     2\t    sphinx.domains.python\n     3\t    ~~~~~~~~~~~~~~~~~~~~~\n     4\t\n     5\t    The Python domain.\n     6\t\n     7\t    :copyright: Copyright 2007-2021 by the Sphinx team, see AUTHORS.\n     8\t    :license: BSD, see LICENSE for details.\n     9\t\"\"\"\n    10\t\n    11\timport builtins\n    12\timport inspect\n    13\timport re\n    14\timport sys\n    15\timport typing\n    16\timport warnings\n    17\tfrom inspect import Parameter\n    18\tfrom typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Type, cast\n    19\t\n    20\tfrom docutils import nodes\n    21\tfrom docutils.nodes import Element, Node\n    22\tfrom docutils.parsers.rst import directives\n    23\tfrom docutils.parsers.rst.states import Inliner\n    24\t\n    25\tfrom sphinx import addnodes\n    26\tfrom sphinx.addnodes import desc_signature, pending_xref, pending_xref_condition\n    27\tfrom sphinx.application import Sphinx\n    28\tfrom sphinx.builders import Builder\n    29\tfrom sphinx.deprecation import RemovedInSphinx50Warning\n    30\tfrom sphinx.directives import ObjectDescription\n    31\tfrom sphinx.domains import Domain, Index, IndexEntry, ObjType\n    32\tfrom sphinx.environment import BuildEnvironment\n    33\tfrom sphinx.locale import _, __\n    34\tfrom sphinx.pycode.ast import ast\n    35\tfrom sphinx.pycode.ast import parse as ast_parse\n    36\tfrom sphinx.roles import XRefRole\n    37\tfrom sphinx.util import logging\n    38\tfrom sphinx.util.docfields import Field, GroupedField, TypedField\n    39\tfrom sphinx.util.docutils import SphinxDirective\n    40\tfrom sphinx.util.inspect import signature_from_str\n    41\tfrom sphinx.util.nodes import find_pending_xref_condition, make_id, make_refnode\n    42\tfrom sphinx.util.typing import OptionSpec, TextlikeNode\n    43\t\n    44\tlogger = logging.getLogger(__name__)\n    45\t\n    46\t\n    47\t# REs for Python signatures\n    48\tpy_sig_re = re.compile(\n    49\t    r'''^ ([\\w.]*\\.)?            # class name(s)\n    50\t          (\\w+)  \\s*             # thing name\n    51\t          (?: \\(\\s*(.*)\\s*\\)     # optional: arguments\n    52\t           (?:\\s* -> \\s* (.*))?  #           return annotation\n    53\t          )? $                   # and nothing more\n    54\t          ''', re.VERBOSE)\n    55\t\n    56\t\n    57\tpairindextypes = {\n    58\t    'module':    _('module'),\n    59\t    'keyword':   _('keyword'),\n    60\t    'operator':  _('operator'),\n    61\t    'object':    _('object'),\n    62\t    'exception': _('exception'),\n    63\t    'statement': _('statement'),\n    64\t    'builtin':   _('built-in function'),\n    65\t}\n    66\t\n    67\t\n    68\tclass ObjectEntry(NamedTuple):\n    69\t    docname: str\n    70\t    node_id: str\n    71\t    objtype: str\n    72\t    aliased: bool\n    73\t\n    74\t\n    75\tclass ModuleEntry(NamedTuple):\n    76\t    docname: str\n    77\t    node_id: str\n    78\t    synopsis: str\n    79\t    platform: str\n    80\t    deprecated: bool\n    81\t\n    82\t\n    83\tdef type_to_xref(text: str, env: BuildEnvironment = None) -> addnodes.pending_xref:\n    84\t    \"\"\"Convert a type string to a cross reference node.\"\"\"\n    85\t    if text == 'None':\n    86\t        reftype = 'obj'\n    87\t    else:\n    88\t        reftype = 'class'\n    89\t\n    90\t    if env:\n    91\t        kwargs = {'py:module': env.ref_context.get('py:module'),\n    92\t                  'py:class': env.ref_context.get('py:class')}\n    93\t    else:\n    94\t        kwargs = {}\n    95\t\n    96\t    if env.config.python_use_unqualified_type_names:\n    97\t        # Note: It would be better to use qualname to describe the object to support support\n    98\t        # nested classes.  But python domain can't access the real python object because this\n    99\t        # module should work not-dynamically.\n   100\t        shortname = text.split('.')[-1]\n   101\t        contnodes: List[Node] = [pending_xref_condition('', shortname, condition='resolved'),\n   102\t                                 pending_xref_condition('', text, condition='*')]\n   103\t    else:\n   104\t        contnodes = [nodes.Text(text)]\n   105\t\n   106\t    return pending_xref('', *contnodes,\n   107\t                        refdomain='py', reftype=reftype, reftarget=text, **kwargs)\n   108\t\n   109\t\n   110\tdef _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n   111\t    \"\"\"Parse type annotation.\"\"\"\n   112\t    def unparse(node: ast.AST) -> List[Node]:\n   113\t        if isinstance(node, ast.Attribute):\n   114\t            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n   115\t        elif isinstance(node, ast.BinOp):\n   116\t            result: List[Node] = unparse(node.left)\n   117\t            result.extend(unparse(node.op))\n   118\t            result.extend(unparse(node.right))\n   119\t            return result\n   120\t        elif isinstance(node, ast.BitOr):\n   121\t            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n   122\t        elif isinstance(node, ast.Constant):  # type: ignore\n   123\t            if node.value is Ellipsis:\n   124\t         \n</output_head>\n<elided_chars>\n100 characters elided\n</elided_chars>\n<output_tail>\n     return [nodes.Text(node.value)]\n   127\t        elif isinstance(node, ast.Expr):\n   128\t            return unparse(node.value)\n   129\t        elif isinstance(node, ast.Index):\n   130\t            return unparse(node.value)\n   131\t        elif isinstance(node, ast.List):\n   132\t            result = [addnodes.desc_sig_punctuation('', '[')]\n   133\t            if node.elts:\n   134\t                # check if there are elements in node.elts to only pop the\n   135\t                # last element of result if the for-loop was run at least\n   136\t                # once\n   137\t                for elem in node.elts:\n   138\t                    result.extend(unparse(elem))\n   139\t                    result.append(addnodes.desc_sig_punctuation('', ', '))\n   140\t                result.pop()\n   141\t            result.append(addnodes.desc_sig_punctuation('', ']'))\n   142\t            return result\n   143\t        elif isinstance(node, ast.Module):\n   144\t            return sum((unparse(e) for e in node.body), [])\n   145\t        elif isinstance(node, ast.Name):\n   146\t            return [nodes.Text(node.id)]\n   147\t        elif isinstance(node, ast.Subscript):\n   148\t            result = unparse(node.value)\n   149\t            result.append(addnodes.desc_sig_punctuation('', '['))\n   150\t            result.extend(unparse(node.slice))\n   151\t            result.append(addnodes.desc_sig_punctuation('', ']'))\n   152\t            return result\n   153\t        elif isinstance(node, ast.Tuple):\n   154\t            if node.elts:\n   155\t                result = []\n   156\t                for elem in node.elts:\n   157\t                    result.extend(unparse(elem))\n   158\t                    result.append(addnodes.desc_sig_punctuation('', ', '))\n   159\t                result.pop()\n   160\t            else:\n   161\t                result = [addnodes.desc_sig_punctuation('', '('),\n   162\t                          addnodes.desc_sig_punctuation('', ')')]\n   163\t\n   164\t            return result\n   165\t        else:\n   166\t            if sys.version_info < (3, 8):\n   167\t                if isinstance(node, ast.Ellipsis):\n   168\t                    return [addnodes.desc_sig_punctuation('', \"...\")]\n   169\t                elif isinstance(node, ast.NameConstant):\n   170\t                    return [nodes.Text(node.value)]\n   171\t\n   172\t            raise SyntaxError  # unsupported syntax\n   173\t\n   174\t    if env is None:\n   175\t        warnings.warn(\"The env parameter for _parse_annotation becomes required now.\",\n   176\t                      RemovedInSphinx50Warning, stacklevel=2)\n   177\t\n   178\t    try:\n   179\t        tree = ast_parse(annotation)\n   180\t        result = unparse(tree)\n   181\t        for i, node in enumerate(result):\n   182\t            if isinstance(node, nodes.Text) and node.strip():\n   183\t                result[i] = type_to_xref(str(node), env)\n   184\t        return result\n   185\t    except SyntaxError:\n   186\t        return [type_to_xref(annotation, env)]\n   187\t\n   188\t\n   189\tdef _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:\n   190\t    \"\"\"Parse a list of arguments using AST parser\"\"\"\n   191\t    params = addnodes.desc_parameterlist(arglist)\n   192\t    sig = signature_from_str('(%s)' % arglist)\n   193\t    last_kind = None\n   194\t    for param in sig.parameters.values():\n   195\t        if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:\n   196\t            # PEP-570: Separator for Positional Only Parameter: /\n   197\t            params += addnodes.desc_parameter('', '', addnodes.desc_sig_operator('', '/'))\n   198\t        if param.kind == param.KEYWORD_ONLY and last_kind in (param.POSITIONAL_OR_KEYWORD,\n   199\t                                                              param.POSITIONAL_ONLY,\n   200\t                                                              None):\n   201\t            # PEP-3102: Separator for Keyword Only Parameter: *\n   202\t            params += addnodes.desc_parameter('', '', addnodes.desc_sig_operator('', '*'))\n   203\t\n   204\t        node = addnodes.desc_parameter()\n   205\t        if param.kind == param.VAR_POSITIONAL:\n   206\t            node += addnodes.desc_sig_operator('', '*')\n   207\t            node += addnodes.desc_sig_name('', param.name)\n   208\t        elif param.kind == param.VAR_KEYWORD:\n   209\t            node += addnodes.desc_sig_operator('', '**')\n   210\t            node += addnodes.desc_sig_name('', param.name)\n   211\t        else:\n   212\t            node += addnodes.desc_sig_name('', param.name)\n   213\t\n   214\t        if param.annotation is not param.empty:\n   215\t            children = _parse_annotation(param.annotation, env)\n   216\t            node += addnodes.desc_sig_punctuation('', ':')\n   217\t            node += nodes.Text(' ')\n   218\t            node += addnodes.desc_sig_name('', '', *children)  # type: ignore\n   219\t        if param.default is not param.empty:\n   220\t            if param.annotation is not param.empty:\n\n</output_tail>",
+      "timestamp": 1765479324.618692
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The bug likely comes from `_parse_annotation()` converting every non-empty `nodes.Text` into a `py:class` cross-reference, including `ast.Constant` values like `True` and `False` inside `Literal[...]`. I need to inspect the exact `ast.Constant` handling in `unparse()` to confirm what nodes it emits, so we can mark literals as non-xref-able (e.g., emit a dedicated node type or avoid wrapping them later).\n\n```bash\ncd /testbed && nl -ba sphinx/domains/python.py | sed -n '110,155p'\n```",
+      "timestamp": 1765479336.0290132,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg6uDvvnjMb755JlUvS3cKYXct4B",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The bug likely comes from `_parse_annotation()` converting every non-empty `nodes.Text` into a `py:class` cross-reference, including `ast.Constant` values like `True` and `False` inside `Literal[...]`. I need to inspect the exact `ast.Constant` handling in `unparse()` to confirm what nodes it emits, so we can mark literals as non-xref-able (e.g., emit a dedicated node type or avoid wrapping them later).\n\n```bash\ncd /testbed && nl -ba sphinx/domains/python.py | sed -n '110,155p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479324,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 7873,
+            "completion_tokens": 539,
+            "total_tokens": 8412,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 404,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01943375
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   110\tdef _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n   111\t    \"\"\"Parse type annotation.\"\"\"\n   112\t    def unparse(node: ast.AST) -> List[Node]:\n   113\t        if isinstance(node, ast.Attribute):\n   114\t            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n   115\t        elif isinstance(node, ast.BinOp):\n   116\t            result: List[Node] = unparse(node.left)\n   117\t            result.extend(unparse(node.op))\n   118\t            result.extend(unparse(node.right))\n   119\t            return result\n   120\t        elif isinstance(node, ast.BitOr):\n   121\t            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n   122\t        elif isinstance(node, ast.Constant):  # type: ignore\n   123\t            if node.value is Ellipsis:\n   124\t                return [addnodes.desc_sig_punctuation('', \"...\")]\n   125\t            else:\n   126\t                return [nodes.Text(node.value)]\n   127\t        elif isinstance(node, ast.Expr):\n   128\t            return unparse(node.value)\n   129\t        elif isinstance(node, ast.Index):\n   130\t            return unparse(node.value)\n   131\t        elif isinstance(node, ast.List):\n   132\t            result = [addnodes.desc_sig_punctuation('', '[')]\n   133\t            if node.elts:\n   134\t                # check if there are elements in node.elts to only pop the\n   135\t                # last element of result if the for-loop was run at least\n   136\t                # once\n   137\t                for elem in node.elts:\n   138\t                    result.extend(unparse(elem))\n   139\t                    result.append(addnodes.desc_sig_punctuation('', ', '))\n   140\t                result.pop()\n   141\t            result.append(addnodes.desc_sig_punctuation('', ']'))\n   142\t            return result\n   143\t        elif isinstance(node, ast.Module):\n   144\t            return sum((unparse(e) for e in node.body), [])\n   145\t        elif isinstance(node, ast.Name):\n   146\t            return [nodes.Text(node.id)]\n   147\t        elif isinstance(node, ast.Subscript):\n   148\t            result = unparse(node.value)\n   149\t            result.append(addnodes.desc_sig_punctuation('', '['))\n   150\t            result.extend(unparse(node.slice))\n   151\t            result.append(addnodes.desc_sig_punctuation('', ']'))\n   152\t            return result\n   153\t        elif isinstance(node, ast.Tuple):\n   154\t            if node.elts:\n   155\t                result = []\n</output>",
+      "timestamp": 1765479336.652167
+    },
+    {
+      "role": "assistant",
+      "content": "Need to issue command to search. We'll use grep for desc_sig_literal or maybe addnodes.desc_sig_literal_string. Let's check addnodes definitions. Use grep.\nTHOUGHT: To avoid nitpick treating `True`/`False`/`\"x\"`/`1` inside `Literal[...]` as `py:class` references, we need `_parse_annotation()` to emit a node type that won\u2019t be post-processed into `type_to_xref()`. Sphinx likely already has signature node classes for literal strings/numbers/booleans. I\u2019ll search the codebase for existing \u201cliteral\u201d signature node types (e.g., `desc_sig_literal_*`) to reuse rather than inventing something new.\n\n```bash\ncd /testbed && grep -RIn --line-number -E \"desc_sig_.*literal|literal_.*sig|sig_.*literal\" sphinx | head -n 50\n```",
+      "timestamp": 1765479345.0070138,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg76h8479GbzMp5H7jEefuSFqOgK",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "Need to issue command to search. We'll use grep for desc_sig_literal or maybe addnodes.desc_sig_literal_string. Let's check addnodes definitions. Use grep.\nTHOUGHT: To avoid nitpick treating `True`/`False`/`\"x\"`/`1` inside `Literal[...]` as `py:class` references, we need `_parse_annotation()` to emit a node type that won\u2019t be post-processed into `type_to_xref()`. Sphinx likely already has signature node classes for literal strings/numbers/booleans. I\u2019ll search the codebase for existing \u201cliteral\u201d signature node types (e.g., `desc_sig_literal_*`) to reuse rather than inventing something new.\n\n```bash\ncd /testbed && grep -RIn --line-number -E \"desc_sig_.*literal|literal_.*sig|sig_.*literal\" sphinx | head -n 50\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479336,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 8601,
+            "completion_tokens": 502,
+            "total_tokens": 9103,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 295,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.019181749999999997
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nsphinx/addnodes.py:327:class desc_sig_literal_number(desc_sig_element):\nsphinx/addnodes.py:332:class desc_sig_literal_string(desc_sig_element):\nsphinx/addnodes.py:337:class desc_sig_literal_char(desc_sig_element):\nsphinx/addnodes.py:347:                desc_sig_literal_number, desc_sig_literal_string, desc_sig_literal_char]\nsphinx/domains/cpp.py:913:        signode += addnodes.desc_sig_literal_number(self.data, self.data)\nsphinx/domains/cpp.py:929:        signode += addnodes.desc_sig_literal_string(self.data, self.data)\nsphinx/domains/cpp.py:959:        signode += addnodes.desc_sig_literal_char(txt, txt)\nsphinx/domains/cpp.py:1746:        signode += addnodes.desc_sig_literal_string('\"\"', '\"\"')\nsphinx/domains/cpp.py:2159:                signode += addnodes.desc_sig_literal_number('0', '0')\nsphinx/domains/c.py:309:        signode += addnodes.desc_sig_literal_number(txt, txt)\nsphinx/domains/c.py:331:        signode += addnodes.desc_sig_literal_char(txt, txt)\nsphinx/domains/c.py:344:        signode += addnodes.desc_sig_literal_string(txt, txt)\nsphinx/transforms/__init__.py:168:    Register IDs of tables, figures and literal_blocks to assign numbers.\n</output>",
+      "timestamp": 1765479345.4628825
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I found signature node types for literal numbers/strings/chars in `sphinx/addnodes.py`. Next I need to see what other signature node types exist (e.g., for keywords like `True`, `False`, `None`) and how they\u2019re used in other domains, so the Python domain can render literal constants without turning them into cross-references.\n\n```bash\ncd /testbed && nl -ba sphinx/addnodes.py | sed -n '280,380p'\n```",
+      "timestamp": 1765479348.9929323,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg7FvqOILEDp6ZIA96rbnGdoQVxa",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I found signature node types for literal numbers/strings/chars in `sphinx/addnodes.py`. Next I need to see what other signature node types exist (e.g., for keywords like `True`, `False`, `None`) and how they\u2019re used in other domains, so the Python domain can render literal constants without turning them into cross-references.\n\n```bash\ncd /testbed && nl -ba sphinx/addnodes.py | sed -n '280,380p'\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479345,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 9116,
+            "completion_tokens": 156,
+            "total_tokens": 9272,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 44,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 7680
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.004473
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n   280\tclass desc_sig_element(nodes.inline, _desc_classes_injector):\n   281\t    \"\"\"Common parent class of nodes for inline text of a signature.\"\"\"\n   282\t    classes: List[str] = []\n   283\t\n   284\t    def __init__(self, rawsource: str = '', text: str = '',\n   285\t                 *children: Element, **attributes: Any) -> None:\n   286\t        super().__init__(rawsource, text, *children, **attributes)\n   287\t        self['classes'].extend(self.classes)\n   288\t\n   289\t\n   290\t# to not reinvent the wheel, the classes in the following desc_sig classes\n   291\t# are based on those used in Pygments\n   292\t\n   293\tclass desc_sig_space(desc_sig_element):\n   294\t    \"\"\"Node for a space in a signature.\"\"\"\n   295\t    classes = [\"w\"]\n   296\t\n   297\t    def __init__(self, rawsource: str = '', text: str = ' ',\n   298\t                 *children: Element, **attributes: Any) -> None:\n   299\t        super().__init__(rawsource, text, *children, **attributes)\n   300\t\n   301\t\n   302\tclass desc_sig_name(desc_sig_element):\n   303\t    \"\"\"Node for an identifier in a signature.\"\"\"\n   304\t    classes = [\"n\"]\n   305\t\n   306\t\n   307\tclass desc_sig_operator(desc_sig_element):\n   308\t    \"\"\"Node for an operator in a signature.\"\"\"\n   309\t    classes = [\"o\"]\n   310\t\n   311\t\n   312\tclass desc_sig_punctuation(desc_sig_element):\n   313\t    \"\"\"Node for punctuation in a signature.\"\"\"\n   314\t    classes = [\"p\"]\n   315\t\n   316\t\n   317\tclass desc_sig_keyword(desc_sig_element):\n   318\t    \"\"\"Node for a general keyword in a signature.\"\"\"\n   319\t    classes = [\"k\"]\n   320\t\n   321\t\n   322\tclass desc_sig_keyword_type(desc_sig_element):\n   323\t    \"\"\"Node for a keyword which is a built-in type in a signature.\"\"\"\n   324\t    classes = [\"kt\"]\n   325\t\n   326\t\n   327\tclass desc_sig_literal_number(desc_sig_element):\n   328\t    \"\"\"Node for a numeric literal in a signature.\"\"\"\n   329\t    classes = [\"m\"]\n   330\t\n   331\t\n   332\tclass desc_sig_literal_string(desc_sig_element):\n   333\t    \"\"\"Node for a string literal in a signature.\"\"\"\n   334\t    classes = [\"s\"]\n   335\t\n   336\t\n   337\tclass desc_sig_literal_char(desc_sig_element):\n   338\t    \"\"\"Node for a character literal in a signature.\"\"\"\n   339\t    classes = [\"sc\"]\n   340\t\n   341\t\n   342\tSIG_ELEMENTS = [desc_sig_space,\n   343\t                desc_sig_name,\n   344\t                desc_sig_operator,\n   345\t                desc_sig_punctuation,\n   346\t                desc_sig_keyword, desc_sig_keyword_type,\n   347\t                desc_sig_literal_number, desc_sig_literal_string, desc_sig_literal_char]\n   348\t\n   349\t\n   350\t###############################################################\n   351\t# new admonition-like constructs\n   352\t\n   353\tclass versionmodified(nodes.Admonition, nodes.TextElement):\n   354\t    \"\"\"Node for version change entries.\n   355\t\n   356\t    Currently used for \"versionadded\", \"versionchanged\" and \"deprecated\"\n   357\t    directives.\n   358\t    \"\"\"\n   359\t\n   360\t\n   361\tclass seealso(nodes.Admonition, nodes.Element):\n   362\t    \"\"\"Custom \"see also\" admonition.\"\"\"\n   363\t\n   364\t\n   365\tclass productionlist(nodes.Admonition, nodes.Element):\n   366\t    \"\"\"Node for grammar production lists.\n   367\t\n   368\t    Contains ``production`` nodes.\n   369\t    \"\"\"\n   370\t\n   371\t\n   372\tclass production(nodes.Part, nodes.Inline, nodes.FixedTextElement):\n   373\t    \"\"\"Node for a single grammar production rule.\"\"\"\n   374\t\n   375\t\n   376\t# other directive-level nodes\n   377\t\n   378\tclass index(nodes.Invisible, nodes.Inline, nodes.TextElement):\n   379\t    \"\"\"Node for index entries.\n   380\t\n</output>",
+      "timestamp": 1765479349.4739234
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The Python domain\u2019s `_parse_annotation()` currently turns every non-empty `nodes.Text` token into a `py:class` cross-reference, which incorrectly includes literal values in `typing.Literal[...]` (e.g., `True`/`False`). I\u2019ll update the annotation AST unparser to detect when we\u2019re inside a `Literal[...]` subscript and, for its arguments, emit dedicated signature \u201cliteral/keyword/name\u201d nodes (`desc_sig_keyword`, `desc_sig_literal_*`, `desc_sig_name`) instead of `nodes.Text`. Since only `nodes.Text` gets wrapped into cross-references, this prevents nitpick warnings while still rendering the literal values.\n\n```bash\ncd /testbed && apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: sphinx/domains/python.py\n@@\n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+    def is_literal_annotation(node: ast.AST) -> bool:\n+        \"\"\"Check the given node is a Literal type annotation.\n+\n+        This intentionally matches common spellings like ``Literal[...]``,\n+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n+        \"\"\"\n+        if isinstance(node, ast.Name):\n+            return node.id == 'Literal'\n+        elif isinstance(node, ast.Attribute):\n+            return node.attr == 'Literal'\n+        else:\n+            return False\n+\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n-            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n+            text = \"%s.%s\" % (value, node.attr)\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', text)]\n+            else:\n+                return [nodes.Text(text)]\n         elif isinstance(node, ast.BinOp):\n-            result: List[Node] = unparse(node.left)\n-            result.extend(unparse(node.op))\n-            result.extend(unparse(node.right))\n+            result: List[Node] = unparse(node.left, in_literal)\n+            result.extend(unparse(node.op, in_literal))\n+            result.extend(unparse(node.right, in_literal))\n             return result\n         elif isinstance(node, ast.BitOr):\n             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n         elif isinstance(node, ast.Constant):  # type: ignore\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n+            elif in_literal:\n+                # Prevent generating cross-references for Literal values.  These\n+                # are values (not types), so treating them as ``py:class`` would\n+                # trigger nitpicky warnings like \"py:class reference target not\n+                # found: True\".\n+                value = node.value\n+                if isinstance(value, str):\n+                    return [addnodes.desc_sig_literal_string('', repr(value))]\n+                elif isinstance(value, (int, float, complex)):\n+                    return [addnodes.desc_sig_literal_number('', repr(value))]\n+                elif value is None:\n+                    return [addnodes.desc_sig_keyword('', 'None')]\n+                elif value is True:\n+                    return [addnodes.desc_sig_keyword('', 'True')]\n+                elif value is False:\n+                    return [addnodes.desc_sig_keyword('', 'False')]\n+                else:\n+                    # fallback (ex. Enum values on older Pythons are handled\n+                    # elsewhere; this is for any unexpected constant types)\n+                    return [addnodes.desc_sig_name('', repr(value))]\n             else:\n-                return [nodes.Text(node.value)]\n+                return [nodes.Text(str(node.value))]\n         elif isinstance(node, ast.Expr):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.Index):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.List):\n             result = [addnodes.desc_sig_punctuation('', '[')]\n             if node.elts:\n                 # check if there are elements in node.elts to only pop the\n                 # last element of result if the for-loop was run at least\n                 # once\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Module):\n-            return sum((unparse(e) for e in node.body), [])\n+            return sum((unparse(e, in_literal) for e in node.body), [])\n         elif isinstance(node, ast.Name):\n-            return [nodes.Text(node.id)]\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', node.id)]\n+            else:\n+                return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n-            result = unparse(node.value)\n+            is_literal = is_literal_annotation(node.value)\n+            result = unparse(node.value, in_literal=False)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n             if node.elts:\n                 result = []\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             else:\n                 result = [addnodes.desc_sig_punctuation('', '('),\n                           addnodes.desc_sig_punctuation('', ')')]\n \n             return result\n         else:\n             if sys.version_info < (3, 8):\n                 if isinstance(node, ast.Ellipsis):\n                     return [addnodes.desc_sig_punctuation('', \"...\")]\n                 elif isinstance(node, ast.NameConstant):\n-                    return [nodes.Text(node.value)]\n+                    if in_literal:\n+                        return [addnodes.desc_sig_keyword('', str(node.value))]\n+                    else:\n+                        return [nodes.Text(str(node.value))]\n \n             raise SyntaxError  # unsupported syntax\n*** End Patch\nPATCH\n```",
+      "timestamp": 1765479447.5577793,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg7J6kHzNNRdvaIVYlpmP2qWoN2z",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The Python domain\u2019s `_parse_annotation()` currently turns every non-empty `nodes.Text` token into a `py:class` cross-reference, which incorrectly includes literal values in `typing.Literal[...]` (e.g., `True`/`False`). I\u2019ll update the annotation AST unparser to detect when we\u2019re inside a `Literal[...]` subscript and, for its arguments, emit dedicated signature \u201cliteral/keyword/name\u201d nodes (`desc_sig_keyword`, `desc_sig_literal_*`, `desc_sig_name`) instead of `nodes.Text`. Since only `nodes.Text` gets wrapped into cross-references, this prevents nitpick warnings while still rendering the literal values.\n\n```bash\ncd /testbed && apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: sphinx/domains/python.py\n@@\n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+    def is_literal_annotation(node: ast.AST) -> bool:\n+        \"\"\"Check the given node is a Literal type annotation.\n+\n+        This intentionally matches common spellings like ``Literal[...]``,\n+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n+        \"\"\"\n+        if isinstance(node, ast.Name):\n+            return node.id == 'Literal'\n+        elif isinstance(node, ast.Attribute):\n+            return node.attr == 'Literal'\n+        else:\n+            return False\n+\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n-            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n+            text = \"%s.%s\" % (value, node.attr)\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', text)]\n+            else:\n+                return [nodes.Text(text)]\n         elif isinstance(node, ast.BinOp):\n-            result: List[Node] = unparse(node.left)\n-            result.extend(unparse(node.op))\n-            result.extend(unparse(node.right))\n+            result: List[Node] = unparse(node.left, in_literal)\n+            result.extend(unparse(node.op, in_literal))\n+            result.extend(unparse(node.right, in_literal))\n             return result\n         elif isinstance(node, ast.BitOr):\n             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n         elif isinstance(node, ast.Constant):  # type: ignore\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n+            elif in_literal:\n+                # Prevent generating cross-references for Literal values.  These\n+                # are values (not types), so treating them as ``py:class`` would\n+                # trigger nitpicky warnings like \"py:class reference target not\n+                # found: True\".\n+                value = node.value\n+                if isinstance(value, str):\n+                    return [addnodes.desc_sig_literal_string('', repr(value))]\n+                elif isinstance(value, (int, float, complex)):\n+                    return [addnodes.desc_sig_literal_number('', repr(value))]\n+                elif value is None:\n+                    return [addnodes.desc_sig_keyword('', 'None')]\n+                elif value is True:\n+                    return [addnodes.desc_sig_keyword('', 'True')]\n+                elif value is False:\n+                    return [addnodes.desc_sig_keyword('', 'False')]\n+                else:\n+                    # fallback (ex. Enum values on older Pythons are handled\n+                    # elsewhere; this is for any unexpected constant types)\n+                    return [addnodes.desc_sig_name('', repr(value))]\n             else:\n-                return [nodes.Text(node.value)]\n+                return [nodes.Text(str(node.value))]\n         elif isinstance(node, ast.Expr):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.Index):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.List):\n             result = [addnodes.desc_sig_punctuation('', '[')]\n             if node.elts:\n                 # check if there are elements in node.elts to only pop the\n                 # last element of result if the for-loop was run at least\n                 # once\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Module):\n-            return sum((unparse(e) for e in node.body), [])\n+            return sum((unparse(e, in_literal) for e in node.body), [])\n         elif isinstance(node, ast.Name):\n-            return [nodes.Text(node.id)]\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', node.id)]\n+            else:\n+                return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n-            result = unparse(node.value)\n+            is_literal = is_literal_annotation(node.value)\n+            result = unparse(node.value, in_literal=False)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n             if node.elts:\n                 result = []\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             else:\n                 result = [addnodes.desc_sig_punctuation('', '('),\n                           addnodes.desc_sig_punctuation('', ')')]\n \n             return result\n         else:\n             if sys.version_info < (3, 8):\n                 if isinstance(node, ast.Ellipsis):\n                     return [addnodes.desc_sig_punctuation('', \"...\")]\n                 elif isinstance(node, ast.NameConstant):\n-                    return [nodes.Text(node.value)]\n+                    if in_literal:\n+                        return [addnodes.desc_sig_keyword('', str(node.value))]\n+                    else:\n+                        return [nodes.Text(str(node.value))]\n \n             raise SyntaxError  # unsupported syntax\n*** End Patch\nPATCH\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479349,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 10191,
+            "completion_tokens": 5300,
+            "total_tokens": 15491,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 3888,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 4992
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.06440385
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>127</returncode>\n<output>\nbash: line 1: apply_patch: command not found\n</output>",
+      "timestamp": 1765479447.9156778
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The environment doesn\u2019t provide `apply_patch`, so I need to edit `sphinx/domains/python.py` using a small Python rewriting script. First I\u2019ll extract the exact `_parse_annotation()` block (from its start down to the `if env is None:` line) so I can craft a precise search/replace that updates the nested `unparse()` implementation to avoid creating cross-references for `Literal[...]` values.\n\n```bash\ncd /testbed && python - <<'PY'\nimport itertools, re, pathlib\np = pathlib.Path(\"sphinx/domains/python.py\")\nlines = p.read_text(encoding=\"utf-8\").splitlines(True)\nstart = next(i for i,l in enumerate(lines) if l.startswith(\"def _parse_annotation\"))\nend = next(i for i in range(start, len(lines)) if re.match(r\"\\s*if env is None:\", lines[i]))\nprint(\"\".join(lines[start:end]))\nPY\n```",
+      "timestamp": 1765479454.0973809,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg8upBMFjMHZD8HXuV29XX3gd7gM",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The environment doesn\u2019t provide `apply_patch`, so I need to edit `sphinx/domains/python.py` using a small Python rewriting script. First I\u2019ll extract the exact `_parse_annotation()` block (from its start down to the `if env is None:` line) so I can craft a precise search/replace that updates the nested `unparse()` implementation to avoid creating cross-references for `Literal[...]` values.\n\n```bash\ncd /testbed && python - <<'PY'\nimport itertools, re, pathlib\np = pathlib.Path(\"sphinx/domains/python.py\")\nlines = p.read_text(encoding=\"utf-8\").splitlines(True)\nstart = next(i for i,l in enumerate(lines) if l.startswith(\"def _parse_annotation\"))\nend = next(i for i in range(start, len(lines)) if re.match(r\"\\s*if env is None:\", lines[i]))\nprint(\"\".join(lines[start:end]))\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479448,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 11631,
+            "completion_tokens": 376,
+            "total_tokens": 12007,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 169,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 1664
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.020099449999999998
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndef _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n    \"\"\"Parse type annotation.\"\"\"\n    def unparse(node: ast.AST) -> List[Node]:\n        if isinstance(node, ast.Attribute):\n            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n        elif isinstance(node, ast.BinOp):\n            result: List[Node] = unparse(node.left)\n            result.extend(unparse(node.op))\n            result.extend(unparse(node.right))\n            return result\n        elif isinstance(node, ast.BitOr):\n            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n        elif isinstance(node, ast.Constant):  # type: ignore\n            if node.value is Ellipsis:\n                return [addnodes.desc_sig_punctuation('', \"...\")]\n            else:\n                return [nodes.Text(node.value)]\n        elif isinstance(node, ast.Expr):\n            return unparse(node.value)\n        elif isinstance(node, ast.Index):\n            return unparse(node.value)\n        elif isinstance(node, ast.List):\n            result = [addnodes.desc_sig_punctuation('', '[')]\n            if node.elts:\n                # check if there are elements in node.elts to only pop the\n                # last element of result if the for-loop was run at least\n                # once\n                for elem in node.elts:\n                    result.extend(unparse(elem))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Module):\n            return sum((unparse(e) for e in node.body), [])\n        elif isinstance(node, ast.Name):\n            return [nodes.Text(node.id)]\n        elif isinstance(node, ast.Subscript):\n            result = unparse(node.value)\n            result.append(addnodes.desc_sig_punctuation('', '['))\n            result.extend(unparse(node.slice))\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Tuple):\n            if node.elts:\n                result = []\n                for elem in node.elts:\n                    result.extend(unparse(elem))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            else:\n                result = [addnodes.desc_sig_punctuation('', '('),\n                          addnodes.desc_sig_punctuation('', ')')]\n\n            return result\n        else:\n            if sys.version_info < (3, 8):\n                if isinstance(node, ast.Ellipsis):\n                    return [addnodes.desc_sig_punctuation('', \"...\")]\n                elif isinstance(node, ast.NameConstant):\n                    return [nodes.Text(node.value)]\n\n            raise SyntaxError  # unsupported syntax\n\n\n</output>",
+      "timestamp": 1765479454.6335475
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to modify `_parse_annotation()` so that values inside `Literal[...]` are rendered as \u201cliteral/keyword/name\u201d signature nodes rather than plain `nodes.Text`, because the post-pass wraps all non-empty `nodes.Text` into `py:class` xrefs (triggering nitpick warnings for `True`/`False`). Since `apply_patch` isn\u2019t available, I\u2019ll use a Python script to rewrite just the `_parse_annotation()` inner helper(s) block in `sphinx/domains/python.py`, replacing the existing `unparse()` with a version that tracks when it\u2019s unparsing inside a `Literal` subscript.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport pathlib, re\n\npath = pathlib.Path(\"sphinx/domains/python.py\")\ntext = path.read_text(encoding=\"utf-8\")\nlines = text.splitlines(True)\n\nstart = next(i for i,l in enumerate(lines) if l.startswith(\"def _parse_annotation\"))\nend = next(i for i in range(start, len(lines)) if re.match(r\"\\s*if env is None:\", lines[i]))\n\nblock = \"\".join(lines[start:end])\n\n# Replace only the helper part (from docstring to before \"if env is None\")\n# by reconstructing the updated block explicitly.\nnew_block = \"\"\"def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n    \\\"\\\"\\\"Parse type annotation.\\\"\\\"\\\"\n\n    def is_literal_annotation(node: ast.AST) -> bool:\n        \\\"\\\"\\\"Check the given node is a Literal type annotation.\n\n        This intentionally matches common spellings like ``Literal[...]``,\n        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n        \\\"\\\"\\\"\n        if isinstance(node, ast.Name):\n            return node.id == 'Literal'\n        elif isinstance(node, ast.Attribute):\n            return node.attr == 'Literal'\n        else:\n            return False\n\n    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n        if isinstance(node, ast.Attribute):\n            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n            text = \\\"%s.%s\\\" % (value, node.attr)\n            if in_literal:\n                return [addnodes.desc_sig_name('', text)]\n            else:\n                return [nodes.Text(text)]\n        elif isinstance(node, ast.BinOp):\n            result: List[Node] = unparse(node.left, in_literal)\n            result.extend(unparse(node.op, in_literal))\n            result.extend(unparse(node.right, in_literal))\n            return result\n        elif isinstance(node, ast.BitOr):\n            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n        elif isinstance(node, ast.Constant):  # type: ignore\n            if node.value is Ellipsis:\n                return [addnodes.desc_sig_punctuation('', \\\"...\\\")]\n            elif in_literal:\n                # Prevent generating cross-references for Literal values. These\n                # are values (not types), so treating them as ``py:class`` would\n                # trigger nitpicky warnings like: target not found: True\n                value = node.value\n                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n            else:\n                return [nodes.Text(str(node.value))]\n        elif isinstance(node, ast.Expr):\n            return unparse(node.value, in_literal)\n        elif isinstance(node, ast.Index):\n            return unparse(node.value, in_literal)\n        elif isinstance(node, ast.List):\n            result = [addnodes.desc_sig_punctuation('', '[')]\n            if node.elts:\n                # check if there are elements in node.elts to only pop the\n                # last element of result if the for-loop was run at least\n                # once\n                for elem in node.elts:\n                    result.extend(unparse(elem, in_literal))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Module):\n            return sum((unparse(e, in_literal) for e in node.body), [])\n        elif isinstance(node, ast.Name):\n            if in_literal:\n                return [addnodes.desc_sig_name('', node.id)]\n            else:\n                return [nodes.Text(node.id)]\n        elif isinstance(node, ast.Subscript):\n            is_literal = is_literal_annotation(node.value)\n            result = unparse(node.value, in_literal=False)\n            result.append(addnodes.desc_sig_punctuation('', '['))\n            result.extend(unparse(node.slice, in_literal=is_literal))\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Tuple):\n            if node.elts:\n                result = []\n                for elem in node.elts:\n                    result.extend(unparse(elem, in_literal))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            else:\n                result = [addnodes.desc_sig_punctuation('', '('),\n                          addnodes.desc_sig_punctuation('', ')')]\n\n            return result\n        else:\n            if sys.version_info < (3, 8):\n                if isinstance(node, ast.Ellipsis):\n                    return [addnodes.desc_sig_punctuation('', \\\"...\\\")]\n                elif isinstance(node, ast.NameConstant):\n                    if in_literal:\n                        return [addnodes.desc_sig_keyword('', str(node.value))]\n                    else:\n                        return [nodes.Text(str(node.value))]\n\n            raise SyntaxError  # unsupported syntax\n\n\n\"\"\"\n\nif block != new_block:\n    # Confirm we are replacing the intended region\n    # (light sanity check that original contains the old unparse signature)\n    if \"def unparse(node: ast.AST) -> List[Node]:\" not in block:\n        raise SystemExit(\"Could not find expected unparse() block; refusing to edit.\")\n    lines[start:end] = [new_block]\n    path.write_text(\"\".join(lines), encoding=\"utf-8\")\nelse:\n    print(\"No changes needed; file already matches expected content.\")\nPY\n```",
+      "timestamp": 1765479508.8807507,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg907C0KbJzyVAXcyVs8JjwHGPOr",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I need to modify `_parse_annotation()` so that values inside `Literal[...]` are rendered as \u201cliteral/keyword/name\u201d signature nodes rather than plain `nodes.Text`, because the post-pass wraps all non-empty `nodes.Text` into `py:class` xrefs (triggering nitpick warnings for `True`/`False`). Since `apply_patch` isn\u2019t available, I\u2019ll use a Python script to rewrite just the `_parse_annotation()` inner helper(s) block in `sphinx/domains/python.py`, replacing the existing `unparse()` with a version that tracks when it\u2019s unparsing inside a `Literal` subscript.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport pathlib, re\n\npath = pathlib.Path(\"sphinx/domains/python.py\")\ntext = path.read_text(encoding=\"utf-8\")\nlines = text.splitlines(True)\n\nstart = next(i for i,l in enumerate(lines) if l.startswith(\"def _parse_annotation\"))\nend = next(i for i in range(start, len(lines)) if re.match(r\"\\s*if env is None:\", lines[i]))\n\nblock = \"\".join(lines[start:end])\n\n# Replace only the helper part (from docstring to before \"if env is None\")\n# by reconstructing the updated block explicitly.\nnew_block = \"\"\"def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n    \\\"\\\"\\\"Parse type annotation.\\\"\\\"\\\"\n\n    def is_literal_annotation(node: ast.AST) -> bool:\n        \\\"\\\"\\\"Check the given node is a Literal type annotation.\n\n        This intentionally matches common spellings like ``Literal[...]``,\n        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n        \\\"\\\"\\\"\n        if isinstance(node, ast.Name):\n            return node.id == 'Literal'\n        elif isinstance(node, ast.Attribute):\n            return node.attr == 'Literal'\n        else:\n            return False\n\n    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n        if isinstance(node, ast.Attribute):\n            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n            text = \\\"%s.%s\\\" % (value, node.attr)\n            if in_literal:\n                return [addnodes.desc_sig_name('', text)]\n            else:\n                return [nodes.Text(text)]\n        elif isinstance(node, ast.BinOp):\n            result: List[Node] = unparse(node.left, in_literal)\n            result.extend(unparse(node.op, in_literal))\n            result.extend(unparse(node.right, in_literal))\n            return result\n        elif isinstance(node, ast.BitOr):\n            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n        elif isinstance(node, ast.Constant):  # type: ignore\n            if node.value is Ellipsis:\n                return [addnodes.desc_sig_punctuation('', \\\"...\\\")]\n            elif in_literal:\n                # Prevent generating cross-references for Literal values. These\n                # are values (not types), so treating them as ``py:class`` would\n                # trigger nitpicky warnings like: target not found: True\n                value = node.value\n                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n            else:\n                return [nodes.Text(str(node.value))]\n        elif isinstance(node, ast.Expr):\n            return unparse(node.value, in_literal)\n        elif isinstance(node, ast.Index):\n            return unparse(node.value, in_literal)\n        elif isinstance(node, ast.List):\n            result = [addnodes.desc_sig_punctuation('', '[')]\n            if node.elts:\n                # check if there are elements in node.elts to only pop the\n                # last element of result if the for-loop was run at least\n                # once\n                for elem in node.elts:\n                    result.extend(unparse(elem, in_literal))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Module):\n            return sum((unparse(e, in_literal) for e in node.body), [])\n        elif isinstance(node, ast.Name):\n            if in_literal:\n                return [addnodes.desc_sig_name('', node.id)]\n            else:\n                return [nodes.Text(node.id)]\n        elif isinstance(node, ast.Subscript):\n            is_literal = is_literal_annotation(node.value)\n            result = unparse(node.value, in_literal=False)\n            result.append(addnodes.desc_sig_punctuation('', '['))\n            result.extend(unparse(node.slice, in_literal=is_literal))\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Tuple):\n            if node.elts:\n                result = []\n                for elem in node.elts:\n                    result.extend(unparse(elem, in_literal))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            else:\n                result = [addnodes.desc_sig_punctuation('', '('),\n                          addnodes.desc_sig_punctuation('', ')')]\n\n            return result\n        else:\n            if sys.version_info < (3, 8):\n                if isinstance(node, ast.Ellipsis):\n                    return [addnodes.desc_sig_punctuation('', \\\"...\\\")]\n                elif isinstance(node, ast.NameConstant):\n                    if in_literal:\n                        return [addnodes.desc_sig_keyword('', str(node.value))]\n                    else:\n                        return [nodes.Text(str(node.value))]\n\n            raise SyntaxError  # unsupported syntax\n\n\n\"\"\"\n\nif block != new_block:\n    # Confirm we are replacing the intended region\n    # (light sanity check that original contains the old unparse signature)\n    if \"def unparse(node: ast.AST) -> List[Node]:\" not in block:\n        raise SystemExit(\"Could not find expected unparse() block; refusing to edit.\")\n    lines[start:end] = [new_block]\n    path.write_text(\"\".join(lines), encoding=\"utf-8\")\nelse:\n    print(\"No changes needed; file already matches expected content.\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479454,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 12418,
+            "completion_tokens": 3216,
+            "total_tokens": 15634,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1839,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 9856
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0319543
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479515.5589933
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I\u2019ve rewritten the `_parse_annotation()` helper logic; now I need to verify the edited section looks correct in the file (indentation, quoting, and that the old behavior is replaced). I\u2019ll print the updated `_parse_annotation()` block up to the `if env is None:` line to confirm.\n\n```bash\ncd /testbed && python - <<'PY'\nimport re, pathlib\np = pathlib.Path(\"sphinx/domains/python.py\")\nlines = p.read_text(encoding=\"utf-8\").splitlines(True)\nstart = next(i for i,l in enumerate(lines) if l.startswith(\"def _parse_annotation\"))\nend = next(i for i in range(start, len(lines)) if re.match(r\"\\s*if env is None:\", lines[i]))\nprint(\"\".join(lines[start:end]))\nPY\n```",
+      "timestamp": 1765479518.8914847,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-Clg9zMHttRlqufjUqDd1SnBTQidOX",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I\u2019ve rewritten the `_parse_annotation()` helper logic; now I need to verify the edited section looks correct in the file (indentation, quoting, and that the old behavior is replaced). I\u2019ll print the updated `_parse_annotation()` block up to the `if env is None:` line to confirm.\n\n```bash\ncd /testbed && python - <<'PY'\nimport re, pathlib\np = pathlib.Path(\"sphinx/domains/python.py\")\nlines = p.read_text(encoding=\"utf-8\").splitlines(True)\nstart = next(i for i,l in enumerate(lines) if l.startswith(\"def _parse_annotation\"))\nend = next(i for i in range(start, len(lines)) if re.match(r\"\\s*if env is None:\", lines[i]))\nprint(\"\".join(lines[start:end]))\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479515,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 13811,
+            "completion_tokens": 200,
+            "total_tokens": 14011,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 20,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 11904
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.00570045
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndef _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n    \"\"\"Parse type annotation.\"\"\"\n\n    def is_literal_annotation(node: ast.AST) -> bool:\n        \"\"\"Check the given node is a Literal type annotation.\n\n        This intentionally matches common spellings like ``Literal[...]``,\n        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n        \"\"\"\n        if isinstance(node, ast.Name):\n            return node.id == 'Literal'\n        elif isinstance(node, ast.Attribute):\n            return node.attr == 'Literal'\n        else:\n            return False\n\n    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n        if isinstance(node, ast.Attribute):\n            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n            text = \"%s.%s\" % (value, node.attr)\n            if in_literal:\n                return [addnodes.desc_sig_name('', text)]\n            else:\n                return [nodes.Text(text)]\n        elif isinstance(node, ast.BinOp):\n            result: List[Node] = unparse(node.left, in_literal)\n            result.extend(unparse(node.op, in_literal))\n            result.extend(unparse(node.right, in_literal))\n            return result\n        elif isinstance(node, ast.BitOr):\n            return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n        elif isinstance(node, ast.Constant):  # type: ignore\n            if node.value is Ellipsis:\n                return [addnodes.desc_sig_punctuation('', \"...\")]\n            elif in_literal:\n                # Prevent generating cross-references for Literal values. These\n                # are values (not types), so treating them as ``py:class`` would\n                # trigger nitpicky warnings like: target not found: True\n                value = node.value\n                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n            else:\n                return [nodes.Text(str(node.value))]\n        elif isinstance(node, ast.Expr):\n            return unparse(node.value, in_literal)\n        elif isinstance(node, ast.Index):\n            return unparse(node.value, in_literal)\n        elif isinstance(node, ast.List):\n            result = [addnodes.desc_sig_punctuation('', '[')]\n            if node.elts:\n                # check if there are elements in node.elts to only pop the\n                # last element of result if the for-loop was run at least\n                # once\n                for elem in node.elts:\n                    result.extend(unparse(elem, in_literal))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Module):\n            return sum((unparse(e, in_literal) for e in node.body), [])\n        elif isinstance(node, ast.Name):\n            if in_literal:\n                return [addnodes.desc_sig_name('', node.id)]\n            else:\n                return [nodes.Text(node.id)]\n        elif isinstance(node, ast.Subscript):\n            is_literal = is_literal_annotation(node.value)\n            result = unparse(node.value, in_literal=False)\n            result.append(addnodes.desc_sig_punctuation('', '['))\n            result.extend(unparse(node.slice, in_literal=is_literal))\n            result.append(addnodes.desc_sig_punctuation('', ']'))\n            return result\n        elif isinstance(node, ast.Tuple):\n            if node.elts:\n                result = []\n                for elem in node.elts:\n                    result.extend(unparse(elem, in_literal))\n                    result.append(addnodes.desc_sig_punctuation('', ', '))\n                result.pop()\n            else:\n                result = [addnodes.desc_sig_punctuation('', '('),\n                          addnodes.desc_sig_punctuation('', ')')]\n\n            return result\n        else:\n            if sys.version_info < (3, 8):\n                if isinstance(node, ast.Ellipsis):\n                    return [addnodes.desc_sig_punctuation('', \"...\")]\n                elif isinstance(node, ast.NameConstant):\n                    if in_literal:\n                        return [addnodes.desc_sig_keyword('', str(node.value))]\n                    else:\n                        return [nodes.Text(str(node.value))]\n\n            raise SyntaxError  # unsupported syntax\n\n\n\n</output>",
+      "timestamp": 1765479519.2151155
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: To confirm the fix addresses the nitpick problem, I\u2019ll directly exercise the Python domain\u2019s `_parse_annotation()` on `typing.Literal[True]` and inspect the resulting node classes. The key check is that `True` is no longer emitted as `nodes.Text` (which gets turned into a `pending_xref`/py:class), but instead as a signature keyword/literal node.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\nfrom docutils import nodes\n\nann = \"typing.Literal[True]\"\nparsed = _parse_annotation(ann, env=None)\n\nprint(\"annotation:\", ann)\nprint(\"nodes:\", [type(n).__name__ for n in parsed])\nprint(\"pending_xref?\", any(isinstance(n, addnodes.pending_xref) for n in parsed))\nprint(\"text_tokens:\", [n.astext() for n in parsed])\n\nann2 = \"typing.Literal['x', 1, None, False]\"\nparsed2 = _parse_annotation(ann2, env=None)\nprint(\"\\nannotation:\", ann2)\nprint(\"nodes:\", [type(n).__name__ for n in parsed2])\nprint(\"pending_xref?\", any(isinstance(n, addnodes.pending_xref) for n in parsed2))\nprint(\"rendered:\", \"\".join(n.astext() for n in parsed2))\nPY\n```",
+      "timestamp": 1765479540.3572285,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgA3U4XVtREgnxTVxTjWp2B7tKd4",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: To confirm the fix addresses the nitpick problem, I\u2019ll directly exercise the Python domain\u2019s `_parse_annotation()` on `typing.Literal[True]` and inspect the resulting node classes. The key check is that `True` is no longer emitted as `nodes.Text` (which gets turned into a `pending_xref`/py:class), but instead as a signature keyword/literal node.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\nfrom docutils import nodes\n\nann = \"typing.Literal[True]\"\nparsed = _parse_annotation(ann, env=None)\n\nprint(\"annotation:\", ann)\nprint(\"nodes:\", [type(n).__name__ for n in parsed])\nprint(\"pending_xref?\", any(isinstance(n, addnodes.pending_xref) for n in parsed))\nprint(\"text_tokens:\", [n.astext() for n in parsed])\n\nann2 = \"typing.Literal['x', 1, None, False]\"\nparsed2 = _parse_annotation(ann2, env=None)\nprint(\"\\nannotation:\", ann2)\nprint(\"nodes:\", [type(n).__name__ for n in parsed2])\nprint(\"pending_xref?\", any(isinstance(n, addnodes.pending_xref) for n in parsed2))\nprint(\"rendered:\", \"\".join(n.astext() for n in parsed2))\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479519,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 14972,
+            "completion_tokens": 997,
+            "total_tokens": 15969,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 690,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 12928
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0154994
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>1</returncode>\n<output>\n<stdin>:6: RemovedInSphinx50Warning: The env parameter for _parse_annotation becomes required now.\nTraceback (most recent call last):\n  File \"<stdin>\", line 6, in <module>\n  File \"/testbed/sphinx/domains/python.py\", line 227, in _parse_annotation\n    result[i] = type_to_xref(str(node), env)\n  File \"/testbed/sphinx/domains/python.py\", line 96, in type_to_xref\n    if env.config.python_use_unqualified_type_names:\nAttributeError: 'NoneType' object has no attribute 'config'\n</output>",
+      "timestamp": 1765479544.6707075
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: `_parse_annotation()` now expects a real-ish `env` because `type_to_xref()` accesses `env.config` and `env.ref_context`. To validate that `Literal` values no longer become cross-references, I\u2019ll rerun the quick probe with a minimal dummy env object providing `config.python_use_unqualified_type_names` and `ref_context`. Then I can check that `True` (and other literal values) are emitted as signature literal/keyword nodes rather than `pending_xref`.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom types import SimpleNamespace\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\n\nenv = SimpleNamespace(\n    config=SimpleNamespace(python_use_unqualified_type_names=False),\n    ref_context={},\n)\n\ndef summarize(ann: str) -> None:\n    parsed = _parse_annotation(ann, env=env)\n    print(\"annotation:\", ann)\n    print(\"node_types:\", [type(n).__name__ for n in parsed])\n    print(\"pending_xref_targets:\", [n[\"reftarget\"] for n in parsed if isinstance(n, addnodes.pending_xref)])\n    print(\"rendered:\", \"\".join(n.astext() for n in parsed))\n    print()\n\nsummarize(\"typing.Literal[True]\")\nsummarize(\"typing.Literal[False]\")\nsummarize(\"typing.Literal['x', 1, None, False]\")\nPY\n```",
+      "timestamp": 1765479551.8768406,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgAS1QtcqX2Y3E8K4ZDMQGK0O9Mr",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: `_parse_annotation()` now expects a real-ish `env` because `type_to_xref()` accesses `env.config` and `env.ref_context`. To validate that `Literal` values no longer become cross-references, I\u2019ll rerun the quick probe with a minimal dummy env object providing `config.python_use_unqualified_type_names` and `ref_context`. Then I can check that `True` (and other literal values) are emitted as signature literal/keyword nodes rather than `pending_xref`.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom types import SimpleNamespace\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\n\nenv = SimpleNamespace(\n    config=SimpleNamespace(python_use_unqualified_type_names=False),\n    ref_context={},\n)\n\ndef summarize(ann: str) -> None:\n    parsed = _parse_annotation(ann, env=env)\n    print(\"annotation:\", ann)\n    print(\"node_types:\", [type(n).__name__ for n in parsed])\n    print(\"pending_xref_targets:\", [n[\"reftarget\"] for n in parsed if isinstance(n, addnodes.pending_xref)])\n    print(\"rendered:\", \"\".join(n.astext() for n in parsed))\n    print()\n\nsummarize(\"typing.Literal[True]\")\nsummarize(\"typing.Literal[False]\")\nsummarize(\"typing.Literal['x', 1, None, False]\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479544,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 15421,
+            "completion_tokens": 355,
+            "total_tokens": 15776,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 42,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 13952
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0056003500000000005
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nannotation: typing.Literal[True]\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_literal_number', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal[True]\n\nannotation: typing.Literal[False]\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_literal_number', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal[False]\n\nannotation: typing.Literal['x', 1, None, False]\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_literal_string', 'desc_sig_punctuation', 'desc_sig_literal_number', 'desc_sig_punctuation', 'desc_sig_keyword', 'desc_sig_punctuation', 'desc_sig_literal_number', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal['x', 1, None, False]\n\n</output>",
+      "timestamp": 1765479553.6341531
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The probe showed `True`/`False` were emitted as `desc_sig_literal_number` because `bool` is a subclass of `int`, so the `isinstance(value, (int, float, complex))` check fires before the boolean checks. I\u2019ll fix this by reordering the `ast.Constant` handling for `in_literal` so `None`/`True`/`False` are handled before numeric literals, ensuring booleans render as keywords and still avoid cross-reference generation.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport pathlib\n\npath = pathlib.Path(\"sphinx/domains/python.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\nold = \"\"\"                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n\"\"\"\n\nnew = \"\"\"                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n\"\"\"\n\nif old not in text:\n    raise SystemExit(\"Expected block not found; refusing to edit.\")\npath.write_text(text.replace(old, new), encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765479565.353039,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgAbbhn0LM5UjFI0mCsXrnnPRjjt",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The probe showed `True`/`False` were emitted as `desc_sig_literal_number` because `bool` is a subclass of `int`, so the `isinstance(value, (int, float, complex))` check fires before the boolean checks. I\u2019ll fix this by reordering the `ast.Constant` handling for `in_literal` so `None`/`True`/`False` are handled before numeric literals, ensuring booleans render as keywords and still avoid cross-reference generation.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom __future__ import annotations\nimport pathlib\n\npath = pathlib.Path(\"sphinx/domains/python.py\")\ntext = path.read_text(encoding=\"utf-8\")\n\nold = \"\"\"                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n\"\"\"\n\nnew = \"\"\"                if isinstance(value, str):\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\n                elif value is None:\n                    return [addnodes.desc_sig_keyword('', 'None')]\n                elif value is True:\n                    return [addnodes.desc_sig_keyword('', 'True')]\n                elif value is False:\n                    return [addnodes.desc_sig_keyword('', 'False')]\n                elif isinstance(value, (int, float, complex)):\n                    return [addnodes.desc_sig_literal_number('', repr(value))]\n                else:\n                    return [addnodes.desc_sig_name('', repr(value))]\n\"\"\"\n\nif old not in text:\n    raise SystemExit(\"Expected block not found; refusing to edit.\")\npath.write_text(text.replace(old, new), encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479553,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 15958,
+            "completion_tokens": 794,
+            "total_tokens": 16752,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 357,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 14976
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0093373
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479565.5907633
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now that bool handling is reordered, I\u2019ll rerun the earlier probe to confirm that `True`/`False` inside `Literal[...]` become `desc_sig_keyword` (not `desc_sig_literal_number`) and that only `typing.Literal` itself is a `pending_xref`, preventing nitpick warnings about `True` not being a class.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom types import SimpleNamespace\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\n\nenv = SimpleNamespace(\n    config=SimpleNamespace(python_use_unqualified_type_names=False),\n    ref_context={},\n)\n\nfor ann in [\"typing.Literal[True]\", \"typing.Literal[False]\", \"typing.Literal['x', 1, None, False]\"]:\n    parsed = _parse_annotation(ann, env=env)\n    print(\"annotation:\", ann)\n    print(\"node_types:\", [type(n).__name__ for n in parsed])\n    print(\"pending_xref_targets:\", [n[\"reftarget\"] for n in parsed if isinstance(n, addnodes.pending_xref)])\n    print(\"rendered:\", \"\".join(n.astext() for n in parsed))\n    print()\nPY\n```",
+      "timestamp": 1765479568.579373,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgAnXM1ktEvY8HFMzY528c7nxb8X",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now that bool handling is reordered, I\u2019ll rerun the earlier probe to confirm that `True`/`False` inside `Literal[...]` become `desc_sig_keyword` (not `desc_sig_literal_number`) and that only `typing.Literal` itself is a `pending_xref`, preventing nitpick warnings about `True` not being a class.\n\n```bash\ncd /testbed && python - <<'PY'\nfrom types import SimpleNamespace\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\n\nenv = SimpleNamespace(\n    config=SimpleNamespace(python_use_unqualified_type_names=False),\n    ref_context={},\n)\n\nfor ann in [\"typing.Literal[True]\", \"typing.Literal[False]\", \"typing.Literal['x', 1, None, False]\"]:\n    parsed = _parse_annotation(ann, env=env)\n    print(\"annotation:\", ann)\n    print(\"node_types:\", [type(n).__name__ for n in parsed])\n    print(\"pending_xref_targets:\", [n[\"reftarget\"] for n in parsed if isinstance(n, addnodes.pending_xref)])\n    print(\"rendered:\", \"\".join(n.astext() for n in parsed))\n    print()\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479565,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 16411,
+            "completion_tokens": 263,
+            "total_tokens": 16674,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 10880
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.01526525
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nannotation: typing.Literal[True]\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_keyword', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal[True]\n\nannotation: typing.Literal[False]\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_keyword', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal[False]\n\nannotation: typing.Literal['x', 1, None, False]\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_literal_string', 'desc_sig_punctuation', 'desc_sig_literal_number', 'desc_sig_punctuation', 'desc_sig_keyword', 'desc_sig_punctuation', 'desc_sig_keyword', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal['x', 1, None, False]\n\n</output>",
+      "timestamp": 1765479569.3744226
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: One remaining edge case is `Literal` parameters of type `bytes` (e.g., `Literal[b\"x\"]`). In the AST these are `ast.Constant` values of type `bytes`, and currently they fall through to the generic `desc_sig_name` fallback. It\u2019s better (and consistent with strings) to render bytes as a literal-string signature node too, still avoiding cross-references. I\u2019ll make a small targeted edit changing the `isinstance(value, str)` check to `isinstance(value, (str, bytes))`.\n\n```bash\ncd /testbed && python - <<'PY'\nimport pathlib\npath = pathlib.Path(\"sphinx/domains/python.py\")\ntext = path.read_text(encoding=\"utf-8\")\nold = \"if isinstance(value, str):\\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\"\nnew = \"if isinstance(value, (str, bytes)):\\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\"\nif old not in text:\n    raise SystemExit(\"Target pattern not found; refusing to edit.\")\npath.write_text(text.replace(old, new), encoding=\"utf-8\")\nPY\n```",
+      "timestamp": 1765479590.246583,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgArestxNopECPvEfOjLo0i4EYkP",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: One remaining edge case is `Literal` parameters of type `bytes` (e.g., `Literal[b\"x\"]`). In the AST these are `ast.Constant` values of type `bytes`, and currently they fall through to the generic `desc_sig_name` fallback. It\u2019s better (and consistent with strings) to render bytes as a literal-string signature node too, still avoiding cross-references. I\u2019ll make a small targeted edit changing the `isinstance(value, str)` check to `isinstance(value, (str, bytes))`.\n\n```bash\ncd /testbed && python - <<'PY'\nimport pathlib\npath = pathlib.Path(\"sphinx/domains/python.py\")\ntext = path.read_text(encoding=\"utf-8\")\nold = \"if isinstance(value, str):\\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\"\nnew = \"if isinstance(value, (str, bytes)):\\n                    return [addnodes.desc_sig_literal_string('', repr(value))]\"\nif old not in text:\n    raise SystemExit(\"Target pattern not found; refusing to edit.\")\npath.write_text(text.replace(old, new), encoding=\"utf-8\")\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479569,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 16901,
+            "completion_tokens": 1307,
+            "total_tokens": 18208,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 1053,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.04431875
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479590.7921062
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I\u2019ll quickly sanity-check the bytes handling by parsing `typing.Literal[b\"x\"]` and ensuring it renders as a literal-string node (and does not create a cross-reference for the value).\n\n```bash\ncd /testbed && python - <<'PY'\nfrom types import SimpleNamespace\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\n\nenv = SimpleNamespace(\n    config=SimpleNamespace(python_use_unqualified_type_names=False),\n    ref_context={},\n)\n\nann = \"typing.Literal[b'x']\"\nparsed = _parse_annotation(ann, env=env)\nprint(\"node_types:\", [type(n).__name__ for n in parsed])\nprint(\"pending_xref_targets:\", [n[\"reftarget\"] for n in parsed if isinstance(n, addnodes.pending_xref)])\nprint(\"rendered:\", \"\".join(n.astext() for n in parsed))\nPY\n```",
+      "timestamp": 1765479593.102764,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgBDcf7aCITvdR6hxWxCVjJuxJTY",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: I\u2019ll quickly sanity-check the bytes handling by parsing `typing.Literal[b\"x\"]` and ensuring it renders as a literal-string node (and does not create a cross-reference for the value).\n\n```bash\ncd /testbed && python - <<'PY'\nfrom types import SimpleNamespace\nfrom sphinx.domains.python import _parse_annotation\nfrom sphinx import addnodes\n\nenv = SimpleNamespace(\n    config=SimpleNamespace(python_use_unqualified_type_names=False),\n    ref_context={},\n)\n\nann = \"typing.Literal[b'x']\"\nparsed = _parse_annotation(ann, env=env)\nprint(\"node_types:\", [type(n).__name__ for n in parsed])\nprint(\"pending_xref_targets:\", [n[\"reftarget\"] for n in parsed if isinstance(n, addnodes.pending_xref)])\nprint(\"rendered:\", \"\".join(n.astext() for n in parsed))\nPY\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479591,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 17171,
+            "completion_tokens": 194,
+            "total_tokens": 17365,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.03276525
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\nnode_types: ['pending_xref', 'desc_sig_punctuation', 'desc_sig_literal_string', 'desc_sig_punctuation']\npending_xref_targets: ['typing.Literal']\nrendered: typing.Literal[b'x']\n</output>",
+      "timestamp": 1765479593.6878843
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The core change is complete; now I should ensure the file still imports what it needs (we referenced `addnodes` already imported) and that no syntax errors were introduced. I\u2019ll run a quick `python -m py_compile` on the modified file to catch any syntax issues.\n\n```bash\ncd /testbed && python -m py_compile sphinx/domains/python.py\n```",
+      "timestamp": 1765479596.1526976,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgBFRuyZDhWnkjLQcxypmYvAHkIx",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The core change is complete; now I should ensure the file still imports what it needs (we referenced `addnodes` already imported) and that no syntax errors were introduced. I\u2019ll run a quick `python -m py_compile` on the modified file to catch any syntax issues.\n\n```bash\ncd /testbed && python -m py_compile sphinx/domains/python.py\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479593,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 17432,
+            "completion_tokens": 85,
+            "total_tokens": 17517,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 14976
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.0081088
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479596.5194716
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: With compilation OK, I\u2019ll review the git diff to ensure only the intended source file was changed and the patch is minimal and consistent with the codebase conventions before submitting.\n\n```bash\ncd /testbed && git diff\n```",
+      "timestamp": 1765479598.2033296,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgBIUit5JK3Qwwmc89qBxBcPTisa",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: With compilation OK, I\u2019ll review the git diff to ensure only the intended source file was changed and the patch is minimal and consistent with the codebase conventions before submitting.\n\n```bash\ncd /testbed && git diff\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479596,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 17539,
+            "completion_tokens": 53,
+            "total_tokens": 17592,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 16512
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.005428850000000001
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndiff --git a/setup.py b/setup.py\nindex 4a1d5aeed..3faa58e79 100644\n--- a/setup.py\n+++ b/setup.py\n@@ -15,22 +15,22 @@ if sys.version_info < (3, 6):\n     sys.exit(1)\n \n install_requires = [\n-    'sphinxcontrib-applehelp',\n-    'sphinxcontrib-devhelp',\n+    'sphinxcontrib-applehelp<=1.0.7',\n+    'sphinxcontrib-devhelp<=1.0.5',\n     'sphinxcontrib-jsmath',\n-    'sphinxcontrib-htmlhelp>=2.0.0',\n-    'sphinxcontrib-serializinghtml>=1.1.5',\n-    'sphinxcontrib-qthelp',\n-    'Jinja2>=2.3',\n+    'sphinxcontrib-htmlhelp>=2.0.0,<=2.0.4',\n+    'sphinxcontrib-serializinghtml>=1.1.5,<=1.1.9',\n+    'sphinxcontrib-qthelp<=1.0.6',\n+    'Jinja2<3.0',\n     'Pygments>=2.0',\n     'docutils>=0.14,<0.18',\n     'snowballstemmer>=1.1',\n     'babel>=1.3',\n-    'alabaster>=0.7,<0.8',\n+    'alabaster>=0.7,<0.7.12',\n     'imagesize',\n     'requests>=2.5.0',\n     'setuptools',\n-    'packaging',\n+    'packaging', 'markupsafe<=2.0.1',\n ]\n \n extras_require = {\ndiff --git a/sphinx/domains/python.py b/sphinx/domains/python.py\nindex 9875a9f4b..6e3f3e4e3 100644\n--- a/sphinx/domains/python.py\n+++ b/sphinx/domains/python.py\n@@ -109,25 +109,61 @@ def type_to_xref(text: str, env: BuildEnvironment = None) -> addnodes.pending_xr\n \n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+\n+    def is_literal_annotation(node: ast.AST) -> bool:\n+        \"\"\"Check the given node is a Literal type annotation.\n+\n+        This intentionally matches common spellings like ``Literal[...]``,\n+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n+        \"\"\"\n+        if isinstance(node, ast.Name):\n+            return node.id == 'Literal'\n+        elif isinstance(node, ast.Attribute):\n+            return node.attr == 'Literal'\n+        else:\n+            return False\n+\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n-            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n+            text = \"%s.%s\" % (value, node.attr)\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', text)]\n+            else:\n+                return [nodes.Text(text)]\n         elif isinstance(node, ast.BinOp):\n-            result: List[Node] = unparse(node.left)\n-            result.extend(unparse(node.op))\n-            result.extend(unparse(node.right))\n+            result: List[Node] = unparse(node.left, in_literal)\n+            result.extend(unparse(node.op, in_literal))\n+            result.extend(unparse(node.right, in_literal))\n             return result\n         elif isinstance(node, ast.BitOr):\n             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n         elif isinstance(node, ast.Constant):  # type: ignore\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n+            elif in_literal:\n+                # Prevent generating cross-references for Literal values. These\n+                # are values (not types), so treating them as ``py:class`` would\n+                # trigger nitpicky warnings like: target not found: True\n+                value = node.value\n+                if isinstance(value, (str, bytes)):\n+                    return [addnodes.desc_sig_literal_string('', repr(value))]\n+                elif value is None:\n+                    return [addnodes.desc_sig_keyword('', 'None')]\n+                elif value is True:\n+                    return [addnodes.desc_sig_keyword('', 'True')]\n+                elif value is False:\n+                    return [addnodes.desc_sig_keyword('', 'False')]\n+                elif isinstance(value, (int, float, complex)):\n+                    return [addnodes.desc_sig_literal_number('', repr(value))]\n+                else:\n+                    return [addnodes.desc_sig_name('', repr(value))]\n             else:\n-                return [nodes.Text(node.value)]\n+                return [nodes.Text(str(node.value))]\n         elif isinstance(node, ast.Expr):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.Index):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.List):\n             result = [addnodes.desc_sig_punctuation('', '[')]\n             if node.elts:\n@@ -135,26 +171,30 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 # last element of result if the for-loop was run at least\n                 # once\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Module):\n-            return sum((unparse(e) for e in node.body), [])\n+            return sum((unparse(e, in_literal) for e in node.body), [])\n         elif isinstance(node, ast.Name):\n-            return [nodes.Text(node.id)]\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', node.id)]\n+            else:\n+                return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n-            result = unparse(node.value)\n+            is_literal = is_literal_annotation(node.value)\n+            result = unparse(node.value, in_literal=False)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n             if node.elts:\n                 result = []\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             else:\n@@ -167,10 +207,14 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 if isinstance(node, ast.Ellipsis):\n                     return [addnodes.desc_sig_punctuation('', \"...\")]\n                 elif isinstance(node, ast.NameConstant):\n-                    return [nodes.Text(node.value)]\n+                    if in_literal:\n+                        return [addnodes.desc_sig_keyword('', str(node.value))]\n+                    else:\n+                        return [nodes.Text(str(node.value))]\n \n             raise SyntaxError  # unsupported syntax\n \n+\n     if env is None:\n         warnings.warn(\"The env parameter for _parse_annotation becomes required now.\",\n                       RemovedInSphinx50Warning, stacklevel=2)\ndiff --git a/tox.ini b/tox.ini\nindex b6a67fd85..483f2df92 100644\n--- a/tox.ini\n+++ b/tox.ini\n@@ -28,7 +28,7 @@ setenv =\n     PYTHONWARNINGS = all,ignore::ImportWarning:importlib._bootstrap_external,ignore::DeprecationWarning:site,ignore::DeprecationWarning:distutils,ignore::DeprecationWarning:pip._vendor.packaging.version\n     PYTEST_ADDOPTS = {env:PYTEST_ADDOPTS:} --color yes\n commands=\n-    python -X dev -m pytest --durations 25 {posargs}\n+    python -X dev -m pytest -rA --durations 25 {posargs}\n \n [testenv:flake8]\n basepython = python3\n</output>",
+      "timestamp": 1765479607.951436
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The task boundaries prohibit modifying configuration files like `setup.py` and `tox.ini`, but they show up in the diff (likely from the initial testbed state or accidental edits). I need to revert those files back to the repository version so only the intended source-code fix in `sphinx/domains/python.py` remains.\n\n```bash\ncd /testbed && git restore setup.py tox.ini\n```",
+      "timestamp": 1765479611.5199335,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgBUl7N6mEKOFH1pbbHsEM1sD4h3",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The task boundaries prohibit modifying configuration files like `setup.py` and `tox.ini`, but they show up in the diff (likely from the initial testbed state or accidental edits). I need to revert those files back to the repository version so only the intended source-code fix in `sphinx/domains/python.py` remains.\n\n```bash\ncd /testbed && git restore setup.py tox.ini\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479608,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 19503,
+            "completion_tokens": 159,
+            "total_tokens": 19662,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 65,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 8832
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.021129850000000002
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\n</output>",
+      "timestamp": 1765479611.7447164
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I\u2019ll re-check the diff to confirm only `sphinx/domains/python.py` has changes, matching the requirement to avoid touching tests/config files.\n\n```bash\ncd /testbed && git diff\n```",
+      "timestamp": 1765479613.2036204,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgBX3jadp2KTKVxQfYiSHjkbF72a",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: Now I\u2019ll re-check the diff to confirm only `sphinx/domains/python.py` has changes, matching the requirement to avoid touching tests/config files.\n\n```bash\ncd /testbed && git diff\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479611,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 19613,
+            "completion_tokens": 50,
+            "total_tokens": 19663,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 0
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.03502275
+      }
+    },
+    {
+      "role": "user",
+      "content": "<returncode>0</returncode>\n<output>\ndiff --git a/sphinx/domains/python.py b/sphinx/domains/python.py\nindex 9875a9f4b..6e3f3e4e3 100644\n--- a/sphinx/domains/python.py\n+++ b/sphinx/domains/python.py\n@@ -109,25 +109,61 @@ def type_to_xref(text: str, env: BuildEnvironment = None) -> addnodes.pending_xr\n \n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+\n+    def is_literal_annotation(node: ast.AST) -> bool:\n+        \"\"\"Check the given node is a Literal type annotation.\n+\n+        This intentionally matches common spellings like ``Literal[...]``,\n+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n+        \"\"\"\n+        if isinstance(node, ast.Name):\n+            return node.id == 'Literal'\n+        elif isinstance(node, ast.Attribute):\n+            return node.attr == 'Literal'\n+        else:\n+            return False\n+\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n-            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n+            text = \"%s.%s\" % (value, node.attr)\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', text)]\n+            else:\n+                return [nodes.Text(text)]\n         elif isinstance(node, ast.BinOp):\n-            result: List[Node] = unparse(node.left)\n-            result.extend(unparse(node.op))\n-            result.extend(unparse(node.right))\n+            result: List[Node] = unparse(node.left, in_literal)\n+            result.extend(unparse(node.op, in_literal))\n+            result.extend(unparse(node.right, in_literal))\n             return result\n         elif isinstance(node, ast.BitOr):\n             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n         elif isinstance(node, ast.Constant):  # type: ignore\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n+            elif in_literal:\n+                # Prevent generating cross-references for Literal values. These\n+                # are values (not types), so treating them as ``py:class`` would\n+                # trigger nitpicky warnings like: target not found: True\n+                value = node.value\n+                if isinstance(value, (str, bytes)):\n+                    return [addnodes.desc_sig_literal_string('', repr(value))]\n+                elif value is None:\n+                    return [addnodes.desc_sig_keyword('', 'None')]\n+                elif value is True:\n+                    return [addnodes.desc_sig_keyword('', 'True')]\n+                elif value is False:\n+                    return [addnodes.desc_sig_keyword('', 'False')]\n+                elif isinstance(value, (int, float, complex)):\n+                    return [addnodes.desc_sig_literal_number('', repr(value))]\n+                else:\n+                    return [addnodes.desc_sig_name('', repr(value))]\n             else:\n-                return [nodes.Text(node.value)]\n+                return [nodes.Text(str(node.value))]\n         elif isinstance(node, ast.Expr):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.Index):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.List):\n             result = [addnodes.desc_sig_punctuation('', '[')]\n             if node.elts:\n@@ -135,26 +171,30 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 # last element of result if the for-loop was run at least\n                 # once\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Module):\n-            return sum((unparse(e) for e in node.body), [])\n+            return sum((unparse(e, in_literal) for e in node.body), [])\n         elif isinstance(node, ast.Name):\n-            return [nodes.Text(node.id)]\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', node.id)]\n+            else:\n+                return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n-            result = unparse(node.value)\n+            is_literal = is_literal_annotation(node.value)\n+            result = unparse(node.value, in_literal=False)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n             if node.elts:\n                 result = []\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             else:\n@@ -167,10 +207,14 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 if isinstance(node, ast.Ellipsis):\n                     return [addnodes.desc_sig_punctuation('', \"...\")]\n                 elif isinstance(node, ast.NameConstant):\n-                    return [nodes.Text(node.value)]\n+                    if in_literal:\n+                        return [addnodes.desc_sig_keyword('', str(node.value))]\n+                    else:\n+                        return [nodes.Text(str(node.value))]\n \n             raise SyntaxError  # unsupported syntax\n \n+\n     if env is None:\n         warnings.warn(\"The env parameter for _parse_annotation becomes required now.\",\n                       RemovedInSphinx50Warning, stacklevel=2)\n</output>",
+      "timestamp": 1765479613.475983
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The diff is now clean and limited to the relevant source file. Next I\u2019ll stage all changes and output the cached diff for submission as required.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+      "timestamp": 1765479615.549499,
+      "extra": {
+        "response": {
+          "id": "chatcmpl-ClgBZr1W1szSlsdDl10xMHU8VGvNF",
+          "choices": [
+            {
+              "finish_reason": "stop",
+              "index": 0,
+              "logprobs": null,
+              "message": {
+                "content": "THOUGHT: The diff is now clean and limited to the relevant source file. Next I\u2019ll stage all changes and output the cached diff for submission as required.\n\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached\n```",
+                "role": "assistant",
+                "function_call": null,
+                "tool_calls": null,
+                "refusal": null,
+                "audio": null,
+                "annotations": []
+              }
+            }
+          ],
+          "created": 1765479613,
+          "model": "gpt-5.2-2025-12-11",
+          "object": "chat.completion",
+          "system_fingerprint": null,
+          "usage": {
+            "prompt_tokens": 21003,
+            "completion_tokens": 64,
+            "total_tokens": 21067,
+            "completion_tokens_details": {
+              "accepted_prediction_tokens": 0,
+              "audio_tokens": 0,
+              "reasoning_tokens": 0,
+              "rejected_prediction_tokens": 0
+            },
+            "prompt_tokens_details": {
+              "audio_tokens": 0,
+              "cached_tokens": 17408
+            }
+          },
+          "service_tier": "default"
+        },
+        "cost": 0.010233649999999999
+      }
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/sphinx/domains/python.py b/sphinx/domains/python.py\nindex 9875a9f4b..6e3f3e4e3 100644\n--- a/sphinx/domains/python.py\n+++ b/sphinx/domains/python.py\n@@ -109,25 +109,61 @@ def type_to_xref(text: str, env: BuildEnvironment = None) -> addnodes.pending_xr\n \n def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Node]:\n     \"\"\"Parse type annotation.\"\"\"\n-    def unparse(node: ast.AST) -> List[Node]:\n+\n+    def is_literal_annotation(node: ast.AST) -> bool:\n+        \"\"\"Check the given node is a Literal type annotation.\n+\n+        This intentionally matches common spellings like ``Literal[...]``,\n+        ``typing.Literal[...]`` and ``typing_extensions.Literal[...]``.\n+        \"\"\"\n+        if isinstance(node, ast.Name):\n+            return node.id == 'Literal'\n+        elif isinstance(node, ast.Attribute):\n+            return node.attr == 'Literal'\n+        else:\n+            return False\n+\n+    def unparse(node: ast.AST, in_literal: bool = False) -> List[Node]:\n         if isinstance(node, ast.Attribute):\n-            return [nodes.Text(\"%s.%s\" % (unparse(node.value)[0], node.attr))]\n+            value = ''.join(n.astext() for n in unparse(node.value, in_literal))\n+            text = \"%s.%s\" % (value, node.attr)\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', text)]\n+            else:\n+                return [nodes.Text(text)]\n         elif isinstance(node, ast.BinOp):\n-            result: List[Node] = unparse(node.left)\n-            result.extend(unparse(node.op))\n-            result.extend(unparse(node.right))\n+            result: List[Node] = unparse(node.left, in_literal)\n+            result.extend(unparse(node.op, in_literal))\n+            result.extend(unparse(node.right, in_literal))\n             return result\n         elif isinstance(node, ast.BitOr):\n             return [nodes.Text(' '), addnodes.desc_sig_punctuation('', '|'), nodes.Text(' ')]\n         elif isinstance(node, ast.Constant):  # type: ignore\n             if node.value is Ellipsis:\n                 return [addnodes.desc_sig_punctuation('', \"...\")]\n+            elif in_literal:\n+                # Prevent generating cross-references for Literal values. These\n+                # are values (not types), so treating them as ``py:class`` would\n+                # trigger nitpicky warnings like: target not found: True\n+                value = node.value\n+                if isinstance(value, (str, bytes)):\n+                    return [addnodes.desc_sig_literal_string('', repr(value))]\n+                elif value is None:\n+                    return [addnodes.desc_sig_keyword('', 'None')]\n+                elif value is True:\n+                    return [addnodes.desc_sig_keyword('', 'True')]\n+                elif value is False:\n+                    return [addnodes.desc_sig_keyword('', 'False')]\n+                elif isinstance(value, (int, float, complex)):\n+                    return [addnodes.desc_sig_literal_number('', repr(value))]\n+                else:\n+                    return [addnodes.desc_sig_name('', repr(value))]\n             else:\n-                return [nodes.Text(node.value)]\n+                return [nodes.Text(str(node.value))]\n         elif isinstance(node, ast.Expr):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.Index):\n-            return unparse(node.value)\n+            return unparse(node.value, in_literal)\n         elif isinstance(node, ast.List):\n             result = [addnodes.desc_sig_punctuation('', '[')]\n             if node.elts:\n@@ -135,26 +171,30 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 # last element of result if the for-loop was run at least\n                 # once\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Module):\n-            return sum((unparse(e) for e in node.body), [])\n+            return sum((unparse(e, in_literal) for e in node.body), [])\n         elif isinstance(node, ast.Name):\n-            return [nodes.Text(node.id)]\n+            if in_literal:\n+                return [addnodes.desc_sig_name('', node.id)]\n+            else:\n+                return [nodes.Text(node.id)]\n         elif isinstance(node, ast.Subscript):\n-            result = unparse(node.value)\n+            is_literal = is_literal_annotation(node.value)\n+            result = unparse(node.value, in_literal=False)\n             result.append(addnodes.desc_sig_punctuation('', '['))\n-            result.extend(unparse(node.slice))\n+            result.extend(unparse(node.slice, in_literal=is_literal))\n             result.append(addnodes.desc_sig_punctuation('', ']'))\n             return result\n         elif isinstance(node, ast.Tuple):\n             if node.elts:\n                 result = []\n                 for elem in node.elts:\n-                    result.extend(unparse(elem))\n+                    result.extend(unparse(elem, in_literal))\n                     result.append(addnodes.desc_sig_punctuation('', ', '))\n                 result.pop()\n             else:\n@@ -167,10 +207,14 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod\n                 if isinstance(node, ast.Ellipsis):\n                     return [addnodes.desc_sig_punctuation('', \"...\")]\n                 elif isinstance(node, ast.NameConstant):\n-                    return [nodes.Text(node.value)]\n+                    if in_literal:\n+                        return [addnodes.desc_sig_keyword('', str(node.value))]\n+                    else:\n+                        return [nodes.Text(str(node.value))]\n \n             raise SyntaxError  # unsupported syntax\n \n+\n     if env is None:\n         warnings.warn(\"The env parameter for _parse_annotation becomes required now.\",\n                       RemovedInSphinx50Warning, stacklevel=2)\n",
+      "timestamp": 1765479622.8923595
+    }
+  ],
+  "trajectory_format": "mini-swe-agent-1",
+  "instance_id": "sphinx-doc__sphinx-9602"
+}

@@ -1,0 +1,905 @@
+THOUGHT: I need to locate where QuerySet.count() is implemented in this codebase (likely Django ORM). First I’ll inspect the repository layout to confirm it’s a Django checkout and find the relevant source files.
+
+```bash
+cd /testbed && ls -ლა
+```
+
+THOUGHT: My previous `ls` command used an invalid flag due to a typo/encoding issue. I’ll rerun the directory listing with the correct `-la` options to inspect the repository layout.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: This is the Django source tree. The behavior of `QuerySet.count()` is likely implemented in `django/db/models/query.py` and may delegate to SQL compilation in `django/db/models/sql/query.py`. I’ll search for the `count()` implementation to see where annotations are currently preserved and where we can strip unused ones for count queries.
+
+```bash
+cd /testbed && rg -n "def count\\(" django/db/models -S
+```
+
+THOUGHT: `ripgrep` isn’t available in this environment, so I’ll use `grep -R` to locate the `count()` implementation under `django/db/models` and identify where annotations are included for count queries.
+
+```bash
+cd /testbed && grep -RIn --line-number "def count(" django/db/models
+```
+
+THOUGHT: Now I need to read the `QuerySet.count()` implementation and any helper methods it calls (likely `_chain()`, `query.get_count()`, etc.) to see how annotations are handled. I’ll print the relevant section of `django/db/models/query.py` around that line.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '560,720p'
+```
+
+THOUGHT: `QuerySet.count()` delegates to `self.query.get_count()`, so the best place to strip unused annotations is likely inside `django/db/models/sql/query.py` in `Query.get_count()`. I’ll locate and inspect that method next.
+
+```bash
+cd /testbed && grep -RIn --line-number "def get_count" django/db/models/sql
+```
+
+THOUGHT: I need to examine `Query.get_count()` to see how it compiles the count query and whether it preserves annotations. I'll view the surrounding code in `django/db/models/sql/query.py` to identify where to adjust behavior.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '480,620p'
+```
+
+THOUGHT: To strip unused annotations for `count()`, I need to understand how Django tracks annotation usage (in filters/where, ordering, and other annotations). I’ll inspect where `annotation_select_mask` and related annotation masking/clearing helpers are implemented and used within `django/db/models/sql/query.py`.
+
+```bash
+cd /testbed && grep -nR "annotation_select_mask\|set_annotation_mask\|clear_annotation" django/db/models/sql/query.py
+```
+
+THOUGHT: I should review `set_annotation_mask()` and any annotation masking logic to see if we can reuse it for count() to keep only annotations referenced by filters/order/other annotations. I’ll open the relevant section around `set_annotation_mask()` and nearby methods.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '2280,2525p'
+```
+
+THOUGHT: The key is to figure out how to detect when an annotation is referenced elsewhere (filters/where, ordering, or by other annotations). Django often represents references to annotation aliases via `Ref` expressions, and there may already be helper APIs like `get_refs()` on expressions or nodes. I’ll search the ORM codebase for `get_refs`/reference-gathering utilities to reuse rather than inventing a brittle traversal.
+
+```bash
+cd /testbed && grep -RIn --line-number "get_refs(" django/db/models | head -n 50
+```
+
+THOUGHT: I saw a reference to removing an annotation from the annotation mask around line ~1110 in `query.py`. I need to inspect that area to see existing annotation-removal helpers (maybe `remove_annotation()` or similar) that we can reuse/extend for pruning unused annotations in `get_count()`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1060,1145p'
+```
+
+THOUGHT: To correctly strip unused annotations for count(), I need to see if the ORM already has machinery to remove annotations (and potentially clean up related joins/group_by). I’ll search the SQL Query implementation for any existing methods like remove/clear annotations or logic that prunes joins based on reference counts.
+
+```bash
+cd /testbed && grep -RIn --line-number "remove_annot\|clear_annot\|del self\\.annotations\|annotations\\.pop\|unref_alias" django/db/models/sql/query.py | head -n 80
+```
+
+THOUGHT: To strip only *unused* annotations safely, I need to know how annotation aliases are represented when referenced in filters/expressions (likely via `Ref` objects). I’ll locate the `Ref` expression class and then inspect how references are resolved so I can later traverse the query tree and detect which annotation aliases are actually used.
+
+```bash
+cd /testbed && grep -RIn --line-number "class Ref" django/db/models | head -n 40
+```
+
+THOUGHT: I need to inspect `Ref` to see what fields it exposes (like `.refs`) and whether expressions provide a way to gather referenced aliases. Understanding this will let me implement pruning of annotations not referenced by where/order/other annotations.
+
+```bash
+cd /testbed && nl -ba django/db/models/expressions.py | sed -n '1120,1205p'
+```
+
+THOUGHT: To prune unused annotations safely, I need to understand how annotation aliases are referenced elsewhere in the query (filters/other annotations/order_by). Django likely resolves references via `Query.resolve_ref()`, potentially producing `Ref` objects. I’ll locate and inspect `resolve_ref()` in the SQL Query class to see what kinds of expression nodes to look for when collecting used annotation names.
+
+```bash
+cd /testbed && grep -nR --line-number "def resolve_ref" django/db/models/sql/query.py
+```
+
+THOUGHT: I’ll read `resolve_ref()` to see how annotation names are looked up and represented, and whether it exposes an existing way to determine dependencies. This will inform a robust implementation for stripping unused annotations before building the count aggregation.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1885,1985p'
+```
+
+We must use one command next. We'll need inspect alias_refcount mechanism to know if removing annotation expression from annotations dict is enough to remove join. Let's search in query.py for alias_refcount. We'll do grep.
+THOUGHT: To ensure unused annotations are truly stripped from the generated COUNT() SQL (including joins/grouping introduced by those annotations), I need to understand how the SQL Query tracks which table aliases are referenced. I’ll inspect where `alias_refcount` is defined and used in `django/db/models/sql/query.py` so I can later safely drop annotations and unreference any joins they introduced.
+
+```bash
+cd /testbed && grep -nR --line-number "alias_refcount" django/db/models/sql/query.py
+```
+
+THOUGHT: I need to see how alias reference counting works (especially `ref_alias()` / `unref_alias()`), because stripping annotations should ideally also drop joins only used by those annotations. By reading the alias refcount methods, I can later unreference any aliases used solely by removed annotations.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '740,940p'
+```
+
+THOUGHT: To implement stripping of unused annotations for `count()`, I need to know how the SQL `Query` stores filter conditions (WHERE vs HAVING) and ordering, since “used” annotations include those referenced by filters and ordering. I’ll quickly search the `Query` class for any `having` attribute and ordering storage to understand where to look for annotation references.
+
+```bash
+cd /testbed && grep -nR --line-number "self\.having\|having\s*=\|order_by" django/db/models/sql/query.py | head -n 80
+```
+
+THOUGHT: The count() path calls `Query.get_count()` which adds a `Count("*")` annotation and delegates to `get_aggregation()`. To safely strip unused annotations, I need to inspect `Query.get_aggregation()` to see how it handles existing annotations, grouping, subqueries, and annotation masks. That will tell me where/when it’s safe to drop annotations before building the COUNT query.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '360,560p'
+```
+
+THOUGHT: To strip unused annotations cleanly (including dropping their joins), I likely need to recompute or reset `alias_refcount` after removing annotations. Django already has `reset_refcounts()`; I need to find where it’s used and whether there’s an established pattern for “snapshot refcounts, modify query, then restore” that I can reuse in `get_count()`.
+
+```bash
+cd /testbed && grep -RIn --line-number "reset_refcounts(" django/db/models/sql/query.py
+```
+
+Need use one command at a time. We'll inspect add_ordering implementation.
+Let's issue command to view section around add_ordering.
+THOUGHT: To identify how ordering references annotations (by alias name vs expression objects), I need to inspect `Query.add_ordering()` in `django/db/models/sql/query.py`. This will tell me what to scan when determining which annotations are “used” and therefore must be kept for `.count()`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '2120,2235p'
+```
+
+THOUGHT: I’m going to implement the optimization in `django/db/models/sql/query.py` by pruning annotations before building the COUNT aggregation. The plan is: (1) keep only annotations that are still needed for compilation (primarily those referenced by ordering when ordering can’t be cleared for slicing/distinct, plus any aliases referenced via `Ref`), (2) drop the rest from `Query.annotations` and its mask, and (3) recompute `alias_refcount` from the actual expressions remaining in the query (WHERE/GROUP BY/kept annotations), so joins introduced solely by removed annotations are also removed from the COUNT SQL.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+text = path.read_text(encoding="utf-8")
+
+old_get_count = """    def get_count(self, using):
+        \"""
+        Perform a COUNT() query using the current filter constraints.
+        \"""
+        obj = self.clone()
+        obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+        return obj.get_aggregation(using, ["__count"])["__count"]
+"""
+
+if old_get_count not in text:
+    raise SystemExit("Expected get_count() block not found; aborting patch.")
+
+insert_method = """    def _prune_annotations_for_count(self):
+        \"""
+        Remove annotations that are irrelevant for .count() queries.
+
+        The result of QuerySet.count() depends only on filtering constraints and,
+        when slicing/distinct(fields) are involved, ordering. Annotations that
+        aren't referenced by those parts of the query can be dropped to avoid
+        extra joins/grouping in the generated COUNT() SQL.
+        \"""
+        if not self.annotations:
+            return
+
+        def iter_ref_names(expr):
+            # Collect Ref('alias', ...) occurrences so aliases that must exist in
+            # the SELECT clause (or are otherwise referenced by alias) aren't
+            # stripped.
+            if isinstance(expr, Ref):
+                yield expr.refs
+            # WhereNode/Lookup containers expose either get_source_expressions()
+            # or children. Prefer get_source_expressions() when available.
+            get_sources = getattr(expr, "get_source_expressions", None)
+            if callable(get_sources):
+                for sub in get_sources() or ():
+                    yield from iter_ref_names(sub)
+            else:
+                for sub in getattr(expr, "children", ()) or ():
+                    yield from iter_ref_names(sub)
+
+        required = set()
+
+        # Ordering is preserved for sliced queries and queries with
+        # distinct_fields. In those cases, ordering by an annotation alias
+        # requires that annotation to remain present for compilation.
+        ordering_matters = self.is_sliced or bool(self.distinct_fields)
+        if ordering_matters:
+            for item in chain(self.order_by, self.extra_order_by):
+                if not isinstance(item, str):
+                    continue
+                if item == "?":
+                    continue
+                name = item[1:] if item.startswith("-") else item
+                if name in self.annotations:
+                    required.add(name)
+
+        # Preserve any annotations referenced via Ref() from other parts of the
+        # query (e.g. group_by aliases, select aliases, etc.).
+        for expr in chain(self.where.children, self.group_by if isinstance(self.group_by, tuple) else ()):
+            for ref in iter_ref_names(expr):
+                if ref in self.annotations:
+                    required.add(ref)
+
+        # If any required annotations reference other annotations via Ref(),
+        # retain those too.
+        queue = list(required)
+        while queue:
+            alias = queue.pop()
+            expr = self.annotations.get(alias)
+            if expr is None:
+                continue
+            for ref in iter_ref_names(expr):
+                if ref in self.annotations and ref not in required:
+                    required.add(ref)
+                    queue.append(ref)
+
+        # Drop annotations that aren't required and update the select mask.
+        for alias in [a for a in self.annotations if a not in required]:
+            del self.annotations[alias]
+        if self.annotation_select_mask is not None:
+            self.set_annotation_mask(self.annotation_select_mask.intersection(required))
+
+        # Recompute alias refcounts based on the expressions actually used by the
+        # remaining query parts. This removes joins introduced only by pruned
+        # annotations.
+        used_aliases = set()
+        initial_alias = self.get_initial_alias()
+        if initial_alias:
+            used_aliases.add(initial_alias)
+        for table in self.extra_tables:
+            used_aliases.add(table)
+
+        exprs = list(self.where.children)
+        if isinstance(self.group_by, tuple):
+            exprs.extend(self.group_by)
+        exprs.extend(self.annotations.values())
+
+        for col in self._gen_cols(exprs, include_external=True):
+            if isinstance(col, Col) and col.alias:
+                used_aliases.add(col.alias)
+
+        # Ensure all parent joins needed by used aliases are kept.
+        for alias in list(used_aliases):
+            while True:
+                join = self.alias_map.get(alias)
+                parent = getattr(join, "parent_alias", None)
+                if not parent:
+                    break
+                used_aliases.add(parent)
+                alias = parent
+
+        for alias in list(self.alias_refcount):
+            self.alias_refcount[alias] = 1 if alias in used_aliases else 0
+
+"""
+
+new_get_count = """    def get_count(self, using):
+        \"""
+        Perform a COUNT() query using the current filter constraints.
+        \"""
+        obj = self.clone()
+        obj._prune_annotations_for_count()
+        obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+        return obj.get_aggregation(using, ["__count"])["__count"]
+"""
+
+# Insert helper method immediately before get_count().
+needle = "\n    def get_count(self, using):\n"
+pos = text.find(needle)
+if pos == -1:
+    raise SystemExit("Couldn't find insertion point for get_count().")
+
+text2 = text[:pos] + "\n" + insert_method + "\n" + text[pos:]
+text2 = text2.replace(old_get_count, new_get_count)
+
+path.write_text(text2, encoding="utf-8")
+print("Patched:", path)
+PY
+```
+
+THOUGHT: My pruning logic may still leave `group_by` set (e.g., from an aggregate annotation), which could cause `.count()` to generate an unnecessary subquery even after annotations are removed. I need to inspect how `QuerySet.annotate()`/`Query.add_annotation()` affects `Query.group_by` so I can clear or adjust it safely when stripping unused annotations for count queries.
+
+```bash
+cd /testbed && grep -RIn --line-number "def annotate" django/db/models/query.py django/db/models/sql/query.py | head -n 80
+```
+
+THOUGHT: I need to understand when `group_by` is set due to annotations, because for `.count()` we want to avoid preserving groupings introduced solely for those annotations. I’ll inspect `QuerySet.annotate()` and related query methods to see how group_by is configured when annotations are added.
+
+```bash
+cd /testbed && nl -ba django/db/models/query.py | sed -n '1560,1705p'
+```
+
+THOUGHT: After pruning annotations, `Query.group_by` might still be `True` (set when an aggregate annotation was added). That could force unnecessary GROUP BY/subquery behavior during `.count()`. I need to inspect the condition in `Query.get_aggregation()` that decides whether to use a subquery, to see if clearing `group_by` when there are no remaining annotations is necessary/safe.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '438,520p'
+```
+
+THOUGHT: Even after pruning annotations, `Query.group_by` might remain `True` (set by annotate with aggregates). I need to confirm whether `group_by=True` can still force GROUP BY clauses in the COUNT SQL when the select list is cleared. I’ll inspect the SQL compiler’s GROUP BY construction logic to see how it treats `group_by is True` vs a tuple, and whether we must explicitly reset `group_by` during pruning.
+
+```bash
+cd /testbed && grep -RIn --line-number "group_by is True|self\.group_by" django/db/models/sql/compiler.py | head -n 120
+```
+
+THOUGHT: To know whether `group_by=True` can affect the generated COUNT SQL after annotations are pruned, I need to inspect the SQL compiler’s logic for constructing GROUP BY clauses. I’ll locate the relevant method (usually `get_group_by()` or similar) in `django/db/models/sql/compiler.py`.
+
+```bash
+cd /testbed && grep -n "def get_group_by" -n django/db/models/sql/compiler.py
+```
+
+THOUGHT: I’ll read `SQLCompiler.get_group_by()` to see how it handles `query.group_by` being `True` vs a tuple, and whether group_by can be cleared safely when stripping annotations for count queries.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/compiler.py | sed -n '70,150p'
+```
+
+THOUGHT: I added a new helper method inside `django/db/models/sql/query.py` that uses `chain` and several ORM expression classes. Before going further, I need to confirm that this module already imports everything referenced (e.g., `chain` from itertools, `Ref`, `Col`, etc.) so the code compiles without adding new imports or causing NameErrors.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1,80p'
+```
+
+THOUGHT: I modified alias reference counting by setting `alias_refcount[alias]` to 0/1 after pruning annotations. To ensure that actually removes joins from the generated SQL, I need to confirm where `alias_refcount` is consulted when building the FROM clause in the SQL compiler (likely skipping aliases with refcount 0). I’ll inspect the relevant part of `django/db/models/sql/query.py` around where alias_refcount is checked.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '2515,2565p'
+```
+
+THOUGHT: I need to confirm that setting an alias’ refcount to 0 actually removes it from the generated SQL. The SQL compiler should consult `query.alias_refcount` when building the FROM/JOIN clauses. I’ll search the SQL compiler for `alias_refcount` usage to verify this pruning mechanism works as intended.
+
+```bash
+cd /testbed && grep -RIn --line-number "alias_refcount" django/db/models/sql/compiler.py
+```
+
+THOUGHT: My current pruning approach detects annotation dependencies mainly via `Ref()` nodes, but filters like `.filter(my_alias__gt=...)` resolve the alias directly to the underlying annotation expression (not a `Ref`), so I might miss “used in filters” annotations. Django already imports `refs_expression` in `sql/query.py`, which likely exists to detect whether a query clause references a given expression/alias. I’ll inspect its implementation to reuse it for robust annotation usage detection.
+
+```bash
+cd /testbed && nl -ba django/db/models/query_utils.py | sed -n '360,460p'
+```
+
+THOUGHT: I need to use Django’s existing `refs_expression()` helper (imported by `sql/query.py`) to detect whether filters/other expressions reference a particular annotation alias. I’ll locate its definition in `django/db/models/query_utils.py` so I can adapt my pruning logic accordingly.
+
+```bash
+cd /testbed && grep -nR --line-number "def refs_expression" django/db/models/query_utils.py
+```
+
+THOUGHT: To reliably determine whether a filter/lookup references an annotation alias (including transform lookups like `alias__gt`), I need to inspect `refs_expression()` which likely extracts the referenced annotation name from lookup parts. This will let me mark annotations as “required” when used in WHERE/HAVING filters, not just via `Ref()` nodes.
+
+```bash
+cd /testbed && nl -ba django/db/models/query_utils.py | sed -n '320,370p'
+```
+
+THOUGHT: I need a robust way to detect when an annotation alias is referenced by filters (WHERE/HAVING) so that pruning doesn’t remove annotations that are actually needed. Django already imports `refs_expression` into `sql/query.py`, so I’ll search for how it’s used in the ORM to infer the intended pattern for “does this clause reference an annotation alias?”.
+
+```bash
+cd /testbed && grep -RIn --line-number "refs_expression\\(" django/db/models/sql/query.py django/db/models | head -n 80
+```
+
+THOUGHT: My last grep pattern accidentally invoked regex grouping and failed. I’ll rerun the search using fixed-string matching to find all call sites of `refs_expression(` so I can mirror Django’s existing approach for detecting annotation usage in filters.
+
+```bash
+cd /testbed && grep -RInF "refs_expression(" django/db/models | head -n 80
+```
+
+THOUGHT: There’s already a usage of `refs_expression()` inside the SQL `Query` class around line ~1306. I need to inspect that code path (likely in `build_filter()` / lookup resolution) to understand how annotation aliases are detected in filters so I can apply the same logic when pruning annotations for `.count()`.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '1265,1345p'
+```
+
+THOUGHT: Pruning annotations may leave `query.group_by = True`, which can affect how WHERE conditions are split into HAVING during compilation (since `must_group_by` becomes True). To decide whether pruning should also reset `group_by` when it’s only present due to removed annotations, I’ll inspect `WhereNode.split_having_qualify()` to see how `must_group_by` changes behavior.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/where.py | sed -n '1,140p'
+```
+
+THOUGHT: My pruning needs to correctly detect annotation usage inside the cloned query’s WHERE/ORDER BY trees. That depends on whether `Query.clone()` deep-copies annotation expressions (breaking object-identity checks) or keeps the same objects. I’ll inspect `Query.clone()` in `django/db/models/sql/query.py` to understand cloning semantics before updating the pruning logic.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '260,360p'
+```
+
+THOUGHT: To correctly keep annotations that are referenced by filters (so we don’t break aggregate/HAVING semantics), I need to see how filter `Lookup` nodes store their left-hand side. If the `Lookup` keeps a direct reference to the annotation expression object, I can detect “used in filters” by traversing `where` and matching against `self.annotations[alias]`. I’ll inspect the `Lookup` class implementation in `django/db/models/lookups.py`, especially cloning/source expressions behavior.
+
+```bash
+cd /testbed && grep -nR --line-number "class Lookup" django/db/models/lookups.py | head -n 40
+```
+
+THOUGHT: I’ll read the `Lookup` class’ `get_source_expressions()` to understand how to traverse WHERE conditions and discover which expressions (including annotations) are referenced. This informs improving `_prune_annotations_for_count()` beyond just `Ref()` scanning.
+
+```bash
+cd /testbed && nl -ba django/db/models/lookups.py | sed -n '1,120p'
+```
+
+THOUGHT: I need to revise the newly added `_prune_annotations_for_count()` to preserve correct `.count()` semantics for queries where aggregate annotations set `group_by=True` (since removing those annotations can otherwise remove grouping/deduplication). First I’ll locate and display my inserted method in `django/db/models/sql/query.py` so I can patch it accurately.
+
+```bash
+cd /testbed && grep -nR --line-number "_prune_annotations_for_count" -n django/db/models/sql/query.py
+```
+
+THOUGHT: I need to inspect the exact implementation of `_prune_annotations_for_count()` that I inserted, because I’ll likely need to adjust it to (a) avoid altering semantics for queries with `group_by=True` introduced by aggregate annotations, and (b) better detect annotations referenced by filters. I’ll print the method and surrounding lines for review before making any edits.
+
+```bash
+cd /testbed && nl -ba django/db/models/sql/query.py | sed -n '520,700p'
+```
+
+THOUGHT: The current `_prune_annotations_for_count()` is too narrow (it misses annotations referenced by filters because those references don’t use `Ref()`), and its alias refcount “rebuild” can accidentally drop joins required by ordering. I’ll replace the method with a safer implementation that (1) detects annotation usage by walking expression trees and matching on annotation expression identity (plus `Ref()`), (2) preserves grouping semantics by converting `group_by=True` to an explicit PK tuple when aggregates are pruned, and (3) removes joins introduced only by pruned annotations by decrementing alias refcounts along the join parent chain, rather than recomputing refcounts from scratch.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+text = path.read_text(encoding="utf-8")
+
+start = text.find("    def _prune_annotations_for_count(self):")
+end = text.find("\n\n\n\n    def get_count(self, using):")
+if start == -1 or end == -1 or end <= start:
+    raise SystemExit("Couldn't locate the _prune_annotations_for_count() block for replacement.")
+
+new_method = """    def _prune_annotations_for_count(self):
+        \"""
+        Remove annotations that are irrelevant for .count() queries.
+
+        QuerySet.count() only needs annotations that are referenced by filters,
+        ordering that must be preserved (e.g. slicing/distinct(fields)), or other
+        annotations. Stripping unused annotations avoids unnecessary joins and
+        grouping in COUNT() queries.
+        \"""
+        if not self.annotations:
+            return
+
+        annotations_by_id = {id(expr): alias for alias, expr in self.annotations.items()}
+
+        def walk(expr):
+            stack = [expr]
+            seen = set()
+            while stack:
+                node = stack.pop()
+                if node is None:
+                    continue
+                ident = id(node)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                yield node
+                get_sources = getattr(node, "get_source_expressions", None)
+                if callable(get_sources):
+                    stack.extend(get_sources() or ())
+                else:
+                    stack.extend(getattr(node, "children", ()) or ())
+
+        required = set()
+
+        # Ordering can matter for count() when slicing or distinct(fields) are
+        # involved since ordering can't always be cleared.
+        ordering_matters = self.is_sliced or bool(self.distinct_fields)
+        if ordering_matters:
+            for item in chain(self.order_by, self.extra_order_by):
+                if isinstance(item, str):
+                    if item == "?":
+                        continue
+                    name = item[1:] if item.startswith("-") else item
+                    if name in self.annotations:
+                        required.add(name)
+
+        def mark_required_from_expr(expr):
+            newly_added = set()
+            for node in walk(expr):
+                alias = annotations_by_id.get(id(node))
+                if alias and alias not in required:
+                    required.add(alias)
+                    newly_added.add(alias)
+                if isinstance(node, Ref) and node.refs in self.annotations and node.refs not in required:
+                    required.add(node.refs)
+                    newly_added.add(node.refs)
+            return newly_added
+
+        queue = []
+
+        # Filters (WHERE/HAVING) may reference annotations directly because
+        # resolve_ref() returns the annotation expression itself.
+        queue.extend(mark_required_from_expr(self.where))
+
+        # GROUP BY may reference annotation aliases.
+        if isinstance(self.group_by, tuple):
+            for expr in self.group_by:
+                queue.extend(mark_required_from_expr(expr))
+
+        # Order-by expressions (non-string) may reference annotations.
+        if ordering_matters:
+            for item in chain(self.order_by, self.extra_order_by):
+                if not isinstance(item, str):
+                    queue.extend(mark_required_from_expr(item))
+
+        # Include ordering-by-alias references discovered above.
+        queue.extend(required)
+
+        # Expand dependencies between annotations.
+        processed = set()
+        while queue:
+            alias = queue.pop()
+            if alias in processed:
+                continue
+            processed.add(alias)
+            expr = self.annotations.get(alias)
+            if expr is None:
+                continue
+            queue.extend(mark_required_from_expr(expr))
+
+        # Remove annotations that aren't required and decrement alias refcounts
+        # for joins introduced only by those annotations.
+        initial_alias = self.get_initial_alias()
+        for alias in [a for a in list(self.annotations) if a not in required]:
+            expr = self.annotations[alias]
+            # Decrement references for all joins involved in this expression.
+            join_aliases = set()
+            for col in self._gen_cols([expr], include_external=True):
+                if isinstance(col, Col) and col.alias:
+                    join_aliases.add(col.alias)
+            # Include parent aliases in the join chain.
+            for used in list(join_aliases):
+                parent = getattr(self.alias_map.get(used), "parent_alias", None)
+                while parent:
+                    join_aliases.add(parent)
+                    parent = getattr(self.alias_map.get(parent), "parent_alias", None)
+            for join_alias in join_aliases:
+                if join_alias and join_alias != initial_alias and join_alias in self.alias_refcount:
+                    self.unref_alias(join_alias)
+            del self.annotations[alias]
+
+        if self.annotation_select_mask is not None:
+            self.set_annotation_mask(self.annotation_select_mask.intersection(required))
+
+        # If aggregate annotations were responsible for enabling grouping
+        # (group_by=True) and they were pruned away, preserve the grouping
+        # semantics for count() by grouping by the primary key.
+        if self.group_by is True and not any(
+            getattr(expr, "contains_aggregate", False) for expr in self.annotations.values()
+        ):
+            self.group_by = (self.model._meta.pk.get_col(initial_alias),)
+"""
+
+text2 = text[:start] + new_method + text[end:]
+path.write_text(text2, encoding="utf-8")
+print("Replaced _prune_annotations_for_count() in", path)
+PY
+```
+
+THOUGHT: I need to verify the change actually removes unused annotations from the SQL generated by `.count()` (i.e., no JOIN/GROUP BY from `Count('chapters')` when it’s not used in filtering/ordering). I’ll run a small standalone Django setup using an in-memory SQLite DB, create `Book`/`Chapter` tables, execute both `Book.objects.annotate(Count('chapters')).count()` and `Book.objects.count()`, and print the captured SQL to confirm they’re equivalent and that the count query no longer includes the annotation join.
+
+```bash
+cd /testbed && python - <<'PY'
+import django
+from django.conf import settings
+
+settings.configure(
+    DEBUG=True,
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=["django.contrib.contenttypes"],
+    MIDDLEWARE=[],
+)
+django.setup()
+
+from django.db import connection, models
+from django.db.models import Count
+
+class Book(models.Model):
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+class Chapter(models.Model):
+    book = models.ForeignKey(Book, related_name="chapters", on_delete=models.CASCADE)
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+with connection.schema_editor() as se:
+    se.create_model(Book)
+    se.create_model(Chapter)
+
+# Seed a bit.
+b1 = Book.objects.create(title="b1")
+Chapter.objects.create(book=b1, title="c1")
+Chapter.objects.create(book=b1, title="c2")
+Book.objects.create(title="b2")
+
+def run_and_show(label, fn):
+    connection.queries_log.clear()
+    result = fn()
+    sql = connection.queries[-1]["sql"] if connection.queries else "<no sql captured>"
+    print(label, "=>", result)
+    print(sql)
+    print("-" * 80)
+
+run_and_show("plain count", lambda: Book.objects.count())
+run_and_show("annotate+count", lambda: Book.objects.annotate(Count("chapters")).count())
+PY
+```
+
+THOUGHT: My quick reproduction failed because the dynamic models weren’t in a real installed app, so Django didn’t set up the reverse relation name `chapters`. I’ll rerun the SQL-capture script by creating an in-memory fake app module (`t`) with an `AppConfig`, adding it to `INSTALLED_APPS`, and then defining `Book`/`Chapter` models inside that installed app so `Count("chapters")` resolves. This will let me confirm the `.count()` SQL no longer includes the unused annotation join.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from django.conf import settings
+
+# Create a fake installed app "t" with an AppConfig.
+mod_t = types.ModuleType("t")
+mod_apps = types.ModuleType("t.apps")
+sys.modules["t"] = mod_t
+sys.modules["t.apps"] = mod_apps
+
+from django.apps import AppConfig
+class TConfig(AppConfig):
+    name = "t"
+    label = "t"
+    path = "/tmp"  # required for apps without filesystem location
+mod_apps.TConfig = TConfig
+
+settings.configure(
+    DEBUG=True,
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=["django.contrib.contenttypes", "t.apps.TConfig"],
+    MIDDLEWARE=[],
+)
+
+import django
+django.setup()
+
+from django.db import connection, models
+from django.db.models import Count
+
+class Book(models.Model):
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+class Chapter(models.Model):
+    book = models.ForeignKey(Book, related_name="chapters", on_delete=models.CASCADE)
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+with connection.schema_editor() as se:
+    se.create_model(Book)
+    se.create_model(Chapter)
+
+b1 = Book.objects.create(title="b1")
+Chapter.objects.create(book=b1, title="c1")
+Chapter.objects.create(book=b1, title="c2")
+Book.objects.create(title="b2")
+
+def run_and_show(label, fn):
+    connection.queries_log.clear()
+    result = fn()
+    sql = connection.queries[-1]["sql"] if connection.queries else "<no sql captured>"
+    print(label, "=>", result)
+    print(sql)
+    print("-" * 80)
+
+run_and_show("plain count", lambda: Book.objects.count())
+run_and_show("annotate+count", lambda: Book.objects.annotate(Count("chapters")).count())
+PY
+```
+
+THOUGHT: The current pruning logic still forces a subquery/grouping in the simple case because it always converts `group_by=True` into an explicit tuple, and it may fail to fully drop joins when an annotation references the same join multiple times (it only decrements refcounts by 1). I’ll patch `_prune_annotations_for_count()` to (1) decrement alias refcounts using a Counter of column references (including parent join chains), and (2) only enforce PK grouping when joins remain; otherwise clear `group_by` entirely so `annotate(...).count()` can compile to a plain `SELECT COUNT(*) FROM base_table`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/db/models/sql/query.py")
+text = path.read_text(encoding="utf-8")
+
+old_block = """            expr = self.annotations[alias]
+            # Decrement references for all joins involved in this expression.
+            join_aliases = set()
+            for col in self._gen_cols([expr], include_external=True):
+                if isinstance(col, Col) and col.alias:
+                    join_aliases.add(col.alias)
+            # Include parent aliases in the join chain.
+            for used in list(join_aliases):
+                parent = getattr(self.alias_map.get(used), "parent_alias", None)
+                while parent:
+                    join_aliases.add(parent)
+                    parent = getattr(self.alias_map.get(parent), "parent_alias", None)
+            for join_alias in join_aliases:
+                if join_alias and join_alias != initial_alias and join_alias in self.alias_refcount:
+                    self.unref_alias(join_alias)
+            del self.annotations[alias]
+
+        if self.annotation_select_mask is not None:
+            self.set_annotation_mask(self.annotation_select_mask.intersection(required))
+
+        # If aggregate annotations were responsible for enabling grouping
+        # (group_by=True) and they were pruned away, preserve the grouping
+        # semantics for count() by grouping by the primary key.
+        if self.group_by is True and not any(
+            getattr(expr, "contains_aggregate", False) for expr in self.annotations.values()
+        ):
+            self.group_by = (self.model._meta.pk.get_col(initial_alias),)
+"""
+
+new_block = """            expr = self.annotations[alias]
+            # Decrement references for all joins involved in this expression.
+            alias_amounts = Counter()
+            for col in self._gen_cols([expr], include_external=True):
+                if isinstance(col, Col) and col.alias:
+                    alias_amounts[col.alias] += 1
+            # Propagate reference counts through the join parent chain so that
+            # intermediate joins are unreferenced as well.
+            for used_alias, amount in list(alias_amounts.items()):
+                parent = getattr(self.alias_map.get(used_alias), "parent_alias", None)
+                while parent:
+                    alias_amounts[parent] += amount
+                    parent = getattr(self.alias_map.get(parent), "parent_alias", None)
+            for join_alias, amount in alias_amounts.items():
+                if (
+                    join_alias
+                    and join_alias != initial_alias
+                    and join_alias in self.alias_refcount
+                    and amount
+                ):
+                    self.unref_alias(join_alias, amount)
+            del self.annotations[alias]
+
+        if self.annotation_select_mask is not None:
+            self.set_annotation_mask(self.annotation_select_mask.intersection(required))
+
+        # If aggregate annotations were responsible for enabling grouping
+        # (group_by=True) and they were pruned away, preserve the grouping
+        # semantics for count(). If joins remain, count the grouped rows by
+        # grouping on the primary key. If no joins remain, grouping is
+        # unnecessary and can be removed.
+        if self.group_by is True and not any(
+            getattr(expr, "contains_aggregate", False) for expr in self.annotations.values()
+        ):
+            pk_col = self.model._meta.pk.get_col(initial_alias)
+            active_aliases = sum(self.alias_refcount[a] > 0 for a in self.alias_map)
+            if active_aliases == 1 and not self.extra_tables:
+                self.group_by = None
+            else:
+                self.group_by = (pk_col,)
+"""
+
+if old_block not in text:
+    raise SystemExit("Expected block not found; aborting patch.")
+path.write_text(text.replace(old_block, new_block), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: I’ve adjusted the pruning logic to clear `group_by` when joins are fully removed, and to decrement alias refcounts accurately. Now I’ll rerun the same minimal in-memory Django script to confirm that `Book.objects.annotate(Count("chapters")).count()` compiles to the same simple `SELECT COUNT(*) FROM "t_book"` query (i.e., without the join/subquery).
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from django.conf import settings
+
+mod_t = types.ModuleType("t")
+mod_apps = types.ModuleType("t.apps")
+sys.modules["t"] = mod_t
+sys.modules["t.apps"] = mod_apps
+
+from django.apps import AppConfig
+class TConfig(AppConfig):
+    name = "t"
+    label = "t"
+    path = "/tmp"
+mod_apps.TConfig = TConfig
+
+settings.configure(
+    DEBUG=True,
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=["django.contrib.contenttypes", "t.apps.TConfig"],
+    MIDDLEWARE=[],
+)
+
+import django
+django.setup()
+
+from django.db import connection, models
+from django.db.models import Count
+
+class Book(models.Model):
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+class Chapter(models.Model):
+    book = models.ForeignKey(Book, related_name="chapters", on_delete=models.CASCADE)
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+with connection.schema_editor() as se:
+    se.create_model(Book)
+    se.create_model(Chapter)
+
+b1 = Book.objects.create(title="b1")
+Chapter.objects.create(book=b1, title="c1")
+Chapter.objects.create(book=b1, title="c2")
+Book.objects.create(title="b2")
+
+def run_and_show(label, fn):
+    connection.queries_log.clear()
+    result = fn()
+    sql = connection.queries[-1]["sql"] if connection.queries else "<no sql captured>"
+    print(label, "=>", result)
+    print(sql)
+    print("-" * 80)
+
+run_and_show("plain count", lambda: Book.objects.count())
+run_and_show("annotate+count", lambda: Book.objects.annotate(Count("chapters")).count())
+PY
+```
+
+THOUGHT: I should validate that annotations are *not* stripped when they are actually used in filtering (e.g., `filter(num__gt=1)` on an annotated aggregate). I’ll run another small in-memory script that compares the SQL produced for `annotate(num=Count("chapters")).filter(num__gt=1).count()` and ensure it still contains the join/grouping needed to evaluate the filter correctly.
+
+```bash
+cd /testbed && python - <<'PY'
+import sys, types
+from django.conf import settings
+
+mod_t = types.ModuleType("t")
+mod_apps = types.ModuleType("t.apps")
+sys.modules["t"] = mod_t
+sys.modules["t.apps"] = mod_apps
+
+from django.apps import AppConfig
+class TConfig(AppConfig):
+    name = "t"
+    label = "t"
+    path = "/tmp"
+mod_apps.TConfig = TConfig
+
+settings.configure(
+    DEBUG=True,
+    SECRET_KEY="x",
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    INSTALLED_APPS=["django.contrib.contenttypes", "t.apps.TConfig"],
+    MIDDLEWARE=[],
+)
+
+import django
+django.setup()
+
+from django.db import connection, models
+from django.db.models import Count
+
+class Book(models.Model):
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+class Chapter(models.Model):
+    book = models.ForeignKey(Book, related_name="chapters", on_delete=models.CASCADE)
+    title = models.CharField(max_length=200, default="")
+    class Meta:
+        app_label = "t"
+
+with connection.schema_editor() as se:
+    se.create_model(Book)
+    se.create_model(Chapter)
+
+b1 = Book.objects.create(title="b1")
+Chapter.objects.create(book=b1, title="c1")
+Chapter.objects.create(book=b1, title="c2")
+b2 = Book.objects.create(title="b2")
+Chapter.objects.create(book=b2, title="c1")
+
+connection.queries_log.clear()
+qs = Book.objects.annotate(num=Count("chapters")).filter(num__gt=1)
+res = qs.count()
+print("result:", res)
+print(connection.queries[-1]["sql"])
+PY
+```
+
+THOUGHT: Before submitting, I want to ensure the edited Django source file has no syntax errors (and that imports like `Counter`/`chain` are in scope). Running `compileall` over the modified module is a quick sanity check without touching tests.
+
+```bash
+cd /testbed && python -m compileall -q django/db/models/sql/query.py
+```
+
+THOUGHT: I’ve implemented pruning of unused annotations for count queries in the ORM and validated via small scripts that (a) unused annotations are removed from COUNT SQL, and (b) annotations used in filters are preserved. Now I’ll stage all changes and show the diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
+
+THOUGHT: The prior submission command likely hung due to Git invoking an interactive pager for `git diff`. I’ll disable the pager globally for this environment and then rerun the standard submit sequence so the diff prints non-interactively and completes within the timeout.
+
+```bash
+cd /testbed && git config --global core.pager cat && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

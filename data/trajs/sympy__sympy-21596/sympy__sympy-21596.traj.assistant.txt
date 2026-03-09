@@ -1,0 +1,252 @@
+THOUGHT: I need to inspect the repository structure to locate the SymPy source files involved in `imageset`, `intersect`, and `is_subset(Reals)` behavior. First step is to list the files/directories in the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: Next I should reproduce the reported behavior in this checkout to confirm the bug and see where it manifests. I’ll run a small Python snippet using the SymPy in this repo to evaluate membership and intersection with Reals.
+
+```bash
+cd /testbed && python -c "from sympy import imageset, Lambda, S, I, Reals; S1 = imageset(Lambda('n', S.Symbol('n') + (S.Symbol('n')-1)*(S.Symbol('n')+1)*I), S.Integers); print('S1 =', S1); print('2 in S1 ->', 2 in S1); print('2 in S1.intersect(Reals) ->', 2 in S1.intersect(Reals)); print('S1.intersect(Reals) =', S1.intersect(Reals))"
+```
+
+THOUGHT: My reproduction snippet was wrong: `S.Symbol` doesn’t exist; I should import `Symbol` directly and build the Lambda expression with that symbol. I’ll rerun the minimal reproducer to confirm the reported incorrect `intersect(Reals)` membership and the intersection result.
+
+```bash
+cd /testbed && python -c "from sympy import imageset, Lambda, S, I, Reals, Symbol; n = Symbol('n', integer=True); S1 = imageset(Lambda(n, n + (n - 1)*(n + 1)*I), S.Integers); print('S1 =', S1); print('2 in S1 ->', 2 in S1); print('2 in S1.intersect(Reals) ->', 2 in S1.intersect(Reals)); print('S1.intersect(Reals) =', S1.intersect(Reals))"
+```
+
+THOUGHT: The incorrect result suggests a logical inversion in how `ImageSet` computes intersection with `Reals` (likely via `is_subset(Reals)` or by solving an “imaginary part equals 0” condition). I’ll search the SymPy source for the relevant `ImageSet` intersection or subset logic using ripgrep.
+
+```bash
+cd /testbed && rg -n "class ImageSet|ImageSet.*intersect|def intersect|is_subset\\(.*Reals|intersect\\(Reals" sympy | head -n 50
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate where `ImageSet` defines `intersect`/`_intersect` and where `is_subset(Reals)` might affect that logic.
+
+```bash
+cd /testbed && grep -RIn --line-number -E "class ImageSet|ImageSet|def _intersect|def intersect|is_subset\(" sympy/sets sympy | head -n 80
+```
+
+THOUGHT: The bug shows `S1.intersect(Reals)` returning a `Complement(Integers, FiniteSet((-1, 1)))`, which is clearly inverted (it should be `{ -1, 1 }`). The logic is likely in the `@dispatch(ImageSet, Set)` handler inside `sympy/sets/handlers/intersection.py`. I’ll inspect that file around the ImageSet intersection implementation to see where it’s computing real-valued constraints and potentially flipping a condition.
+
+```bash
+cd /testbed && nl -ba sympy/sets/handlers/intersection.py | sed -n '200,340p'
+```
+
+THOUGHT: The incorrect intersection result comes from inverted logic in the `ImageSet ∩ Reals` handler: it *subtracts* the solutions of `Im(f(n))=0` from the base set, yielding the complement (e.g., ℤ \ {-1,1}) rather than restricting to those solutions. Also, the denominator-exclusion code mistakenly factors `im` instead of the denominator itself. I will rewrite this branch to compute the base-set restriction as `solveset(im, n, domain=base_set)` and then subtract any denominator-zero solutions, using the correct domain (the ImageSet’s base set, not hardcoded `S.Integers`).
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: sympy/sets/handlers/intersection.py
+@@
+     if other == S.Reals:
+         from sympy.core.function import expand_complex
+-        from sympy.solvers.solvers import denoms, solve_linear
+-        from sympy.core.relational import Eq
++        from sympy.solvers.solvers import denoms
++        from sympy.solvers.solveset import solveset
+         f = self.lamda.expr
+         n = self.lamda.variables[0]
+ 
+         n_ = Dummy(n.name, real=True)
+         f_ = f.subs(n, n_)
+@@
+         re = re.subs(n_, n)
+         im = im.subs(n_, n)
+         ifree = im.free_symbols
+         lam = Lambda(n, re)
+-        if im.is_zero:
+-            # allow re-evaluation
+-            # of self in this case to make
+-            # the result canonical
+-            pass
+-        elif im.is_zero is False:
+-            return S.EmptySet
+-        elif ifree != {n}:
+-            return None
+-        else:
+-            # univarite imaginary part in same variable
+-            x, xis = zip(*[solve_linear(i, 0) for i in Mul.make_args(im) if n in i.free_symbols])
+-            if x and all(i == n for i in x):
+-                base_set -= FiniteSet(xis)
+-            else:
+-                base_set -= ConditionSet(n, Eq(im, 0), S.Integers)
++        if im.is_zero:
++            # allow re-evaluation of self in this case to make the result
++            # canonical; keep base_set as-is (aside from denominator exclusions)
++            real_base = base_set
++        elif im.is_zero is False:
++            return S.EmptySet
++        elif ifree != {n}:
++            return None
++        else:
++            # Restrict the base set to values for which f(n) is real, i.e.
++            # Im(f(n)) = 0.
++            real_base = solveset(im, n, domain=base_set)
++            if real_base is S.EmptySet:
++                return S.EmptySet
+         # exclude values that make denominators 0
+         for i in denoms(f):
+             if i.has(n):
+-                sol = list(zip(*[solve_linear(i, 0) for i in Mul.make_args(im) if n in i.free_symbols]))
+-                if sol != []:
+-                    x, xis = sol
+-                    if x and all(i == n for i in x):
+-                        base_set -= FiniteSet(xis)
+-                else:
+-                    base_set -= ConditionSet(n, Eq(i, 0), S.Integers)
+-        return imageset(lam, base_set)
++                bad = solveset(i, n, domain=base_set)
++                if bad is not S.EmptySet:
++                    real_base = real_base - bad
++        return imageset(lam, real_base)
+*** End Patch
+PATCH
+```
+
+THOUGHT: `apply_patch` isn’t available, so I’ll patch the source by doing an exact text replacement of the buggy `ImageSet ∩ Reals` handler block in `sympy/sets/handlers/intersection.py`. The fix must (1) restrict the base set to solutions of `Im(f(n))=0` rather than subtracting them (which produced the complement), and (2) exclude denominator-zero values by solving `denominator=0` (the current code mistakenly uses factors of `im` there too). I’ll use a Python one-liner to replace the exact old block with the corrected one and fail loudly if the expected text isn’t found.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("sympy/sets/handlers/intersection.py")
+s = path.read_text(encoding="utf-8")
+
+old = """    if other == S.Reals:
+        from sympy.core.function import expand_complex
+        from sympy.solvers.solvers import denoms, solve_linear
+        from sympy.core.relational import Eq
+        f = self.lamda.expr
+        n = self.lamda.variables[0]
+
+        n_ = Dummy(n.name, real=True)
+        f_ = f.subs(n, n_)
+
+        re, im = f_.as_real_imag()
+        im = expand_complex(im)
+
+        re = re.subs(n_, n)
+        im = im.subs(n_, n)
+        ifree = im.free_symbols
+        lam = Lambda(n, re)
+        if im.is_zero:
+            # allow re-evaluation
+            # of self in this case to make
+            # the result canonical
+            pass
+        elif im.is_zero is False:
+            return S.EmptySet
+        elif ifree != {n}:
+            return None
+        else:
+            # univarite imaginary part in same variable
+            x, xis = zip(*[solve_linear(i, 0) for i in Mul.make_args(im) if n in i.free_symbols])
+            if x and all(i == n for i in x):
+                base_set -= FiniteSet(xis)
+            else:
+                base_set -= ConditionSet(n, Eq(im, 0), S.Integers)
+        # exclude values that make denominators 0
+        for i in denoms(f):
+            if i.has(n):
+                sol = list(zip(*[solve_linear(i, 0) for i in Mul.make_args(im) if n in i.free_symbols]))
+                if sol != []:
+                    x, xis = sol
+                    if x and all(i == n for i in x):
+                        base_set -= FiniteSet(xis)
+                else:
+                    base_set -= ConditionSet(n, Eq(i, 0), S.Integers)
+        return imageset(lam, base_set)
+"""
+
+new = """    if other == S.Reals:
+        from sympy.core.function import expand_complex
+        from sympy.solvers.solvers import denoms
+        from sympy.solvers.solveset import solveset
+        f = self.lamda.expr
+        n = self.lamda.variables[0]
+
+        n_ = Dummy(n.name, real=True)
+        f_ = f.subs(n, n_)
+
+        re, im = f_.as_real_imag()
+        im = expand_complex(im)
+
+        re = re.subs(n_, n)
+        im = im.subs(n_, n)
+        ifree = im.free_symbols
+        lam = Lambda(n, re)
+
+        if im.is_zero:
+            # allow re-evaluation of self in this case to make the result
+            # canonical; keep base_set as-is (aside from denominator exclusions)
+            real_base = base_set
+        elif im.is_zero is False:
+            return S.EmptySet
+        elif ifree != {n}:
+            return None
+        else:
+            # Restrict the base set to values for which f(n) is real, i.e.
+            # Im(f(n)) = 0.
+            real_base = solveset(im, n, domain=base_set)
+            if real_base is S.EmptySet:
+                return S.EmptySet
+
+        # exclude values that make denominators 0
+        for i in denoms(f):
+            if i.has(n):
+                bad = solveset(i, n, domain=base_set)
+                if bad is not S.EmptySet:
+                    real_base = real_base - bad
+
+        return imageset(lam, real_base)
+"""
+
+if old not in s:
+    raise SystemExit("Expected old block not found; aborting patch.")
+path.write_text(s.replace(old, new), encoding="utf-8")
+print("Patched", path)
+PY
+```
+
+THOUGHT: Now I need to rerun the reproducer to verify: `2 in S1.intersect(Reals)` should be False and `S1.intersect(Reals)` should simplify to `{-1, 1}`. I’ll run the same Python snippet again.
+
+```bash
+cd /testbed && python -c "from sympy import imageset, Lambda, S, I, Reals, Symbol; n = Symbol('n', integer=True); S1 = imageset(Lambda(n, n + (n - 1)*(n + 1)*I), S.Integers); print('S1 =', S1); print('2 in S1 ->', 2 in S1); print('S1.intersect(Reals) =', S1.intersect(Reals)); print('2 in S1.intersect(Reals) ->', 2 in S1.intersect(Reals))"
+```
+
+THOUGHT: The main reproducer is fixed. I should quickly sanity-check that intersection still works in simpler real cases (e.g., purely real mapping gives unchanged set) and that denominators are excluded correctly. I’ll run a small script with a few ImageSets: real-valued polynomial, rational with pole, and complex with imaginary part zero on some integers.
+
+```bash
+cd /testbed && python - <<'PY'
+from sympy import imageset, Lambda, S, I, Reals, Symbol
+n = Symbol('n', integer=True)
+
+# purely real map: should remain Integers
+A = imageset(Lambda(n, 2*n+1), S.Integers)
+print("A∩Reals:", A.intersect(Reals))
+
+# rational with poles: {1/n : n in Z} intersect Reals should exclude n=0
+B = imageset(Lambda(n, 1/n), S.Integers)
+print("B∩Reals:", B.intersect(Reals))
+print("0 in base?", 0 in B.base_set)
+print("0 in B∩Reals base?", 0 in B.intersect(Reals).base_set)
+
+# complex map whose imaginary part is 0 for n=0,2 only
+C = imageset(Lambda(n, n + I*n*(n-2)), S.Integers)
+print("C∩Reals:", C.intersect(Reals))
+PY
+```
+
+THOUGHT: The sanity checks look good, and the pole exclusion now works (excluding 0 from the base set). Next I should ensure the modified file has correct imports and no unused ones; since we changed imports inside the function, it's fine. I’ll view the patched section to confirm formatting and no trailing issues.
+
+```bash
+cd /testbed && nl -ba sympy/sets/handlers/intersection.py | sed -n '260,330p'
+```
+
+THOUGHT: Looks good. Now I should prepare the final submission by staging changes and showing the diff. Per instructions, once I run the submission command I can’t do further work, so I’ll do it now.
+
+```bash
+cd /testbed && echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+```

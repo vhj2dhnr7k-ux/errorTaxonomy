@@ -1,0 +1,157 @@
+THOUGHT: I need to inspect the repository structure to locate the Django messages implementation and identify where LEVEL_TAGS is computed/cached. First step is to list the files/directories in the working directory.
+
+```bash
+cd /testbed && ls -la
+```
+
+THOUGHT: The issue likely stems from message level tags being computed/cached at import time (e.g., a module-level LEVEL_TAGS dict) so @override_settings(MESSAGE_TAGS=...) doesn't affect Message.level_tag during tests. Next I’ll search for LEVEL_TAGS usage/definition in django.contrib.messages to find where it’s set and how to make it reflect current settings.
+
+```bash
+cd /testbed && rg -n "LEVEL_TAGS|MESSAGE_TAGS|level_tag" django/contrib/messages
+```
+
+THOUGHT: ripgrep isn’t available, so I’ll use recursive grep to locate where LEVEL_TAGS/MESSAGE_TAGS/level_tag are defined and referenced in django.contrib.messages. That should point to the caching behavior we need to fix.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E 'LEVEL_TAGS|MESSAGE_TAGS|level_tag' django/contrib/messages
+```
+
+THOUGHT: The grep output shows `LEVEL_TAGS = utils.get_level_tags()` is evaluated at import time in `storage/base.py`, which explains why `@override_settings(MESSAGE_TAGS=...)` won’t affect `Message.level_tag`. Next I’ll open the relevant files to confirm behavior and decide the safest fix (likely computing tags dynamically rather than caching at import).
+
+```bash
+cd /testbed && sed -n '1,200p' django/contrib/messages/storage/base.py && echo '---' && sed -n '1,200p' django/contrib/messages/utils.py
+```
+
+We need to search for LEVEL_TAGS usage across project; using grep.
+THOUGHT: The bug is caused by `LEVEL_TAGS` being computed once at import time in `django/contrib/messages/storage/base.py`. To ensure `@override_settings(MESSAGE_TAGS=...)` is reflected, I need to see if anything else depends on this module-level cache, and where message tags are consumed. I’ll search the repo for `get_level_tags()` and `LEVEL_TAGS` usage to decide the safest fix.
+
+```bash
+cd /testbed && grep -RIn --include='*.py' -E 'get_level_tags\(|LEVEL_TAGS' django/contrib/messages
+```
+
+THOUGHT: The root cause is `LEVEL_TAGS = utils.get_level_tags()` being evaluated at import time, so later `@override_settings(MESSAGE_TAGS=...)` won’t affect `Message.level_tag`. The most robust fix is to stop caching level tags at module import and instead compute them when `level_tag` is accessed (so it always reflects current settings). I’ll patch `django/contrib/messages/storage/base.py` accordingly.
+
+```bash
+cd /testbed && apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: django/contrib/messages/storage/base.py
+@@
+ from django.conf import settings
+ from django.contrib.messages import constants, utils
+ 
+-LEVEL_TAGS = utils.get_level_tags()
+-
+ 
+ class Message:
+@@
+     @property
+     def level_tag(self):
+-        return LEVEL_TAGS.get(self.level, '')
++        # Don't cache level tags at import time. MESSAGE_TAGS may be changed
++        # temporarily (e.g. with @override_settings) and Message.level_tag must
++        # reflect the current settings.
++        return utils.get_level_tags().get(self.level, '')
+*** End Patch
+PATCH
+```
+
+THOUGHT: The environment doesn’t provide `apply_patch`, so I’ll update the source using a small Python edit script. The fix is to remove the module-level `LEVEL_TAGS` cache (computed at import time) and instead compute tags inside `Message.level_tag` so it respects runtime changes from `@override_settings(MESSAGE_TAGS=...)`.
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/messages/storage/base.py")
+s = path.read_text(encoding="utf-8")
+
+# Remove the import-time cache.
+s = s.replace("\nLEVEL_TAGS = utils.get_level_tags()\n\n", "\n\n")
+
+# Make Message.level_tag compute tags dynamically.
+old = "    def level_tag(self):\n        return LEVEL_TAGS.get(self.level, '')\n"
+new = (
+    "    def level_tag(self):\n"
+    "        # Don't cache level tags at import time. MESSAGE_TAGS may be changed\n"
+    "        # temporarily (e.g. with @override_settings) and Message.level_tag must\n"
+    "        # reflect the current settings.\n"
+    "        return utils.get_level_tags().get(self.level, '')\n"
+)
+
+if old not in s:
+    raise SystemExit("Expected level_tag implementation not found; aborting.")
+s = s.replace(old, new)
+
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Now that the code is modified, I should inspect the updated file to ensure the module-level constant is removed and the new `level_tag` implementation is correct and syntactically valid.
+
+```bash
+cd /testbed && sed -n '1,80p' django/contrib/messages/storage/base.py
+```
+
+THOUGHT: To confirm the fix matches the PR description, I’ll run a small standalone script that configures minimal Django settings, checks the default tag for a message level, then uses `override_settings(MESSAGE_TAGS=...)` to ensure `Message.level_tag` reflects the overridden tags. This reproduces the failing behavior prior to the change and should now pass.
+
+```bash
+cd /testbed && python - <<'PY'
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        SECRET_KEY="test",
+        INSTALLED_APPS=[
+            "django.contrib.contenttypes",
+            "django.contrib.sessions",
+            "django.contrib.messages",
+        ],
+        MIDDLEWARE=[],
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+    )
+
+import django
+django.setup()
+
+from django.contrib.messages import constants
+from django.contrib.messages.storage.base import Message
+from django.test.utils import override_settings
+
+m = Message(constants.ERROR, "boom")
+print("default:", m.level_tag)
+
+with override_settings(MESSAGE_TAGS={constants.ERROR: "danger"}):
+    m2 = Message(constants.ERROR, "boom")
+    print("overridden:", m2.level_tag)
+    assert m2.level_tag == "danger", m2.level_tag
+PY
+```
+
+THOUGHT: The functional fix is in place, but removing the module-level constant left an extra blank line between imports and the first class. I’ll normalize the spacing to keep the file consistent with typical Django/PEP8 style (two blank lines before top-level class definitions).
+
+```bash
+cd /testbed && python - <<'PY'
+from pathlib import Path
+
+path = Path("django/contrib/messages/storage/base.py")
+s = path.read_text(encoding="utf-8")
+
+# Ensure exactly two blank lines between the last import and the first class.
+needle = "from django.contrib.messages import constants, utils\n\n\n\nclass Message:"
+if needle in s:
+    s = s.replace(needle, "from django.contrib.messages import constants, utils\n\n\nclass Message:")
+
+path.write_text(s, encoding="utf-8")
+PY
+```
+
+THOUGHT: Verify the import spacing is now clean and ensure there are no remaining references to the removed LEVEL_TAGS constant anywhere else in the file/repo.
+
+```bash
+cd /testbed && sed -n '1,20p' django/contrib/messages/storage/base.py && grep -RIn --include='*.py' -E '\bLEVEL_TAGS\b' django/contrib/messages || true
+```
+
+THOUGHT: The fix is implemented and verified with a small reproduction script. Now I need to stage the changes and show the final diff for submission.
+
+```bash
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cd /testbed && git add -A && git diff --cached
+```
